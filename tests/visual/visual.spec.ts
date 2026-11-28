@@ -1036,7 +1036,7 @@ visualTest('content-search-retained-narrow', 'missing source search shows separa
   expect(bounds!.x + bounds!.width).toBeLessThanOrEqual(500);
 });
 
-test('cross-session search scopes results and opens an exact record at narrow width', async ({ page }) => {
+visualTest('content-search-across-narrow', 'cross-session search scopes results and opens an exact record at narrow width', async (page) => {
   await page.setViewportSize({ width: 500, height: 800 });
   await visit(page, { view: 'all', theme: 'dark' });
   await page.getByRole('button', { name: 'Search transcripts', exact: true }).click();
