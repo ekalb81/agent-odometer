@@ -1996,6 +1996,7 @@ mod tests {
             tokens_total: crate::model::TokenTotals::default(),
             tokens_by_model: std::collections::HashMap::new(),
             legacy_token_deltas: Default::default(),
+            codex_usage_lineage: None,
             tokens_history: Vec::new(),
             rate_limits_history,
             turns: Vec::new(),

@@ -662,6 +662,7 @@ mod tests {
             tokens_total: TokenTotals::default(),
             tokens_by_model: StdHashMap::new(),
             legacy_token_deltas: Default::default(),
+            codex_usage_lineage: None,
             tokens_history: Vec::new(),
             rate_limits_history: Vec::new(),
             turns: Vec::new(),
@@ -1344,6 +1345,7 @@ working_directory"#;
             first_user_message: Some("hi".into()),
             tokens_total: totals.clone(),
             tokens_by_model: std::collections::HashMap::from([("m".to_string(), totals.clone())]),
+            codex_usage_lineage: None,
             legacy_token_deltas: std::collections::BTreeMap::from([(
                 0,
                 Some(crate::model::LegacyTokenDelta {

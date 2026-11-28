@@ -672,6 +672,7 @@ fn build_session(
         tokens_total,
         tokens_by_model,
         legacy_token_deltas: Default::default(),
+        codex_usage_lineage: None,
         tokens_history,
         rate_limits_history: Vec::new(),
         turns,

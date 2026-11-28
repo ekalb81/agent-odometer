@@ -682,6 +682,7 @@ mod tests {
             tokens_total: tokens.clone(),
             tokens_by_model: HashMap::from([("gpt-test".into(), tokens)]),
             legacy_token_deltas: Default::default(),
+            codex_usage_lineage: None,
             tokens_history: Vec::new(),
             rate_limits_history: vec![
                 RateLimitSnapshotPoint {
