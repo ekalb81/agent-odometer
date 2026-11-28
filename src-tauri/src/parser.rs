@@ -34,6 +34,8 @@ struct ResponseAccounting {
     anchor: Option<(TokenTotals, TokenTotals)>,
     seen: HashSet<String>,
     inherited: Option<TokenTotals>,
+    copied_fork_baseline: TokenTotals,
+    omitted_fork_baseline: Option<TokenTotals>,
     waiting_for_fork_owner: bool,
 }
 
@@ -784,6 +786,19 @@ impl SessionParser {
             return;
         }
 
+        if session.forked_from_id.is_some() && self.response_usage.seen.len() == 1 {
+            // A referenced fork omits the parent's JSONL while Codex seeds
+            // its thread counters from that history. Preserve the portion
+            // of the inherited baseline we didn't see in copied events.
+            let native_baseline = subtract_totals_saturating(&thread_checkpoint, &usage);
+            let omitted = subtract_totals_saturating(
+                &native_baseline,
+                &self.response_usage.copied_fork_baseline,
+            );
+            if omitted.total_tokens != 0 {
+                self.response_usage.omitted_fork_baseline = Some(omitted);
+            }
+        }
         self.response_usage.waiting_for_fork_owner = false;
         self.response_usage.inherited = None;
         initialize_response_lineage(session);
@@ -923,9 +938,13 @@ impl SessionParser {
         }
 
         if inherited {
+            self.response_usage.copied_fork_baseline += &gross;
             return;
         }
         if session.codex_usage_lineage.is_some() {
+            let gross =
+                self.response_usage
+                    .remove_fork_baseline(gross, total.as_ref(), last.as_ref());
             let (covered, matches_request) = self.response_usage.confirm(
                 &gross,
                 total.as_ref(),
@@ -1150,6 +1169,35 @@ fn ensure_turn_index(s: &mut Session, turn_id: &str) -> usize {
 }
 
 impl ResponseAccounting {
+    fn remove_fork_baseline(
+        &mut self,
+        gross: TokenTotals,
+        cumulative: Option<&TokenTotals>,
+        last: Option<&TokenTotals>,
+    ) -> TokenTotals {
+        let (Some(baseline), Some(total)) = (&self.omitted_fork_baseline, cumulative) else {
+            return gross;
+        };
+        // Require the cumulative report to line up with a native thread
+        // counter. A legacy last-only report cannot establish inheritance.
+        let aligned = self.pending.iter().any(|response| {
+            same_counts(total, &response.thread_checkpoint)
+                || last.is_some_and(|last| {
+                    covers_counts(total, last)
+                        && same_counts(
+                            &subtract_totals_saturating(total, last),
+                            &response.thread_checkpoint,
+                        )
+                })
+        });
+        if aligned && covers_counts(&gross, baseline) {
+            let owned = subtract_totals_saturating(&gross, baseline);
+            self.omitted_fork_baseline = None;
+            return owned;
+        }
+        gross
+    }
+
     fn confirm(
         &mut self,
         gross: &TokenTotals,
