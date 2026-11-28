@@ -1639,7 +1639,7 @@
       : '',
   ].filter(Boolean).join('\n'));
   const haikuPricingNote = $derived(moneyIsUsd && windowStats.byModel.some(row => row.model === 'claude-haiku-5-5')
-    ? 'Haiku 5.5 uses a base-rate reference for requests up to 100k tokens and 5-minute cache writes. Larger requests cost 5×; open session details for request-size pricing.'
+    ? 'Haiku 5.5 uses a base-rate reference for requests up to 100k tokens. Larger requests cost 5×; open session details for request-size pricing.'
     : '');
 
   const modelComparison = $derived(windowStats.byModel);
