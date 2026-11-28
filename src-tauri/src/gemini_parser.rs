@@ -299,13 +299,14 @@ impl GeminiSessionParser {
                     .or_insert(self.messages.len())
             })
             .unwrap_or(self.messages.len());
+        let record_model = root.get("model").and_then(Value::as_str);
         let usage = usage_to_totals(root);
         if index == self.messages.len() {
             if self.first_legacy_event.is_none() && id.is_some() {
                 if let (Some(delta), Some(ts)) =
                     (usage.as_ref().filter(|usage| has_usage(usage)), timestamp)
                 {
-                    let model = root.get("model").and_then(Value::as_str).map(str::to_owned);
+                    let model = record_model.map(str::to_owned);
                     self.first_legacy_event =
                         Some(usage_point(&mut TokenTotals::default(), delta, ts, model));
                 }
@@ -322,7 +323,7 @@ impl GeminiSessionParser {
         // The provider retains the message timestamp when appending revisions.
         // Keep the original date and turn for delayed usage.
         message.timestamp = message.timestamp.or(timestamp);
-        if let Some(model) = root.get("model").and_then(Value::as_str) {
+        if let Some(model) = record_model {
             message.model = Some(model.to_owned());
         }
         if let Some(text) = last_text(root) {
@@ -332,10 +333,8 @@ impl GeminiSessionParser {
             message.usage = Some(usage);
         }
 
-        if let Some(ts) = message.timestamp {
-            let turn_id = message
-                .turn_index
-                .map(|index| session.turns[index].turn_id.clone());
+        if let Some(ts) = timestamp {
+            let turn_id = session.turns.last().map(|turn| turn.turn_id.clone());
             for (call_id, name, args, status) in tool_calls_of(root) {
                 if call_id.is_empty() || !self.seen_tool_ids.insert(call_id.clone()) {
                     continue;
@@ -346,7 +345,7 @@ impl GeminiSessionParser {
                         call_id: call_id.clone(),
                         turn_id: turn_id.clone(),
                         harness: gemini_cli_provider_id(),
-                        model: message.model.clone(),
+                        model: record_model.map(str::to_owned),
                         timestamp: ts,
                         name,
                         namespace: None,
