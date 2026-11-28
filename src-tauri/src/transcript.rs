@@ -1286,6 +1286,82 @@ mod tests {
         );
     }
 
+    #[cfg(windows)]
+    #[test]
+    fn windows_durable_transcript_location_resolves_to_the_original_file() {
+        use crate::provider::{
+            codex_provider_id, ProviderSource, ProviderSourceKind, ProviderSourceSet,
+        };
+        use std::fs;
+
+        let fixture = tempfile::tempdir().unwrap();
+        let root = fixture.path().join("MixedCaseRoot");
+        let outside = fixture.path().join("MixedCaseRoot-other");
+        fs::create_dir(&root).unwrap();
+        fs::create_dir(&outside).unwrap();
+        let actual = root.join("MixedCaseTranscript.jsonl");
+        let unrelated = outside.join("MixedCaseTranscript.jsonl");
+        let content = b"{\"type\":\"session_meta\",\"payload\":{\"id\":\"windows-source\",\"timestamp\":\"2026-01-01T00:00:00Z\"}}\n";
+        fs::write(&actual, content).unwrap();
+        fs::write(&unrelated, content).unwrap();
+        let session = crate::parser::parse_file(&actual, false).unwrap().unwrap();
+        let history =
+            crate::history_store::HistoryStore::open(&fixture.path().join("history.sqlite"))
+                .unwrap();
+        let observed = history.observe(&actual, &session, 1).unwrap();
+        let locations = history.transcript_sources(&observed.key).unwrap().unwrap();
+        assert!(!locations.ambiguous);
+        let stored = Path::new(&locations.locations[0].path);
+        assert_ne!(stored, actual);
+
+        let sources = ProviderSourceSet::try_new([ProviderSource::new(
+            codex_provider_id(),
+            root.clone(),
+            ProviderSourceKind::Live,
+        )])
+        .unwrap();
+        let selected = sources
+            .resolve(stored)
+            .expect("durable Windows path must still resolve to its configured root");
+        let opened = open_source(stored, selected.root()).unwrap();
+        assert_eq!(
+            file_identity(&opened).unwrap(),
+            file_identity(&open_regular(&actual).unwrap()).unwrap()
+        );
+        assert!(sources.resolve(&unrelated).is_none());
+        assert!(open_source(&unrelated, selected.root()).is_err());
+
+        // A child junction is lexically in the root, yet refers to an
+        // outside file with the same name and content. Canonical containment
+        // must reject the referent before transcript identity checks.
+        let link = root.join("LinkedOutside");
+        let status = std::process::Command::new("powershell")
+            .args([
+                "-NoProfile",
+                "-NonInteractive",
+                "-Command",
+                "$ErrorActionPreference = 'Stop'; New-Item -ItemType Junction -Path $env:ODOMETER_TEST_JUNCTION -Value $env:ODOMETER_TEST_DESTINATION | Out-Null",
+            ])
+            .env("ODOMETER_TEST_JUNCTION", &link)
+            .env("ODOMETER_TEST_DESTINATION", &outside)
+            .status()
+            .unwrap();
+        assert!(
+            status.success(),
+            "could not create synthetic Windows junction"
+        );
+        let redirected = link.join("MixedCaseTranscript.jsonl");
+        assert!(sources.resolve(&redirected).is_some());
+        assert_eq!(
+            open_source(&redirected, selected.root())
+                .unwrap_err()
+                .kind(),
+            std::io::ErrorKind::PermissionDenied
+        );
+        fs::remove_dir(&link).unwrap();
+        assert_eq!(fs::read(&unrelated).unwrap(), content);
+    }
+
     #[test]
     fn navigation_anchor_is_pinned_to_the_lookup_generation() {
         let mut source = fixture(b"{\"type\":\"test\"}\n");

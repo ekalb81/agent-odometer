@@ -291,8 +291,7 @@ impl ProviderSourceSet {
             .iter()
             .filter_map(|source| {
                 let root = strip_verbatim_prefix(source.root());
-                path.starts_with(root.as_ref())
-                    .then(|| (source, root.components().count()))
+                lexical_path_starts_with(&path, &root).then(|| (source, root.components().count()))
             })
             .max_by_key(|(_, depth)| *depth)
             .map(|(source, _)| source)
@@ -574,12 +573,46 @@ fn same_owner(left: &ProviderSource, right: &ProviderSource) -> bool {
 fn roots_overlap(left: &Path, right: &Path) -> bool {
     let left = strip_verbatim_prefix(left);
     let right = strip_verbatim_prefix(right);
-    left.starts_with(right.as_ref()) || right.starts_with(left.as_ref())
+    lexical_path_starts_with(&left, &right) || lexical_path_starts_with(&right, &left)
 }
 
 fn root_contains(parent: &Path, child: &Path) -> bool {
     let parent = strip_verbatim_prefix(parent);
-    strip_verbatim_prefix(child).starts_with(parent.as_ref())
+    lexical_path_starts_with(&strip_verbatim_prefix(child), &parent)
+}
+
+// Routing operates on path spellings, including Windows ledger keys whose
+// ASCII case is folded. The transcript reader separately verifies canonical
+// containment and identity on the opened file before returning records.
+#[cfg(windows)]
+fn lexical_path_starts_with(path: &Path, root: &Path) -> bool {
+    use std::path::{Component, Prefix};
+
+    let mut actual = path.components();
+    root.components().all(|expected| {
+        actual
+            .next()
+            .is_some_and(|actual| match (actual, expected) {
+                (Component::Prefix(actual), Component::Prefix(expected)) => {
+                    match (actual.kind(), expected.kind()) {
+                        (Prefix::UNC(server, share), Prefix::UNC(root_server, root_share)) => {
+                            server.eq_ignore_ascii_case(root_server)
+                                && share.eq_ignore_ascii_case(root_share)
+                        }
+                        (actual, expected) => actual == expected,
+                    }
+                }
+                (Component::Normal(actual), Component::Normal(expected)) => {
+                    actual.eq_ignore_ascii_case(expected)
+                }
+                (actual, expected) => actual == expected,
+            })
+    })
+}
+
+#[cfg(not(windows))]
+fn lexical_path_starts_with(path: &Path, root: &Path) -> bool {
+    path.starts_with(root)
 }
 
 fn is_jsonl(path: &Path) -> bool {
@@ -626,6 +659,61 @@ mod tests {
         // Validation still applies on the deserialization path.
         assert!(serde_json::from_str::<ProviderId>("\"Not Valid\"").is_err());
         assert!(serde_json::from_str::<ProviderId>("\"\"").is_err());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_provider_routing_preserves_root_depth_and_rejects_case_alias_ambiguity() {
+        use super::{
+            claude_code_provider_id, codex_provider_id, ProviderSource, ProviderSourceKind,
+            ProviderSourceSet,
+        };
+        use std::{path::PathBuf, sync::Arc};
+
+        let parent = ProviderSource::new(
+            codex_provider_id(),
+            PathBuf::from(r"C:\Odometer\Sessions"),
+            ProviderSourceKind::Live,
+        );
+        let child = ProviderSource::new(
+            codex_provider_id(),
+            PathBuf::from(r"\\?\C:\Odometer\SESSIONS\Nested"),
+            ProviderSourceKind::Live,
+        );
+        let file = Path::new("c:/odometer/sessions/nested/session.jsonl");
+        // The constructor coalesces same-owner nested roots. Keep both here
+        // to exercise the resolver's most-specific match directly.
+        let set = ProviderSourceSet {
+            sources: Arc::from(vec![parent.clone(), child.clone()]),
+        };
+        assert_eq!(set.resolve(file), Some(&child));
+        assert!(set
+            .resolve(Path::new("c:/odometer/sessions-other/session.jsonl"))
+            .is_none());
+
+        let coalesced = ProviderSourceSet::try_new([child.clone(), parent.clone()]).unwrap();
+        assert_eq!(coalesced.len(), 1);
+        assert_eq!(coalesced.resolve(file), Some(&parent));
+        let other = ProviderSource::new(
+            claude_code_provider_id(),
+            child.root().to_owned(),
+            ProviderSourceKind::Live,
+        );
+        let conflict = ProviderSourceSet::try_new([parent, other]).unwrap_err();
+        assert!(conflict.to_string().contains("ambiguous ownership"));
+
+        let unc = ProviderSourceSet::try_new([ProviderSource::new(
+            codex_provider_id(),
+            PathBuf::from(r"\\?\UNC\Server\Share\Sessions"),
+            ProviderSourceKind::Live,
+        )])
+        .unwrap();
+        assert!(unc
+            .resolve(Path::new("//server/share/sessions/thread.jsonl"))
+            .is_some());
+        assert!(unc
+            .resolve(Path::new("//server/other/sessions/thread.jsonl"))
+            .is_none());
     }
 
     #[test]
