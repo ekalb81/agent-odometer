@@ -498,8 +498,9 @@ describe('SessionsView wide-layout detail pane', () => {
     await fireEvent.click(within(cohort).getByRole('button', { name: /^Inspect turns for codex · edit-model$/i }));
     expect(within(cohort).queryByRole('button', { name: 'Fix login bug · Turn 1' })).not.toBeInTheDocument();
     await fireEvent.click(within(cohort).getByRole('button', { name: 'Fix login bug · Turn 2' }));
-    expect(await screen.findByText('Make the recorded edit')).toBeVisible();
-    expect(document.getElementById('turn-edit-turn')?.querySelector('button')).toHaveAttribute('aria-expanded', 'true');
+    await waitFor(() => expect(getSessionDetails).toHaveBeenCalledWith(sessionId));
+    await waitFor(() => expect(document.getElementById('turn-edit-turn')?.querySelector('button')).toHaveAttribute('aria-expanded', 'true'));
+    expect(document.getElementById('turn-edit-turn')).toHaveTextContent('Make the recorded edit');
   });
 
   it('keeps each mounted provider grouping and tree mode independent', async () => {
