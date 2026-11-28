@@ -40,6 +40,7 @@
   import GitOutcomes from './GitOutcomes.svelte';
   import HumanOutcomes from './HumanOutcomes.svelte';
   import ToolImpact from './ToolImpact.svelte';
+  import ModelTurnComparison from './ModelTurnComparison.svelte';
   import WorkflowIntelligence from './WorkflowIntelligence.svelte';
   import RepeatedPrompts from './RepeatedPrompts.svelte';
   import SpeedMonitor from './SpeedMonitor.svelte';
@@ -1682,6 +1683,7 @@
     : '');
 
   const modelComparison = $derived(windowStats.byModel);
+  let modelComparisonOpen = $state(false);
   const modelComparisonCostTotal = $derived(
     modelComparison.reduce((total, metric) => total + metric.cost, 0),
   );
@@ -1858,6 +1860,7 @@
   // doesn't re-serialize its full history several times a second.
   // ---------------------------------------------------------------------------
   let selectedSessionId = $state<string | null>(null);
+  let comparisonTurn = $state<{ sessionId: string; turnId: string } | null>(null);
   let selectedSession = $state<Session | null>(null);
   let selectedDetailState = $state<'empty' | 'loading' | 'updating' | 'error' | 'ready'>('empty');
   let selectedDetailRetry = $state(0);
@@ -1953,6 +1956,7 @@
   });
 
   function selectSession(id: string) {
+    comparisonTurn = null;
     const sameSelection = selectedSessionId === id;
     selectedSessionId = id;
     if (untrack(() => selectedSession?.storage_id) !== id) {
@@ -1971,6 +1975,11 @@
     selectSession(id);
     returnToAnalytics = true;
     analyticsOpen = false;
+  }
+
+  function reviewComparisonTurn(sessionId: string, turnId: string) {
+    reviewFindingSession(sessionId);
+    comparisonTurn = { sessionId, turnId };
   }
 
   function selectCalendarDay(day: ActivityDay): void {
@@ -2305,8 +2314,9 @@
       </div>
       {/if}
 
-      <details class="bg-card border border-edge rounded-lg px-3 py-2">
+      <details class="bg-card border border-edge rounded-lg px-3 py-2" bind:open={modelComparisonOpen}>
       <summary class="cursor-pointer text-xs font-semibold text-ink">Model comparison · {windowLabel} · {analyticsReady ? modelComparison.length : 'unavailable'} models</summary>
+      <ModelTurnComparison active={usageVisible && modelComparisonOpen} ready={!accountingPreparing} {analyticsSessionIds} {fromUtc} {toUtc} onopen={reviewComparisonTurn} />
       {#if !analyticsAccountingReady}
         <p class="text-xs text-ink-muted py-3">Preparing complete usage for model aggregates.</p>
       {:else if harness === 'all' && !allUsdAvailable}
@@ -2670,7 +2680,7 @@
       <div id="session-detail-pane" class="shrink-0 min-h-0 overflow-hidden" style:width={detailShown ? `${detailWidth}px` : '0px'} inert={!detailShown}>
         <div class="h-full flex flex-col" style:width={`${detailWidth}px`}>
           {#if selectedSessionId && !filteredIds.includes(selectedSessionId)}<p class="px-4 py-2 text-ink-muted border-b border-edge">Outside current filter</p>{/if}
-          <DetailPane session={selectedSession} detailState={selectedDetailState} onretry={retrySelectedDetails}
+          <DetailPane session={selectedSession} detailState={selectedDetailState} onretry={retrySelectedDetails} turnTarget={comparisonTurn}
             childCount={selectedSessionId ? (childCounts.get(selectedSessionId) ?? 0) : 0} onclose={closeDetails} />
         </div>
       </div>
@@ -2720,7 +2730,7 @@
 {#if !isWide}
   <dialog bind:this={detailDialog} class="session-dialog" aria-label="Session details" oncancel={(event) => { event.preventDefault(); closeDetails(); }}>
     {#if selectedSessionId && !filteredIds.includes(selectedSessionId)}<p class="px-4 py-2 text-ink-muted border-b border-edge">Outside current filter</p>{/if}
-    <DetailPane session={selectedSession} detailState={selectedDetailState} onretry={retrySelectedDetails}
+    <DetailPane session={selectedSession} detailState={selectedDetailState} onretry={retrySelectedDetails} turnTarget={comparisonTurn}
       childCount={selectedSessionId ? (childCounts.get(selectedSessionId) ?? 0) : 0} onclose={closeDetails} />
   </dialog>
 {/if}

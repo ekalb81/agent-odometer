@@ -32,6 +32,7 @@ pub mod mcp_integration;
 pub mod mcp_server;
 pub mod memory;
 pub mod model;
+pub mod model_comparison;
 pub mod parser;
 pub mod paths;
 pub mod performance;
@@ -72,13 +73,14 @@ pub mod workflow;
 use commands::{
     add_defender_exclusions, apply_integration_change, approve_quota_account,
     cancel_history_rebuild, cancel_instruction_scan, change_organization_tag, change_quota_account,
-    check_quota_alerts, check_quota_budgets, clear_session_project_override, compare_tool_impact,
-    correlate_events, delete_saved_search, edit_record_bookmark, edit_session_annotation,
-    export_performance_data, get_bundled_rates, get_config, get_history_rebuild_status,
-    get_history_recovery_status, get_history_status, get_integration_status, get_live_quota_status,
-    get_organization_recovery_state, get_organization_summaries, get_performance_live_status,
-    get_performance_status, get_provider_diagnostics, get_quota_config, get_quota_snapshots,
-    get_rates, get_record_bookmarks, get_retention_status, get_scan_status, get_session_annotation,
+    check_quota_alerts, check_quota_budgets, clear_session_project_override, compare_model_turns,
+    compare_tool_impact, correlate_events, delete_saved_search, edit_record_bookmark,
+    edit_session_annotation, export_performance_data, get_bundled_rates, get_config,
+    get_history_rebuild_status, get_history_recovery_status, get_history_status,
+    get_integration_status, get_live_quota_status, get_organization_recovery_state,
+    get_organization_summaries, get_performance_live_status, get_performance_status,
+    get_provider_diagnostics, get_quota_config, get_quota_snapshots, get_rates,
+    get_record_bookmarks, get_retention_status, get_scan_status, get_session_annotation,
     get_session_details, get_session_pricing, get_speed_report, get_subscription_usage,
     get_transcript_page, get_turn_receipt_status, get_widget_settings, get_widget_snapshot,
     get_workflow_report, identify_quota_account, list_external_events, list_instruction_files,
@@ -177,6 +179,7 @@ pub fn run() {
             sessions_in_ranges,
             list_tool_impact_targets,
             compare_tool_impact,
+            compare_model_turns,
             get_scan_status,
             get_speed_report,
             get_config,

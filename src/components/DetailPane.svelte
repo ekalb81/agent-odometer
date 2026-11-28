@@ -1,5 +1,6 @@
 <script lang="ts">
   import type { PricedSurface, PricingBasis, Session } from '../lib/types';
+  import { tick } from 'svelte';
   import { costIsUnmeasured, sessionName } from '../lib/sessionProjection';
   import { rates } from '../lib/stores/rates';
   import { formatCredits, harnessCurrency } from '../lib/currency';
@@ -30,9 +31,10 @@
     onclose: () => void;
     /** Stable source record target for search/bookmark navigation. */
     transcriptAnchor?: string | null;
+    turnTarget?: { sessionId: string; turnId: string } | null;
   }
 
-  let { session, childCount = 0, detailState = 'empty', onretry = () => {}, onclose, transcriptAnchor = null }: Props = $props();
+  let { session, childCount = 0, detailState = 'empty', onretry = () => {}, onclose, transcriptAnchor = null, turnTarget = null }: Props = $props();
   let inspectorOpen = $state(false);
   let exportOpen = $state(false);
   let handoffOpen = $state(false);
@@ -145,6 +147,19 @@
   });
 
   $effect(() => { if (transcriptAnchor) { contextAnchor = null; inspectorOpen = true; } });
+
+  let lastTurnTarget: Props['turnTarget'];
+  $effect(() => {
+    const target = turnTarget;
+    if (!target || session?.storage_id !== target.sessionId || !turnIndexById.has(target.turnId) || target === lastTurnTarget) return;
+    lastTurnTarget = target;
+    expandedTurn = target.turnId;
+    void tick().then(() => {
+      const element = document.getElementById(`turn-${target.turnId}`);
+      element?.querySelector('button')?.focus({ preventScroll: true });
+      element?.scrollIntoView?.({ block: 'start' });
+    });
+  });
 
   let copied = $state(false);
   function copyId() {

@@ -157,6 +157,14 @@ export function getSubscriptionUsage(): Promise<SubscriptionUsageEntry[]> {
   return invoke<SubscriptionUsageEntry[]>('get_subscription_usage');
 }
 
+export function compareModelTurns(
+  from: string | null | undefined,
+  to: string | null | undefined,
+  sessionIds: string[],
+): Promise<import('./types').ModelComparison> {
+  return invoke('compare_model_turns', { query: { from, to, session_ids: sessionIds } });
+}
+
 export function listToolImpactTargets(
   from: string | null,
   to: string | null,

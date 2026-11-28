@@ -808,6 +808,11 @@ mockIPC((cmd, payload) => {
       };
       return ranges.map((r) => rangeTotals(r.from, r.to, sessionIds));
     }
+    case 'compare_model_turns':
+      return {
+        sessions: 0, examined: 0, samples: [],
+        exclusions: { incomplete: 0, no_recorded_edit: 0, missing_or_ambiguous_usage: 0, crosses_window: 0, mixed_models: 0, unknown_model: 0 },
+      };
     case 'list_tool_impact_targets':
       return [
         { kind: 'provider', key: 'alpha_server', label: 'alpha_server', turn_count: 8, call_count: 22 },

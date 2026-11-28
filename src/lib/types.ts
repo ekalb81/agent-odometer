@@ -402,6 +402,27 @@ export interface RangeTotals {
   tool_dimensions?: Partial<Record<ToolDimensionKind, Record<string, ToolDimensionMetrics>>>;
 }
 
+export interface ModelComparisonSample {
+  session_id: string;
+  turn_id: string;
+  turn_index: number;
+  harness: Harness;
+  model: string;
+  category: TaskCategory | null;
+  completed_at: string;
+  tokens: number;
+}
+
+export interface ModelComparison {
+  sessions: number;
+  examined: number;
+  exclusions: Record<
+    'incomplete' | 'no_recorded_edit' | 'missing_or_ambiguous_usage' | 'crosses_window' | 'mixed_models' | 'unknown_model',
+    number
+  >;
+  samples: ModelComparisonSample[];
+}
+
 export interface ToolImpactCohort {
   turn_count: number;
   session_count: number;

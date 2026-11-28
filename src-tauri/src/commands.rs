@@ -1377,6 +1377,60 @@ pub async fn compare_tool_impact(
     result
 }
 
+#[derive(Debug, serde::Deserialize)]
+pub struct ModelComparisonQuery {
+    pub from: Option<String>,
+    pub to: Option<String>,
+    pub session_ids: Vec<String>,
+}
+
+#[tauri::command]
+pub async fn compare_model_turns(
+    state: State<'_, Arc<AppState>>,
+    query: ModelComparisonQuery,
+) -> Result<crate::model_comparison::ModelComparison, String> {
+    let (from, to) = parse_tool_impact_range(query.from, query.to)?;
+    let app_state = state.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        use crate::history_store::AccountingIntegrityError;
+
+        if query.session_ids.len() > crate::query_control::QueryControl::default().max_sessions {
+            return Err("Too many sessions. Narrow the date or project filters.".into());
+        }
+        let mut candidates = Vec::new();
+        for key in query.session_ids {
+            let entry = app_state
+                .sessions
+                .get(&key)
+                .ok_or_else(|| AccountingIntegrityError::Unverified.to_string())?;
+            if from.is_none_or(|from| entry.summary.last_event_at >= from)
+                && to.is_none_or(|to| entry.summary.started_at <= to)
+            {
+                drop(entry);
+                candidates.push(key);
+            }
+        }
+        if candidates.is_empty() {
+            return Ok(crate::model_comparison::ModelComparison::default());
+        }
+        if candidates.iter().any(|key| app_state.ledger_is_stale(key)) {
+            return Err(AccountingIntegrityError::Unverified.to_string());
+        }
+        let history = app_state
+            .history_ready()
+            .ok_or_else(|| AccountingIntegrityError::Unverified.to_string())?;
+        let result = history
+            .accounting_model_comparison(&candidates, from, to)
+            .map_err(|error| error.to_string())?;
+        if candidates.iter().any(|key| app_state.ledger_is_stale(key)) {
+            return Err(AccountingIntegrityError::Unverified.to_string());
+        }
+        Ok(result)
+    })
+    .await
+    .map_err(|error| error.to_string())?
+}
+
 pub(crate) fn range_has_data(range: &RangeTotals) -> bool {
     range.tokens.total_tokens != 0 || range.tool_metrics.calls != 0
 }
