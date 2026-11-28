@@ -681,6 +681,7 @@ mod tests {
             first_user_message: None,
             tokens_total: tokens.clone(),
             tokens_by_model: HashMap::from([("gpt-test".into(), tokens)]),
+            claude_worktree_history: None,
             legacy_token_deltas: Default::default(),
             codex_usage_lineage: None,
             tokens_history: Vec::new(),

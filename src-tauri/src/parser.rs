@@ -427,6 +427,7 @@ impl SessionParser {
             first_user_message: None,
             tokens_total: TokenTotals::default(),
             tokens_by_model: HashMap::new(),
+            claude_worktree_history: None,
             legacy_token_deltas: Default::default(),
             codex_usage_lineage: None,
             tokens_history: Vec::new(),

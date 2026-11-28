@@ -42,6 +42,7 @@
   import WorkflowIntelligence from './WorkflowIntelligence.svelte';
   import SpeedMonitor from './SpeedMonitor.svelte';
   import CalendarActivity from './CalendarActivity.svelte';
+  import ProjectWorktreeSpend from './ProjectWorktreeSpend.svelte';
   import { calendarFilterValue, type ActivityDay } from '../lib/calendarActivity';
   import { measureAsync, measureNextPaint } from '../lib/performance';
   import { clearRenderedSessionRows, publishRenderedSessionRows } from '../lib/paintContext';
@@ -2236,6 +2237,14 @@
       {#if visitedAnalytics.has('usage')}
         <div hidden={analyticsGroup !== 'usage'} class="analytics-content flex-1 min-h-0 overflow-y-auto p-4 space-y-3" data-analytics-group="usage">
       {@render overviewCards()}
+      <ProjectWorktreeSpend
+        active={usageVisible}
+        from={fromUtc}
+        to={toUtc}
+        projects={calendarProjects}
+        projectLoaded={projectStore.loaded}
+        projectError={projectStore.error}
+      />
       <CalendarActivity
         active={usageVisible}
         {harness}

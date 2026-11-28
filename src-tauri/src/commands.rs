@@ -1056,6 +1056,39 @@ pub struct RangeBounds {
     pub to: Option<String>,
 }
 
+#[tauri::command]
+pub(crate) async fn get_project_worktree_spend(
+    state: State<'_, Arc<AppState>>,
+    session_ids: Vec<String>,
+    range: RangeBounds,
+    grouping: crate::history_store::WorktreeSpendGrouping,
+) -> Result<crate::history_store::ProjectWorktreeSpend, String> {
+    let parse = |bound: Option<String>| {
+        bound
+            .map(|value| value.parse())
+            .transpose()
+            .map_err(|error| format!("invalid timestamp: {error}"))
+    };
+    let bounds = (parse(range.from)?, parse(range.to)?);
+    let state = state.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let unverified = || crate::history_store::AccountingIntegrityError::Unverified.to_string();
+        if session_ids.iter().any(|key| state.ledger_is_stale(key)) {
+            return Err(unverified());
+        }
+        let history = state.history_ready().ok_or_else(unverified)?;
+        let report = history
+            .project_worktree_spend(&session_ids, bounds, grouping, &get_rates(), Utc::now())
+            .map_err(|error| error.to_string())?;
+        if session_ids.iter().any(|key| state.ledger_is_stale(key)) {
+            return Err(unverified());
+        }
+        Ok(report)
+    })
+    .await
+    .map_err(|error| error.to_string())?
+}
+
 /// Date-scoped token/credit rollups for every session across several windows
 /// at once, computed from the in-memory event histories in a single pass.
 /// Sessions with no token or tool activity in a window are omitted from that
@@ -3938,6 +3971,7 @@ mod tests {
             first_user_message: None,
             tokens_total: TokenTotals::default(),
             tokens_by_model: Default::default(),
+            claude_worktree_history: None,
             legacy_token_deltas: Default::default(),
             codex_usage_lineage: None,
             tokens_history: Vec::new(),

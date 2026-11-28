@@ -456,6 +456,48 @@ pub struct TokenHistoryPoint {
     pub delta: TokenTotals,
 }
 
+#[derive(Debug, Default, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct RecordedWorktree {
+    pub branch: Option<String>,
+    pub cwd: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RecordedWorktreeRun {
+    /// First accounted token event with this context, in source order.
+    pub event_index: usize,
+    pub worktree: RecordedWorktree,
+}
+
+#[derive(Debug, Default, Clone, Serialize, Deserialize)]
+pub struct ClaudeWorktreeHistory {
+    /// Can be after the final usage event, when the source first records a
+    /// branch without any subsequent usage.
+    pub first_branch_at: Option<usize>,
+    pub runs: Vec<RecordedWorktreeRun>,
+}
+
+impl ClaudeWorktreeHistory {
+    pub(crate) fn record(&mut self, event_index: usize, worktree: RecordedWorktree) {
+        if self.runs.last().map(|run| &run.worktree) == Some(&worktree)
+            || (self.runs.is_empty() && worktree == RecordedWorktree::default())
+        {
+            return;
+        }
+        self.runs.push(RecordedWorktreeRun {
+            event_index,
+            worktree,
+        });
+    }
+
+    pub(crate) fn at(&self, event_index: usize) -> Option<&RecordedWorktree> {
+        let index = self
+            .runs
+            .partition_point(|run| run.event_index <= event_index);
+        index.checked_sub(1).map(|index| &self.runs[index].worktree)
+    }
+}
+
 /// One provider-reported subscription-usage window. The value is deliberately
 /// kept as a percentage reported by the harness; Odometer does not derive a
 /// quota charge from tokens or an assumed subscription cap.
@@ -700,6 +742,9 @@ pub struct Session {
     pub tokens_total: TokenTotals,
     pub tokens_by_model: HashMap<String, TokenTotals>,
     pub tokens_history: Vec<TokenHistoryPoint>,
+    /// Recorded Claude working context. Older retained snapshots omit it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub claude_worktree_history: Option<ClaudeWorktreeHistory>,
     /// Sparse identity evidence for reconciling Codex transcripts parsed before schema 17.
     /// A missing entry uses the current event. A null entry had no legacy event.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
@@ -1249,6 +1294,7 @@ pub(crate) mod tests {
             first_user_message: None,
             tokens_total: TokenTotals::default(),
             tokens_by_model: HashMap::new(),
+            claude_worktree_history: None,
             legacy_token_deltas: Default::default(),
             codex_usage_lineage: None,
             tokens_history: history,
@@ -1672,6 +1718,7 @@ pub(crate) mod tests {
                 "gpt-5.1-codex".to_string(),
                 delta(1_800 * turn_count as u64),
             )]),
+            claude_worktree_history: None,
             legacy_token_deltas: Default::default(),
             codex_usage_lineage: None,
             tokens_history,

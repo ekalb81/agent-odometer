@@ -72,6 +72,14 @@ export function getSpeedReport(query: SpeedQuery): Promise<SpeedReport> {
   return invoke<SpeedReport>('get_speed_report', { query });
 }
 
+export function getProjectWorktreeSpend(
+  sessionIds: string[],
+  range: { from: string | null; to: string | null },
+  grouping: import('./types').WorktreeSpendGrouping,
+): Promise<import('./types').ProjectWorktreeSpend> {
+  return invoke('get_project_worktree_spend', { sessionIds, range, grouping });
+}
+
 /** Cumulative totals and category pricing proved in one durable snapshot for the full aggregate scope. */
 export function getSessionPricing(sessionIds: string[], aggregateSessionIds?: string[]): Promise<Record<string, SummaryPricing>> {
   return invoke<Record<string, SummaryPricing>>('get_session_pricing', { sessionIds, aggregateSessionIds: aggregateSessionIds ?? sessionIds });

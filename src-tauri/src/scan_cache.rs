@@ -27,7 +27,7 @@ const LEGACY_CACHE_NAME: &str = "scan-cache.json";
 
 /// Bump ONLY when parser output or the cached `Session` shape changes.
 /// An app release alone (packaging, UI, unrelated backend code) must not
-/// invalidate the cache — that was the old `APP_VERSION`-keyed behavior,
+/// invalidate the cache â€” that was the old `APP_VERSION`-keyed behavior,
 /// and it turned every release into a full cold re-parse of every
 /// transcript.
 const PARSE_VERSION: u32 = 7;
@@ -46,10 +46,10 @@ pub struct CacheHit {
     /// Length in bytes of the stored `session_json` blob this hit fetched.
     pub raw_bytes: usize,
     /// Time spent acquiring [`ScanCache::connection`]'s lock and running the
-    /// `UPDATE ... RETURNING` — the part that can queue behind other worker
+    /// `UPDATE ... RETURNING` â€” the part that can queue behind other worker
     /// threads sharing one connection.
     pub sql_ns: u64,
-    /// Time spent deserializing the fetched blob into a [`Session`] — unlocked
+    /// Time spent deserializing the fetched blob into a [`Session`] â€” unlocked
     /// and fully parallel, but proportional to the blob's size.
     pub deserialize_ns: u64,
 }
@@ -90,7 +90,7 @@ pub struct ScanCache {
     /// parse-version mismatch; 0 when no invalidation happened.
     invalidation_ms: f64,
     /// `PRAGMA cache_size`/`PRAGMA mmap_size`, captured once at open time.
-    /// `None` when the cache is disabled (no connection ever opened) — see
+    /// `None` when the cache is disabled (no connection ever opened) â€” see
     /// `HistoryStore::pragma_snapshot` for the same investigation on the
     /// history archive's connection.
     pragmas: Option<crate::memory::SqlitePragmaSnapshot>,
@@ -155,8 +155,8 @@ impl ScanCache {
                 cache.cold_reason = Some(ColdReason::CacheCorrupt);
                 Ok(cache)
             }
-            // Everything else — a busy write lock held by another process,
-            // permissions, transient I/O — must never delete a valid
+            // Everything else â€” a busy write lock held by another process,
+            // permissions, transient I/O â€” must never delete a valid
             // database out from under its owner; degrade to a disabled
             // cache for this run exactly as before.
             Err(error) => Err(error),
@@ -331,7 +331,7 @@ impl ScanCache {
     /// [`crate::history_store::HistoryStore::rebuild_from_transcripts`]'s
     /// end-of-pass sweep for stale rows a case-mismatched provider root
     /// would otherwise leave behind). One `SELECT path FROM sessions`,
-    /// materializing every key at once — intended for a single batched pass
+    /// materializing every key at once â€” intended for a single batched pass
     /// over the whole cache, not a hot-path or per-file lookup. Errors
     /// degrade to an empty result, same as every other read here: the cache
     /// is never a source of truth.
@@ -365,7 +365,7 @@ impl ScanCache {
     /// v0.8.8 on a corpus that grew only ~3%. This splits the SQL fetch
     /// (guarded by [`Self::connection`]'s lock, so it can queue behind other
     /// worker threads) from the JSON deserialize (unlocked, CPU-bound), and
-    /// reports the fetched blob's byte length — so a recording can
+    /// reports the fetched blob's byte length â€” so a recording can
     /// distinguish "more lock contention" from "the same number of hits
     /// each doing more work because cached `Session` snapshots got bigger".
     pub fn lookup_with_stats(&self, key: &str, size: u64, mtime_ms: u64) -> Option<CacheHit> {
@@ -425,14 +425,14 @@ impl ScanCache {
     }
 
     /// Removes one entry, if present. Used when a caller determined a row
-    /// cannot be safely refreshed with fresh content — a corrupt blob (above),
+    /// cannot be safely refreshed with fresh content â€” a corrupt blob (above),
     /// or, since issue #174,
     /// [`crate::history_store::HistoryStore::rebuild_from_transcripts`]
     /// re-parsing a transcript that declined or failed, or being unable to
     /// resolve the on-disk key/stat a fresh write would need. Leaving the
     /// previous row in place in any of those cases risks it being served as
-    /// a stale hit by a later scan — the exact mechanism issue #174 reports
-    /// — so it is deleted instead. A path with no existing row is a silent
+    /// a stale hit by a later scan â€” the exact mechanism issue #174 reports
+    /// â€” so it is deleted instead. A path with no existing row is a silent
     /// no-op.
     pub fn invalidate(&self, key: &str) {
         let Some(connection) = &self.connection else {
@@ -589,7 +589,7 @@ fn remove_legacy_cache(legacy_path: &Path) {
 /// corrupt or foreign file at this path can be rebuilt from scratch.
 /// True only for confirmed database corruption (`SQLITE_CORRUPT` /
 /// `SQLITE_NOTADB`). Lock contention from another process, permissions, and
-/// transient I/O must never be classified as corruption — the corruption
+/// transient I/O must never be classified as corruption â€” the corruption
 /// path deletes the database file out from under its owner.
 fn is_corruption_error(error: &anyhow::Error) -> bool {
     error.chain().any(|cause| {
@@ -661,6 +661,7 @@ mod tests {
             first_user_message: None,
             tokens_total: TokenTotals::default(),
             tokens_by_model: StdHashMap::new(),
+            claude_worktree_history: None,
             legacy_token_deltas: Default::default(),
             codex_usage_lineage: None,
             tokens_history: Vec::new(),
@@ -907,17 +908,17 @@ mod tests {
         // Issue #140: `cache_lookup_total_ms` rose 21% (132.7s -> 160.9s,
         // aggregate across worker threads) between v0.8.7 and v0.8.8 on a
         // corpus that grew only ~3%, and nobody had measured why.
-        // `scanner::scan_all` times this whole call — the SQL fetch (guarded
+        // `scanner::scan_all` times this whole call â€” the SQL fetch (guarded
         // by `ScanCache`'s shared connection mutex, so it can queue behind
         // other worker threads) plus the JSON deserialize (unlocked,
-        // CPU-bound) — around every warm-cache hit. This isolates those two
+        // CPU-bound) â€” around every warm-cache hit. This isolates those two
         // components at a realistic corpus scale and compares a "thin"
         // session shape (no history, the smallest a `Session` can be)
-        // against a "full" one shaped like real corpora — a minority of
+        // against a "full" one shaped like real corpora â€” a minority of
         // "hot" sessions carrying most of the event volume alongside many
         // "cold" ones, the same shape
         // `history_store::tests::probe_hydration_and_post_scan_rehydrate_at_field_recording_scale`
-        // uses to measure hydration — to show whether bigger cached
+        // uses to measure hydration â€” to show whether bigger cached
         // snapshots alone can account for the growth, independent of any
         // change in hit count or lock-contention pattern.
         use crate::model::{TokenHistoryPoint, ToolKind, ToolObservation, ToolOrigin, ToolOutcome};
@@ -1346,6 +1347,7 @@ working_directory"#;
             tokens_total: totals.clone(),
             tokens_by_model: std::collections::HashMap::from([("m".to_string(), totals.clone())]),
             codex_usage_lineage: None,
+            claude_worktree_history: None,
             legacy_token_deltas: std::collections::BTreeMap::from([(
                 0,
                 Some(crate::model::LegacyTokenDelta {
@@ -1459,7 +1461,7 @@ working_directory"#;
     /// across releases, so any change to the serialized `Session` shape MUST
     /// bump `PARSE_VERSION`. This fails when the wire shape drifts without a
     /// bump. (Value-level parser changes with an unchanged shape still need
-    /// a human bump — this guard covers the structural hazard.)
+    /// a human bump â€” this guard covers the structural hazard.)
     #[test]
     fn cached_session_wire_shape_is_pinned_to_parse_version() {
         let value = serde_json::to_value(fully_populated_session()).unwrap();
