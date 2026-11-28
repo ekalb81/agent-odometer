@@ -436,3 +436,53 @@ fn an_upgrade_with_unproved_indexed_facts_does_not_replace_them() {
     ).unwrap();
     assert_eq!(remaining, 1);
 }
+
+#[test]
+fn referenced_fork_excludes_omitted_inherited_cumulative_baseline() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("reference-fork.jsonl");
+    let first_child = usage(25, 9, 3, 2, 0);
+    let through_first = usage(225, 59, 3, 12, 1);
+    let second_child = usage(5, 0, 0, 1, 0);
+    let through_second = usage(230, 59, 3, 13, 1);
+    let rows = [
+        header(Some(PARENT)),
+        event(
+            "2026-01-01T00:00:01Z",
+            "event_msg",
+            json!({ "type": "thread_settings_applied", "thread_id": THREAD, "thread_settings": {"model":"gpt-5.4-mini"}}),
+        ),
+        turn("2026-01-01T00:00:02Z", LAST_TURN, "gpt-5.4-mini"),
+        native(
+            "2026-01-01T00:00:03Z",
+            LAST_TURN,
+            "resp_child_1",
+            first_child.clone(),
+            first_child.clone(),
+            through_first.clone(),
+        ),
+        checkpoint(
+            "2026-01-01T00:00:04Z",
+            Some(through_first),
+            Some(first_child),
+        ),
+        native(
+            "2026-01-01T00:00:05Z",
+            LAST_TURN,
+            "resp_child_2",
+            second_child.clone(),
+            usage(30, 9, 3, 3, 0),
+            through_second.clone(),
+        ),
+        checkpoint(
+            "2026-01-01T00:00:06Z",
+            Some(through_second),
+            Some(second_child),
+        ),
+    ];
+    let session = parse(&path, &rows);
+    assert_eq!(session.tokens_total.total_tokens, 33);
+    assert_eq!(session.tokens_history.len(), 2);
+    assert_eq!(session.turns[0].tokens.total_tokens, 33);
+    assert_eq!(session.tokens_by_model["gpt-5.4-mini"].total_tokens, 33);
+}
