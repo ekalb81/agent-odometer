@@ -1013,6 +1013,8 @@ fn build_session(
         agent_nickname: None,
         file_path: format!("C:/synthetic-sessions/session-{index:06}.jsonl"),
         gemini_source: None,
+        claude_worktree_history: None,
+        tool_catalog: Default::default(),
         source_availability: SourceAvailability::Present,
         lifecycle: odometer_lib::model::SessionLifecycle::Present,
         archived: true,

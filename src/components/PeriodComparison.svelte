@@ -90,15 +90,15 @@
       <form class="flex flex-wrap items-end gap-3" onsubmit={applyDates}>
         <fieldset class="flex min-w-0 flex-wrap gap-2">
           <legend class="mb-1 font-semibold">Period A</legend>
-          <label class="grid gap-1">Start <input required type="date" aria-label="Period A start" bind:value={draft.startA} class="rounded border border-edge bg-panel px-2 py-1" /></label>
-          <label class="grid gap-1">End <input required type="date" aria-label="Period A end" bind:value={draft.endA} class="rounded border border-edge bg-panel px-2 py-1" /></label>
+          <label class="grid gap-1">Start <input required type="date" aria-label="Period A start" bind:value={draft.startA} class="rounded-sm border border-edge bg-panel px-2 py-1" /></label>
+          <label class="grid gap-1">End <input required type="date" aria-label="Period A end" bind:value={draft.endA} class="rounded-sm border border-edge bg-panel px-2 py-1" /></label>
         </fieldset>
         <fieldset class="flex min-w-0 flex-wrap gap-2">
           <legend class="mb-1 font-semibold">Period B</legend>
-          <label class="grid gap-1">Start <input required type="date" aria-label="Period B start" bind:value={draft.startB} class="rounded border border-edge bg-panel px-2 py-1" /></label>
-          <label class="grid gap-1">End <input required type="date" aria-label="Period B end" bind:value={draft.endB} class="rounded border border-edge bg-panel px-2 py-1" /></label>
+          <label class="grid gap-1">Start <input required type="date" aria-label="Period B start" bind:value={draft.startB} class="rounded-sm border border-edge bg-panel px-2 py-1" /></label>
+          <label class="grid gap-1">End <input required type="date" aria-label="Period B end" bind:value={draft.endB} class="rounded-sm border border-edge bg-panel px-2 py-1" /></label>
         </fieldset>
-        <button type="submit" class="rounded border border-edge bg-accent-chip px-3 py-1 text-accent-chipfg">Compare</button>
+        <button type="submit" class="rounded-sm border border-edge bg-accent-chipbg px-3 py-1 text-accent-chipfg">Compare</button>
       </form>
       {#if dateError}<p role="alert">{dateError}</p>{/if}
       {#if coverage.state === 'pending' || coverage.state === 'unavailable'}
@@ -118,7 +118,7 @@
           {@const [a, b] = comparison.values}
           {@const per100A = per100(a)}
           {@const per100B = per100(b)}
-          <section class="space-y-2 rounded border border-edge bg-panel p-2" aria-label={`Period comparison in ${comparison.currency}`}>
+          <section class="space-y-2 rounded-sm border border-edge bg-panel p-2" aria-label={`Period comparison in ${comparison.currency}`}>
             <h3 class="font-semibold">{comparison.currency} cost estimate</h3>
             <div class="overflow-x-auto">
               <table class="w-full text-left" aria-label={`Period totals in ${comparison.currency}`}>

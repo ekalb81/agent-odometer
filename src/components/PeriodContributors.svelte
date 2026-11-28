@@ -29,9 +29,9 @@
 
 <div class="flex flex-wrap gap-2" role="group" aria-label={`Cost breakdown in ${comparison.currency}`}>
   {#if showProjects}
-    <button type="button" class="rounded border border-edge px-2 py-1 aria-pressed:bg-accent-chip aria-pressed:text-accent-chipfg" aria-pressed={effectiveDimension === 'projects'} onclick={() => changeDimension('projects')}>By project</button>
+    <button type="button" class="rounded-sm border border-edge px-2 py-1 aria-pressed:bg-accent-chipbg aria-pressed:text-accent-chipfg" aria-pressed={effectiveDimension === 'projects'} onclick={() => changeDimension('projects')}>By project</button>
   {/if}
-  <button type="button" class="rounded border border-edge px-2 py-1 aria-pressed:bg-accent-chip aria-pressed:text-accent-chipfg" aria-pressed={effectiveDimension === 'models'} onclick={() => changeDimension('models')}>By model</button>
+  <button type="button" class="rounded-sm border border-edge px-2 py-1 aria-pressed:bg-accent-chipbg aria-pressed:text-accent-chipfg" aria-pressed={effectiveDimension === 'models'} onclick={() => changeDimension('models')}>By model</button>
 </div>
 {#if groups.length > 0}
   <div class="overflow-x-auto">
@@ -56,7 +56,7 @@
   <p class="text-ink-muted">No {effectiveDimension === 'projects' ? 'project' : 'model'} contributions in these periods.</p>
 {/if}
 {#if group}
-  <div class="space-y-2 rounded border border-edge p-2">
+  <div class="space-y-2 rounded-sm border border-edge p-2">
     <h4 class="font-semibold">Contributing sessions · {group.label}</h4>
     <p class="text-ink-muted">Costs are the session’s contribution to this row in each period.</p>
     <div class="overflow-x-auto">

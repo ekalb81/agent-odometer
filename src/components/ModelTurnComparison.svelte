@@ -131,7 +131,7 @@
       {:else}
         <label class="flex flex-wrap items-center gap-2">
           Task category
-          <select class="bg-panel border border-edge rounded px-2 py-1" value={categoryFilter} onchange={(event) => { category = event.currentTarget.value; page = 0; }}>
+          <select class="bg-panel border border-edge rounded-sm px-2 py-1" value={categoryFilter} onchange={(event) => { category = event.currentTarget.value; page = 0; }}>
             <option value="">All categories</option>
             {#each categories as option (option)}<option value={option}>{option}</option>{/each}
           </select>
