@@ -492,6 +492,9 @@ pub struct RecordedWorktreeRun {
 
 #[derive(Debug, Default, Clone, Serialize, Deserialize)]
 pub struct ClaudeWorktreeHistory {
+    /// Usage prefix covered by these runs. A longer ledger never borrows
+    /// labels from the last context in a shorter snapshot.
+    pub observed_events: usize,
     /// Can be after the final usage event, when the source first records a
     /// branch without any subsequent usage.
     pub first_branch_at: Option<usize>,
@@ -500,6 +503,7 @@ pub struct ClaudeWorktreeHistory {
 
 impl ClaudeWorktreeHistory {
     pub(crate) fn record(&mut self, event_index: usize, worktree: RecordedWorktree) {
+        self.observed_events = event_index + 1;
         if self.runs.last().map(|run| &run.worktree) == Some(&worktree)
             || (self.runs.is_empty() && worktree == RecordedWorktree::default())
         {

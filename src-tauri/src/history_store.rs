@@ -9265,6 +9265,7 @@ mod tests {
         let initialize = |events: &[(u64, u64, u64, &str)]| {
             let mut fixture = session("cache-write-duration-golden", 0);
             fixture.harness = claude_code_provider_id();
+            fixture.storage_id = crate::model::storage_id_for_session(&fixture.harness, &fixture.id);
             fixture.model = Some("claude-test".into());
             fixture.tokens_history = events
                 .iter()

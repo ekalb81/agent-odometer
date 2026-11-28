@@ -168,6 +168,7 @@ fn worktree_group(
     index: usize,
     grouping: WorktreeSpendGrouping,
 ) -> WorktreeGroup {
+    let history = history.filter(|history| index < history.observed_events);
     let context = history.and_then(|history| history.at(index));
     let branch = context.and_then(|context| context.branch.clone());
     let evidence = match history {
