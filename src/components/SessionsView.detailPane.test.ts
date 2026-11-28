@@ -495,7 +495,7 @@ describe('SessionsView wide-layout detail pane', () => {
     expect(within(cohort).getByText('280')).toBeVisible();
     expect(within(cohort).getByText('Mixed models').nextElementSibling).toHaveTextContent('1');
     await fireEvent.change(within(cohort).getByLabelText('Task category'), { target: { value: 'coding' } });
-    await fireEvent.click(within(cohort).getByRole('button', { name: 'Inspect turns for Codex · edit-model' }));
+    await fireEvent.click(within(cohort).getByRole('button', { name: /^Inspect turns for codex · edit-model$/i }));
     expect(within(cohort).queryByRole('button', { name: 'Fix login bug · Turn 1' })).not.toBeInTheDocument();
     await fireEvent.click(within(cohort).getByRole('button', { name: 'Fix login bug · Turn 2' }));
     expect(await screen.findByText('Make the recorded edit')).toBeVisible();
