@@ -1931,7 +1931,9 @@ impl HistoryStore {
         aggregate_keys: &[String],
         windows: &[RangeWindow],
     ) -> Result<Vec<HashMap<String, RangeTotals>>> {
-        self.range_totals_multi_for_scope_impl(session_keys, aggregate_keys, windows, None, false)
+        self.range_totals_multi_for_scope_impl(session_keys, aggregate_keys, windows, None, || {
+            Ok(())
+        })
     }
 
     pub(crate) fn range_totals_with_recorded_model_calls(
@@ -1940,7 +1942,14 @@ impl HistoryStore {
         aggregate_keys: &[String],
         windows: &[RangeWindow],
     ) -> Result<Vec<HashMap<String, RangeTotals>>> {
-        self.range_totals_multi_for_scope_impl(session_keys, aggregate_keys, windows, None, true)
+        self.range_totals_multi_with_options(
+            session_keys,
+            aggregate_keys,
+            windows,
+            None,
+            true,
+            || Ok(()),
+        )
     }
 
     pub(crate) fn range_totals_multi_with_control(
@@ -1949,7 +1958,7 @@ impl HistoryStore {
         windows: &[RangeWindow],
         control: &QueryControl,
     ) -> Result<Vec<HashMap<String, RangeTotals>>> {
-        self.range_totals_multi_for_scope_impl(keys, keys, windows, Some(control), false)
+        self.range_totals_multi_for_scope_impl(keys, keys, windows, Some(control), || Ok(()))
     }
 
     fn range_totals_multi_for_scope_impl(
@@ -1958,10 +1967,30 @@ impl HistoryStore {
         aggregate_keys: &[String],
         windows: &[RangeWindow],
         provided: Option<&QueryControl>,
+        after_proof: impl FnOnce() -> Result<()>,
+    ) -> Result<Vec<HashMap<String, RangeTotals>>> {
+        self.range_totals_multi_with_options(
+            session_keys,
+            aggregate_keys,
+            windows,
+            provided,
+            false,
+            after_proof,
+        )
+    }
+
+    fn range_totals_multi_with_options(
+        &self,
+        session_keys: &[String],
+        aggregate_keys: &[String],
+        windows: &[RangeWindow],
+        provided: Option<&QueryControl>,
         include_recorded_model_calls: bool,
+        after_proof: impl FnOnce() -> Result<()>,
     ) -> Result<Vec<HashMap<String, RangeTotals>>> {
         let (connection, control) = self.accounting_reader_with_control(provided)?;
         self.prove_accounting_on(&connection, aggregate_keys, windows, &control)?;
+        after_proof()?;
         let scope: std::collections::HashSet<_> = aggregate_keys.iter().collect();
         let fetched: std::collections::HashSet<_> = session_keys.iter().collect();
         if fetched.len() != session_keys.len()
@@ -1990,9 +2019,9 @@ impl HistoryStore {
     ) -> Result<()> {
         // Cap the extra raw-event work across both periods. The priced rollups
         // stay usable when a comparison exceeds the evidence budget.
-        let mut remaining = 200_000u64;
+        let mut remaining = 200_000i64;
         let mut counts = Vec::new();
-        let mut statement = connection.prepare_cached(
+        let mut statement = connection.prepare(
             "SELECT count(*), count(request_input_tokens)
              FROM (
                SELECT request_input_tokens
@@ -2011,7 +2040,7 @@ impl HistoryStore {
                     continue;
                 }
                 control.check()?;
-                let (usage_events, calls): (u64, u64) = statement.query_row(
+                let (usage_events, calls): (i64, i64) = statement.query_row(
                     params![
                         key,
                         from.timestamp_millis(),
@@ -2027,7 +2056,7 @@ impl HistoryStore {
                 }
                 remaining -= usage_events;
                 if calls == usage_events {
-                    counts.push((index, key.clone(), calls));
+                    counts.push((index, key.clone(), u64::try_from(calls)?));
                 }
             }
         }

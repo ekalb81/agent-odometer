@@ -45,7 +45,7 @@ it('compares chosen range bounds, isolates currencies, and opens the actual cont
   render(PeriodComparison, { active: true, sessionIds: ids, sessions: [claude, codex],
     projects: [{ key: 'merged', label: 'Merged project', sessionIds: ids }], projectLoaded: true, projectError: null, onReview });
   await fireEvent.click(screen.getByText('Compare periods', { selector: 'summary' }));
-  const input = (label: string, value: string) => fireEvent.input(screen.getByLabelText(label), { target: { value } });
+  const input = async (label: string, value: string) => fireEvent.input(await screen.findByLabelText(label), { target: { value } });
   await input('Period A start', '2026-03-07');
   await input('Period A end', '2026-03-08');
   await input('Period B start', '2026-03-08');
