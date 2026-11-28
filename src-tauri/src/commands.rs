@@ -892,6 +892,19 @@ pub async fn search_session_content(
 }
 
 #[tauri::command]
+pub async fn search_across_session_content(
+    state: State<'_, Arc<AppState>>,
+    request: crate::transcript_search::AcrossSearchRequest,
+) -> Result<crate::transcript_search::AcrossSearchPage, String> {
+    let state = state.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        crate::transcript_search::search_across_sessions(&state, request)
+    })
+    .await
+    .map_err(|_| "content_search_unavailable".to_owned())?
+}
+
+#[tauri::command]
 pub async fn resolve_retained_search_target(
     state: State<'_, Arc<AppState>>,
     target: crate::transcript_search::SearchTarget,

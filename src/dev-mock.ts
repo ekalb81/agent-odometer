@@ -11,8 +11,8 @@ import { actionPreviewFixture } from './dev-mock/action';
 import { mockCurated } from './dev-mock/curated';
 import { mockExperiments } from './dev-mock/experiments';
 import { workflowFixture } from './dev-mock/workflow';
-import { contentSearchFixture, retainedLandingFixture } from './dev-mock/contentSearch';
-import type { TranscriptSearchRequest, TranscriptSearchTarget } from './lib/types';
+import { acrossContentSearchFixture, contentSearchFixture, retainedLandingFixture } from './dev-mock/contentSearch';
+import type { AcrossTranscriptSearchRequest, TranscriptSearchRequest, TranscriptSearchTarget } from './lib/types';
 import type { TranscriptRequest } from './lib/types';
 import { integrationFixture } from './dev-mock/integration';
 import { mockRangePricing, mockSessionPricing, mockSummaryPricing, assertFixtureRates } from './dev-mock/pricing';
@@ -605,6 +605,8 @@ mockIPC((cmd, payload) => {
     }
     case 'search_session_content':
       return contentSearchFixture((payload as { request: TranscriptSearchRequest }).request, visualScenario === 'content-search-retained');
+    case 'search_across_session_content':
+      return acrossContentSearchFixture((payload as { request: AcrossTranscriptSearchRequest }).request, visualScenario === 'content-search-retained');
     case 'resolve_retained_search_target':
       return retainedLandingFixture((payload as { target: TranscriptSearchTarget }).target);
     case 'get_session_details': {

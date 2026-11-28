@@ -6,6 +6,10 @@ use crate::{
 };
 use regex::{Regex, RegexBuilder};
 use serde::{Deserialize, Serialize};
+use std::{
+    collections::HashSet,
+    time::{Duration, Instant},
+};
 
 /// Tool bodies require a separate explicit choice for calls and results. Old
 /// saved queries that omit scope retain conversation-only behavior.
@@ -331,6 +335,14 @@ pub fn search_for_session(state: &AppState, request: SearchRequest) -> Result<Se
         return Err("empty_content_scope".into());
     }
     let matcher = matcher(&request.query)?;
+    search_session_page(state, request, &matcher)
+}
+
+fn search_session_page(
+    state: &AppState,
+    request: SearchRequest,
+    matcher: &Regex,
+) -> Result<SearchPage, String> {
     if request.cursor.as_ref().is_some_and(|cursor| {
         cursor.session_id != request.session_id
             || cursor.query != request.query
@@ -364,7 +376,7 @@ pub fn search_for_session(state: &AppState, request: SearchRequest) -> Result<Se
                 next_turn,
             )
             .map_err(|_| "retained_target_unavailable".to_string())?;
-        let (page, next) = retained_page(&request.session_id, incomplete, messages, &matcher);
+        let (page, next) = retained_page(&request.session_id, incomplete, messages, matcher);
         position = next;
         page
     } else {
@@ -386,7 +398,7 @@ pub fn search_for_session(state: &AppState, request: SearchRequest) -> Result<Se
             return Err("search_cursor_invalid".into());
         }
         let (hits, unrecognized) =
-            search_records(&request.session_id, request.scope, &matcher, &page.records);
+            search_records(&request.session_id, request.scope, matcher, &page.records);
         let mut issues = page.issues;
         if unrecognized {
             issues.push("unrecognized_content_not_searched".into());
@@ -418,6 +430,152 @@ pub fn search_for_session(state: &AppState, request: SearchRequest) -> Result<Se
         position,
     });
     Ok(result)
+}
+
+/// Each desktop pass receives only one small slice of the current session
+/// selection. The caller advances to the next slice after exhausting this one.
+const MAX_SESSION_BATCH: usize = 16;
+const MAX_PAGES_PER_BATCH: usize = 24;
+// Checked between pages. An individual bounded transcript or retained page
+// can run past this soft limit.
+const ACROSS_PASS_BUDGET: Duration = Duration::from_millis(250);
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AcrossSearchCursor {
+    pub session_ids: Vec<String>,
+    pub query: String,
+    pub scope: ContentScope,
+    pub session_index: usize,
+    pub position: Option<SearchPosition>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AcrossSearchRequest {
+    pub session_ids: Vec<String>,
+    pub query: String,
+    #[serde(default)]
+    pub scope: ContentScope,
+    pub cursor: Option<AcrossSearchCursor>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct AcrossSearchPage {
+    pub hits: Vec<SearchHit>,
+    pub next_cursor: Option<AcrossSearchCursor>,
+    /// Sessions either matched or examined as far as their sources allowed.
+    pub finished_sessions: usize,
+    /// Sessions without a match whose source coverage was incomplete.
+    pub incomplete_unmatched_sessions: usize,
+    pub scanned_records: usize,
+    pub scanned_messages: usize,
+}
+
+pub fn search_across_sessions(
+    state: &AppState,
+    request: AcrossSearchRequest,
+) -> Result<AcrossSearchPage, String> {
+    search_across_pages(request, |request, matcher| {
+        search_session_page(state, request, matcher)
+    })
+}
+
+fn search_across_pages(
+    request: AcrossSearchRequest,
+    mut next_page: impl FnMut(SearchRequest, &Regex) -> Result<SearchPage, String>,
+) -> Result<AcrossSearchPage, String> {
+    let AcrossSearchRequest {
+        session_ids,
+        query,
+        scope,
+        cursor,
+    } = request;
+    if session_ids.is_empty()
+        || session_ids.len() > MAX_SESSION_BATCH
+        || session_ids.iter().any(|id| id.is_empty() || id.len() > 256)
+        || session_ids.iter().collect::<HashSet<_>>().len() != session_ids.len()
+    {
+        return Err("invalid_search_session_batch".into());
+    }
+    if !scope.conversation && !scope.tool_calls && !scope.tool_results {
+        return Err("empty_content_scope".into());
+    }
+    let matcher = matcher(&query)?;
+    let (mut index, mut position) = match cursor {
+        Some(cursor)
+            if cursor.session_ids == session_ids
+                && cursor.session_index < session_ids.len()
+                && cursor.scope == scope
+                && cursor.query == query =>
+        {
+            (cursor.session_index, cursor.position)
+        }
+        Some(_) => return Err("search_cursor_invalid".into()),
+        None => (0, None),
+    };
+    let initial_index = index;
+    let mut hits = Vec::new();
+    let mut incomplete_unmatched_sessions = 0;
+    let mut scanned_records = 0;
+    let mut scanned_messages = 0;
+    let started = Instant::now();
+    for page_number in 0..MAX_PAGES_PER_BATCH {
+        if page_number > 0 && started.elapsed() >= ACROSS_PASS_BUDGET {
+            break;
+        }
+        let Some(session_id) = session_ids.get(index) else {
+            break;
+        };
+        let cursor = position.take().map(|position| SearchCursor {
+            session_id: session_id.clone(),
+            query: query.clone(),
+            scope,
+            position,
+        });
+        match next_page(
+            SearchRequest {
+                session_id: session_id.clone(),
+                query: query.clone(),
+                scope,
+                cursor,
+            },
+            &matcher,
+        ) {
+            Ok(page) => {
+                scanned_records += page.scanned_records;
+                scanned_messages += page.scanned_messages;
+                if let Some(hit) = page.hits.into_iter().next() {
+                    // A positive discovery result needs one exact occurrence.
+                    // Leave further occurrences to the in-session search.
+                    hits.push(hit);
+                } else if let Some(cursor) = page.next_cursor {
+                    position = Some(cursor.position);
+                    continue;
+                } else if !page.source_complete {
+                    incomplete_unmatched_sessions += 1;
+                }
+            }
+            // One source changing mid-search must not stop unrelated sessions.
+            Err(_) => incomplete_unmatched_sessions += 1,
+        }
+        index += 1;
+    }
+    let next_cursor = (index < session_ids.len()).then_some(AcrossSearchCursor {
+        session_ids,
+        query,
+        scope,
+        session_index: index,
+        position,
+    });
+    Ok(AcrossSearchPage {
+        hits,
+        next_cursor,
+        finished_sessions: index - initial_index,
+        incomplete_unmatched_sessions,
+        scanned_records,
+        scanned_messages,
+    })
 }
 
 #[derive(Debug, Serialize)]
@@ -535,6 +693,141 @@ mod tests {
         assert_eq!(hits.len(), 3);
         assert_eq!(hits[0].content_kind, "tool_result");
         assert_eq!(hits[1].content_kind, "tool_call");
+    }
+
+    #[test]
+    fn across_sessions_keeps_one_exact_hit_and_does_not_stop_on_an_unavailable_source() {
+        let request = AcrossSearchRequest {
+            session_ids: vec!["missing".into(), "match".into(), "no-match".into()],
+            query: "needle".into(),
+            scope: ContentScope::default(),
+            cursor: None,
+        };
+        let result = search_across_pages(request, |request, matcher| {
+            if request.session_id == "missing" {
+                return Err("source_changed".into());
+            }
+            let hits = if request.session_id == "match" {
+                ["first", "second"]
+                    .into_iter()
+                    .map(|record_id| SearchHit {
+                        target: SearchTarget::SourceRecord {
+                            session_id: request.session_id.clone(),
+                            record_id: record_id.into(),
+                            block_index: 1,
+                        },
+                        content_kind: "text".into(),
+                        snippet: snippet("found the needle", matcher).unwrap(),
+                    })
+                    .collect()
+            } else {
+                vec![]
+            };
+            Ok(test_search_page(hits, None))
+        })
+        .unwrap();
+
+        assert_eq!(result.finished_sessions, 3);
+        assert_eq!(result.incomplete_unmatched_sessions, 1);
+        assert!(result.next_cursor.is_none());
+        assert_eq!(result.hits.len(), 1);
+        assert!(matches!(
+            &result.hits[0].target,
+            SearchTarget::SourceRecord { session_id, record_id, block_index }
+                if session_id == "match" && record_id == "first" && *block_index == 1
+        ));
+    }
+
+    fn test_search_page(hits: Vec<SearchHit>, next_cursor: Option<SearchCursor>) -> SearchPage {
+        SearchPage {
+            phase: SearchPhase::Source,
+            hits,
+            source_complete: next_cursor.is_none(),
+            next_cursor,
+            issues: vec![],
+            retained_complete: false,
+            scanned_records: 1,
+            scanned_messages: 0,
+        }
+    }
+
+    #[test]
+    fn across_sessions_bounds_each_pass_and_checks_the_continuation_scope() {
+        let session_ids = vec!["long-source".to_string(), "next-source".to_string()];
+        let query = "needle".to_string();
+        let scope = ContentScope::default();
+        let first = search_across_pages(
+            AcrossSearchRequest {
+                session_ids: session_ids.clone(),
+                query: query.clone(),
+                scope,
+                cursor: None,
+            },
+            |request, _| {
+                assert_eq!(request.session_id, "long-source");
+                let offset = match request.cursor.map(|cursor| cursor.position) {
+                    Some(SearchPosition::Source { cursor, .. }) => cursor.offset,
+                    _ => 0,
+                };
+                Ok(test_search_page(
+                    vec![],
+                    Some(SearchCursor {
+                        session_id: request.session_id.clone(),
+                        query: request.query,
+                        scope,
+                        position: SearchPosition::Source {
+                            cursor: TranscriptCursor {
+                                session_id: request.session_id,
+                                source_id: "source".into(),
+                                generation: "generation".into(),
+                                offset: offset + 1,
+                                record_start: offset + 1,
+                                partial: false,
+                            },
+                            incomplete: false,
+                        },
+                    }),
+                ))
+            },
+        )
+        .unwrap();
+        assert!((1..=MAX_PAGES_PER_BATCH).contains(&first.scanned_records));
+        assert_eq!(first.finished_sessions, 0);
+        let cursor = first.next_cursor.unwrap();
+        let invalid = search_across_pages(
+            AcrossSearchRequest {
+                session_ids: session_ids.iter().cloned().rev().collect(),
+                query: query.clone(),
+                scope,
+                cursor: Some(cursor.clone()),
+            },
+            |_, _| panic!("changed scope must never access transcript data"),
+        );
+        assert_eq!(invalid.unwrap_err(), "search_cursor_invalid");
+
+        let continued = search_across_pages(
+            AcrossSearchRequest {
+                session_ids,
+                query,
+                scope,
+                cursor: Some(cursor),
+            },
+            |request, _| {
+                if request.session_id == "long-source" {
+                    assert!(matches!(
+                        request.cursor.unwrap().position,
+                        SearchPosition::Source { cursor, .. } if cursor.offset == first.scanned_records as u64
+                    ));
+                } else {
+                    assert!(request.cursor.is_none());
+                }
+                Ok(test_search_page(vec![], None))
+            },
+        )
+        .unwrap();
+        assert_eq!(continued.finished_sessions, 2);
+        assert_eq!(continued.incomplete_unmatched_sessions, 0);
+        assert!(continued.next_cursor.is_none());
     }
 
     #[test]

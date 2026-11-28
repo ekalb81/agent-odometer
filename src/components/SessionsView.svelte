@@ -1,6 +1,7 @@
 <script lang="ts">
   import { accountingUnavailable, hasVerifiedTokens, unavailableTokens } from '../lib/accountingAvailability';
   import ExecutionBoard from './ExecutionBoard.svelte';
+  import TranscriptSearch from './TranscriptSearch.svelte';
   import { onDestroy, onMount, tick, untrack } from 'svelte';
   import { organizationStore } from '../lib/stores/organization.svelte';
   import { matchesOrganization } from '../lib/organization';
@@ -15,7 +16,7 @@
   import { formatCredits, harnessCurrency } from '../lib/currency';
   import { formatCompactTokens } from '../lib/format';
   import { getSessionPricing, getSessionDetails, listExternalEvents, onConfigEvent, sessionsInRanges, prepareSessionSummaryExport, publishSessionSummaryExport } from '../lib/ipc';
-  import type { ExternalEvent, Harness, RangeTotals, RateCard, SummaryPricing, Session } from '../lib/types';
+  import type { AcrossTranscriptSearchSelection, ExternalEvent, Harness, RangeTotals, RateCard, SummaryPricing, Session } from '../lib/types';
   import type { FilterState } from './Filters.svelte';
   import { rangeLabelFor } from '../lib/dateRange';
   import { findingRuleTitle, optimizationSummaryOrCount } from '../lib/optimization';
@@ -294,6 +295,29 @@
     return out;
   })());
   const filteredIds = $derived(filtered.map((session) => session.storage_id));
+  let contentSearchSelection = $state.raw<AcrossTranscriptSearchSelection | null>(null);
+
+  function openContentSearch(): void {
+    const candidates = [...new Map(filtered.map(session => [session.storage_id, session])).values()]
+      .sort((left, right) => right.last_event_at.localeCompare(left.last_event_at)
+        || left.storage_id.localeCompare(right.storage_id))
+      .map(session => {
+        const resolvedProject = projectStore.forSession(session);
+        return {
+          id: session.storage_id,
+          title: sessionName(session).slice(0, 120),
+          provider: session.harness,
+          providerLabel: providersStore.displayName(session.harness),
+          project: resolvedProject?.project_key ?? session.project_key ?? 'missing:',
+          projectLabel: resolvedProject?.label ?? session.project_label ?? 'Unassigned project',
+        };
+      });
+    contentSearchSelection = {
+      candidates,
+      dateLabel: windowLabel,
+      discoveryComplete: scanStore.status.complete && historyStore.status.status !== 'pending',
+    };
+  }
   // Store flushes rebuild `filteredNoDate` wholesale, so a plain `.map` hands
   // out a fresh array identity every couple of seconds even when the id list is
   // unchanged. Consumers that key `$effect`s on this prop (ToolImpact,
@@ -2211,6 +2235,9 @@
       <button type="button" class="workspace-tab" aria-pressed={analyticsOpen} onclick={() => analyticsOpen = true}>Analytics</button>
     </nav>
     <span class="text-ink-muted">{harness === 'all' ? 'All providers' : providersStore.displayName(harness)} · {windowLabel} · {filtered.length} matching sessions</span>
+    {#if !analyticsOpen}
+      <button type="button" class="workspace-tab" onclick={openContentSearch}>Search transcripts</button>
+    {/if}
     {#if returnToAnalytics && !analyticsOpen}<button type="button" class="text-accent-chipfg underline" onclick={() => analyticsOpen = true}>Back to analytics</button>{/if}
     <details class="ml-auto relative projection-export">
       <summary class="cursor-pointer rounded-md border border-edge px-3 py-1">Export projection</summary>
@@ -2661,6 +2688,7 @@
   }
 </style>
 
+{#if active && contentSearchSelection}<TranscriptSearch selection={contentSearchSelection} onclose={() => { contentSearchSelection = null; }} />{/if}
 {#if executionBoardInitialId}<ExecutionBoard sessions={Array.from(sessionsStore.map.values())} initialId={executionBoardInitialId} onclose={() => { executionBoardInitialId = null; }} />{/if}
 {#if !isWide}
   <dialog bind:this={detailDialog} class="session-dialog" aria-label="Session details" oncancel={(event) => { event.preventDefault(); closeDetails(); }}>

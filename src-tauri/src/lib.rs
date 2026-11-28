@@ -90,9 +90,10 @@ use commands::{
     record_frontend_performance, record_workflow_measurement, recover_history,
     repair_turn_receipt_integrations, resolve_projects, resolve_retained_search_target,
     resolve_working_directories, retry_history_open, reveal_in_file_manager, save_search,
-    scan_git_outcomes, search_session_content, sessions_in_ranges, set_config, set_project_alias,
-    set_quota_config, set_rates, set_retention_policy, set_tray_totals, set_widget_settings,
-    set_workflow_finding_suppression, test_integration_client, unmerge_project, write_export,
+    scan_git_outcomes, search_across_session_content, search_session_content, sessions_in_ranges,
+    set_config, set_project_alias, set_quota_config, set_rates, set_retention_policy,
+    set_tray_totals, set_widget_settings, set_workflow_finding_suppression,
+    test_integration_client, unmerge_project, write_export,
 };
 use config::Config;
 use std::sync::Arc;
@@ -167,6 +168,7 @@ pub fn run() {
             get_transcript_page,
             commands::get_execution_page,
             search_session_content,
+            search_across_session_content,
             resolve_retained_search_target,
             get_session_pricing,
             get_subscription_usage,

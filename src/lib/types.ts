@@ -1502,6 +1502,43 @@ export interface TranscriptSearchPage {
   scanned_records: number;
   scanned_messages: number;
 }
+export interface AcrossTranscriptSearchCursor {
+  session_ids: string[];
+  query: string;
+  scope: TranscriptContentScope;
+  session_index: number;
+  position: TranscriptSearchPosition | null;
+}
+
+export interface AcrossTranscriptSearchRequest {
+  session_ids: string[];
+  query: string;
+  scope: TranscriptContentScope;
+  cursor: AcrossTranscriptSearchCursor | null;
+}
+
+export interface AcrossTranscriptSearchPage {
+  hits: TranscriptSearchHit[];
+  next_cursor: AcrossTranscriptSearchCursor | null;
+  finished_sessions: number;
+  incomplete_unmatched_sessions: number;
+  scanned_records: number;
+  scanned_messages: number;
+}
+
+export interface AcrossTranscriptSearchSelection {
+  candidates: {
+    id: string;
+    title: string;
+    provider: string;
+    providerLabel: string;
+    project: string;
+    projectLabel: string;
+  }[];
+  dateLabel: string;
+  discoveryComplete: boolean;
+}
+
 export interface RetainedSearchLanding {
   target: TranscriptSearchTarget;
   text: string;

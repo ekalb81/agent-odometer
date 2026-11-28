@@ -1,11 +1,29 @@
 <script lang="ts">
   import { onMount, tick } from 'svelte';
-  import { searchSessionContent, resolveRetainedSearchTarget } from '../lib/ipc';
-  import type { TranscriptSearchCursor, TranscriptSearchPage, TranscriptSearchHit, TranscriptSearchTarget, RetainedSearchLanding } from '../lib/types';
+  import { searchAcrossSessionContent, searchSessionContent, resolveRetainedSearchTarget } from '../lib/ipc';
+  import type { AcrossTranscriptSearchCursor, AcrossTranscriptSearchPage, AcrossTranscriptSearchSelection, TranscriptSearchCursor, TranscriptSearchPage, TranscriptSearchHit, TranscriptSearchTarget, RetainedSearchLanding } from '../lib/types';
   import TranscriptInspector from './TranscriptInspector.svelte';
-  let { sessionId, onclose }: { sessionId: string; onclose: () => void } = $props();
+  type Props = ({ sessionId: string; selection?: never } | { selection: AcrossTranscriptSearchSelection; sessionId?: never }) & { onclose: () => void };
+  let { sessionId, selection, onclose }: Props = $props();
+  const batchSize = 16; // Matches the Rust request limit.
+  let provider = $state('');
+  let project = $state('');
+  let acrossPage = $state<AcrossTranscriptSearchPage | null>(null);
+  let acrossCursor = $state<AcrossTranscriptSearchCursor | null>(null);
+  let batchStart = $state(0);
+  let finished = $state(0);
+  let incomplete = $state(0);
+  let matches = $state(0);
+  const providers = $derived(new Map(selection?.candidates.map(candidate => [candidate.provider, candidate.providerLabel])));
+  const providersCandidates = $derived(selection?.candidates.filter(candidate => !provider || candidate.provider === provider) ?? []);
+  const projects = $derived([...new Map(providersCandidates.map(candidate => [candidate.project, candidate.projectLabel])).entries()]
+    .sort((a, b) => a[1].localeCompare(b[1])));
+  const candidates = $derived(providersCandidates.filter(candidate => !project || candidate.project === project));
+  const candidateById = $derived(new Map(candidates.map(candidate => [candidate.id, candidate])));
+  const hasMoreAcross = $derived(Boolean(acrossCursor) || batchStart < candidates.length);
   let dialog: HTMLDialogElement;
   let landingElement = $state<HTMLElement>();
+  let acrossHeading = $state<HTMLHeadingElement>();
   let query = $state('');
   let conversation = $state(true);
   let toolCalls = $state(false);
@@ -23,10 +41,12 @@
   function invalidate(): void {
     generation++;
     page = null; loading = false; error = null;
+    acrossPage = null; acrossCursor = null; batchStart = 0; finished = 0; incomplete = 0; matches = 0;
     sourceTarget = null; landing = null; opening = false; landingError = false;
   }
   $effect(() => {
-    void sessionId;
+    void sessionId; void selection;
+    provider = ''; project = '';
     query = ''; conversation = true; toolCalls = false; toolResults = false;
     invalidate();
     return () => { generation++; };
@@ -34,7 +54,7 @@
   onMount(() => { dialog.showModal(); return () => { generation++; }; });
 
   async function search(cursor: TranscriptSearchCursor | null = null): Promise<void> {
-    if (!query.trim() || emptyScope) return;
+    if (!sessionId || !query.trim() || emptyScope) return;
     const request = ++generation;
     page = null; landing = null; landingError = false; opening = false; error = null; loading = true;
     try {
@@ -44,6 +64,32 @@
       if (request === generation) error = 'The search could not finish. The source or retained snapshot may have changed. Search again from the start.';
     } finally { if (request === generation) loading = false; }
   }
+  async function searchAcross(reset = false): Promise<void> {
+    if (!query.trim() || emptyScope || !candidates.length || loading || opening) return;
+    if (reset) invalidate();
+    const request = ++generation;
+    const session_ids = candidates.slice(batchStart, batchStart + batchSize).map(candidate => candidate.id);
+    landing = null; landingError = false; error = null; loading = true;
+    try {
+      const result = await searchAcrossSessionContent({
+        session_ids, query, scope: { conversation, tool_calls: toolCalls, tool_results: toolResults }, cursor: acrossCursor,
+      });
+      if (request !== generation) return;
+      acrossPage = result;
+      finished += result.finished_sessions;
+      incomplete += result.incomplete_unmatched_sessions;
+      matches += result.hits.length;
+      acrossCursor = result.next_cursor;
+      if (!acrossCursor) batchStart += session_ids.length;
+      if (!reset && !hasMoreAcross) {
+        await tick();
+        if (request === generation) acrossHeading?.focus();
+      }
+    } catch {
+      if (request === generation) error = 'This search pass could not finish. Retry it or search again from the start.';
+    } finally { if (request === generation) loading = false; }
+  }
+
   async function open(hit: TranscriptSearchHit): Promise<void> {
     if (hit.target.kind === 'source_record') { sourceTarget = hit.target; return; }
     const request = ++generation;
@@ -74,31 +120,60 @@
   }
 </script>
 
+{#snippet result(hit: TranscriptSearchHit, title?: string, detail?: string)}
+  <article>
+    {#if title}<h3>{title}</h3>{/if}
+    {#if detail}<p>{detail}</p>{/if}
+    <button type="button" disabled={opening || loading} onclick={() => open(hit)}>Open {hit.target.kind === 'source_record' ? 'source record' : 'retained message'} · {label(hit.content_kind)}</button>
+    <pre>{hit.snippet.truncated_before ? '…' : ''}{hit.snippet.text.slice(0, hit.snippet.match_start)}<mark>{hit.snippet.text.slice(hit.snippet.match_start, hit.snippet.match_end)}</mark>{hit.snippet.text.slice(hit.snippet.match_end)}{hit.snippet.truncated_after ? '…' : ''}</pre>
+  </article>
+{/snippet}
+
 <dialog bind:this={dialog} onclose={onclose} onkeydown={(event) => { if (event.key === 'Escape') event.stopPropagation(); }} aria-labelledby="content-search-heading">
   <div class="search">
-    <header><div><h2 id="content-search-heading">Search session content</h2><p>Local, literal search · conversation messages selected by default</p></div><button type="button" onclick={() => dialog.close()}>Close search</button></header>
-    <form onsubmit={(event) => { event.preventDefault(); void search(); }}>
-      <label class="query">Find text <input bind:value={query} oninput={invalidate} maxlength="256" placeholder="Search this session’s messages" /></label>
+    <header><div><h2 id="content-search-heading">{selection ? 'Search transcripts' : 'Search session content'}</h2><p>Local, literal search · conversation messages selected by default</p></div><button type="button" onclick={() => dialog.close()}>Close search</button></header>
+    <form onsubmit={(event) => { event.preventDefault(); if (selection) void searchAcross(true); else void search(); }}>
+      <label class="query">Find text <input bind:value={query} oninput={invalidate} maxlength="256" placeholder={selection ? 'Search messages in matching sessions' : 'Search this session’s messages'} /></label>
+      {#if selection}
+        <div class="search-filters">
+          <label>Provider <select bind:value={provider} onchange={() => { project = ''; invalidate(); }}><option value="">Any visible provider</option>{#each providers as [id, name] (id)}<option value={id}>{name}</option>{/each}</select></label>
+          <label>Project <select bind:value={project} onchange={invalidate}><option value="">All projects</option>{#each projects as [id, name] (id)}<option value={id}>{name}</option>{/each}</select></label>
+        </div>
+        <p class="scope">{selection.dateLabel} · {candidates.length} {candidates.length === 1 ? 'session' : 'sessions'} in the current Sessions filters. Date filters select sessions by overlap.</p>
+      {/if}
       <fieldset><legend>Content to search</legend>
         <label><input type="checkbox" bind:checked={conversation} onchange={invalidate} /> Conversation messages</label>
         <label><input type="checkbox" bind:checked={toolCalls} onchange={invalidate} /> Tool call arguments</label>
         <label><input type="checkbox" bind:checked={toolResults} onchange={invalidate} /> Tool results and errors</label>
       </fieldset>
-      <button type="submit" disabled={!query.trim() || emptyScope}>Search from start</button>
+      <button type="submit" disabled={!query.trim() || emptyScope || (selection && (!candidates.length || loading || opening))}>Search from start</button>
     </form>
     <div class="results" aria-busy={loading}>
-      {#if loading}<p role="status">Searching a bounded content page…</p>{/if}
+      {#if loading}<p role="status">{selection ? 'Searching transcripts…' : 'Searching a bounded content page…'}</p>{/if}
       {#if error}<p role="alert">{error}</p>{/if}
+      {#if selection && !selection.discoveryComplete}<p role="status">Session discovery or history was still loading when this search opened. Reopen it to include newly available sessions.</p>{/if}
+      {#if selection && candidates.length === 0}<p>No sessions are in this search scope.</p>{/if}
+      {#if acrossPage}
+        <h3 bind:this={acrossHeading} tabindex="-1">Matching sessions</h3>
+        <p role="status">{finished} of {candidates.length} sessions checked · {matches} {matches === 1 ? 'matching session' : 'matching sessions'} so far. Shows one match per session.</p>
+        <p>Examined {acrossPage.scanned_records} source records and {acrossPage.scanned_messages} retained fields in this pass.</p>
+        {#if incomplete}<p>Incomplete source coverage in {incomplete} {incomplete === 1 ? 'session' : 'sessions'} without a match. Unsearched content may contain additional matches.</p>{/if}
+        {#if acrossPage.hits.length === 0}<p>No matches in this search pass.</p>{/if}
+        {#each acrossPage.hits as hit (hit.target.session_id)}
+          {@const candidate = candidateById.get(hit.target.session_id)}
+          {@render result(hit, candidate?.title, candidate ? candidate.providerLabel + ' · ' + candidate.projectLabel : undefined)}
+        {/each}
+        {#if hasMoreAcross}
+          <button type="button" disabled={loading || opening} onclick={() => searchAcross()}>Continue search</button>
+        {/if}
+      {/if}
       {#if page}
         <h3>{page.phase === 'source' ? 'Source record matches' : 'Retained message matches'}</h3>
         <p>{page.phase === 'source' ? 'Matching records' : 'Matching retained fields'} on this page: {page.hits.length}. Examined {page.phase === 'source' ? `${page.scanned_records} source records` : `${page.scanned_messages} retained fields`}.</p>
         {#if page.issues.length}<p role="status">{page.issues.map(issueLabel).join('; ')}.</p>{/if}
         {#if page.hits.length === 0}<p>No matches in the examined {page.phase === 'source' ? 'source' : 'retained'} page.</p>{/if}
         {#each page.hits as hit, index (index)}
-          <article>
-            <button type="button" disabled={opening} onclick={() => open(hit)}>Open {hit.target.kind === 'source_record' ? 'source record' : 'retained message'} · {label(hit.content_kind)}</button>
-            <pre>{hit.snippet.truncated_before ? '…' : ''}{hit.snippet.text.slice(0, hit.snippet.match_start)}<mark>{hit.snippet.text.slice(hit.snippet.match_start, hit.snippet.match_end)}</mark>{hit.snippet.text.slice(hit.snippet.match_end)}{hit.snippet.truncated_after ? '…' : ''}</pre>
-          </article>
+          {@render result(hit)}
         {/each}
         {#if page.source_complete}<p>Reached the current source end for this search. Match counts describe each page, not every occurrence.</p>
         {:else}<p>Source coverage is partial. Unsearched or unavailable content may contain more matches.</p>{/if}
@@ -128,12 +203,17 @@
   p { margin: 8px 0; font-size: 12px; color: var(--muted); }
   form { display: grid; gap: 12px; margin: 16px 0; flex-shrink: 0; }
   .query { display: grid; gap: 6px; font-size: 13px; }
-  input:not([type]) { background: var(--card); border: 1px solid var(--border); border-radius: 6px; padding: 8px; }
+  .search-filters { display: flex; flex-wrap: wrap; gap: 8px 16px; }
+  .search-filters label { display: grid; gap: 4px; min-width: 0; max-width: 100%; }
+  .search-filters select { max-width: min(100%, 20rem); }
+  .scope { margin: 0; }
+  input:not([type]), select { background: var(--card); border: 1px solid var(--border); border-radius: 6px; padding: 8px; }
   fieldset { display: flex; gap: 14px; flex-wrap: wrap; font-size: 12px; } legend { margin-bottom: 6px; color: var(--muted); } fieldset label { display: flex; gap: 6px; align-items: center; }
   button { font-size: 12px; color: var(--accent); background: var(--card); border: 1px solid var(--border); padding: 6px 10px; border-radius: 6px; width: fit-content; } button:disabled { opacity: .45; } button:hover:enabled { background: var(--panel); }
   article, .landing { background: var(--card); border: 1px solid var(--border); padding: 12px; margin: 12px 0; border-radius: 8px; }
   pre { white-space: pre-wrap; overflow-wrap: anywhere; font-size: 12px; margin: 10px 0 0; font-family: inherit; }
   mark { background: #a68e2440; color: inherit; }
-  .landing:focus, button:focus-visible, input:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+  .landing:focus, button:focus-visible, input:focus-visible, select:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+  @media (max-height: 570px) { .search { overflow: auto; } .results { overflow: visible; flex: none; } }
   @media (max-width: 600px) { .search { padding: 14px; } header { flex-wrap: wrap; } fieldset { flex-direction: column; gap: 8px; } }
 </style>

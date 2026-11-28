@@ -6,7 +6,7 @@ import type { AnnotationIdentity, AnnotationEdit, OrganizationSummary, SessionAn
 import { listen, type UnlistenFn } from '@tauri-apps/api/event';
 import type { SummaryPricing } from './types';
 import type { TranscriptPage, TranscriptRequest, ExecutionPage } from './types';
-import type { TranscriptSearchRequest, TranscriptSearchPage, TranscriptSearchTarget, RetainedSearchLanding } from './types';
+import type { AcrossTranscriptSearchRequest, AcrossTranscriptSearchPage, TranscriptSearchRequest, TranscriptSearchPage, TranscriptSearchTarget, RetainedSearchLanding } from './types';
 import type { IntegrationClient, IntegrationScope, IntegrationChange, IntegrationCenterReport, IntegrationPreview, IntegrationApplyResult, IntegrationVerifyReport } from './types';
 import type { SpeedQuery, SpeedReport } from './types';
 import type { WorkflowReport, WorkflowRequest, FindingSuppressionEdit, ControlledActionDraft, ControlledActionPreview } from './types';
@@ -116,6 +116,10 @@ export function searchSessionContent(request: TranscriptSearchRequest): Promise<
 }
 
 /** Resolve a retained field by its lineage and snapshot, never a nearby turn. */
+export function searchAcrossSessionContent(request: AcrossTranscriptSearchRequest): Promise<AcrossTranscriptSearchPage> {
+  return invoke<AcrossTranscriptSearchPage>('search_across_session_content', { request });
+}
+
 export function resolveRetainedSearchTarget(target: TranscriptSearchTarget): Promise<RetainedSearchLanding> {
   return invoke<RetainedSearchLanding>('resolve_retained_search_target', { target });
 }
