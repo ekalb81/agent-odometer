@@ -645,6 +645,7 @@ fn build_session(
         agent_path: None,
         agent_nickname: None,
         file_path: format!("C:/synthetic-sessions/session-{index:06}.jsonl"),
+        gemini_source: None,
         source_availability: SourceAvailability::Present,
         lifecycle: odometer_lib::model::SessionLifecycle::Present,
         archived: true,

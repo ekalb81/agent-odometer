@@ -365,6 +365,9 @@ pub fn price_session_details(
     let dated_included_allowance = is_codex
         .then(|| time_aware_surface(&session, rates, PricingSurface::CodexIncludedAllowance))
         .flatten();
+    // Keep the raw-source digest in the local archive and scan cache.
+    let mut session = session;
+    session.gemini_source = None;
     SessionDetails {
         session,
         pricing: SessionPricing {

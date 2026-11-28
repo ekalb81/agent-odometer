@@ -4756,11 +4756,129 @@ fn reconcile_session(
     Ok(key)
 }
 
+/// Gemini's recorder appends full revisions of a message. A change in its
+/// projected events can therefore be an append of the same source, even
+/// though it is not an append of those events.
+fn match_gemini_observation(
+    transaction: &Transaction<'_>,
+    source_path: &Path,
+    path_key: &str,
+    identity: &str,
+    fingerprint: &str,
+    incoming: &Session,
+) -> Result<Option<(String, SnapshotPolicy)>> {
+    let Some(source) = &incoming.gemini_source else {
+        return Ok(None);
+    };
+    let mut statement = transaction.prepare(
+        "SELECT d.session_key, s.session_json, d.first_event_fingerprint, l.artifact_key
+         FROM durable_sessions d
+         JOIN session_snapshots s ON s.session_key=d.session_key AND s.version=d.current_snapshot_version
+         LEFT JOIN source_locations l ON l.session_key=d.session_key AND l.path=?2
+         WHERE d.identity_key=?1
+         ORDER BY l.path IS NOT NULL DESC",
+    )?;
+    let mut rows = statement.query(params![identity, path_key])?;
+    let mut matched = None;
+    while let Some(row) = rows.next()? {
+        let key: String = row.get(0)?;
+        let raw: Vec<u8> = row.get(1)?;
+        let current_fingerprint: String = row.get(2)?;
+        let bound_artifact: Option<String> = row.get(3)?;
+        let current: Session = serde_json::from_slice(&raw)
+            .with_context(|| format!("corrupt Gemini snapshot for {key}"))?;
+        if !provisional_metadata_matches(incoming, &current) {
+            continue;
+        }
+        let compatible = histories_share_lineage(&incoming.tokens_history, &current.tokens_history);
+        // Compatible projections with the same fingerprint use ordinary
+        // reconciliation, unless the strict source ordering can change which
+        // snapshot is kept (for example, an older copy with the same time).
+        if compatible
+            && fingerprint == current_fingerprint
+            && incoming.tokens_history.len() > current.tokens_history.len()
+        {
+            continue;
+        }
+        let policy = match &current.gemini_source {
+            Some(prior) if source.bytes > prior.bytes => {
+                if compatible
+                    && fingerprint == current_fingerprint
+                    && incoming.tokens_history.len() >= current.tokens_history.len()
+                {
+                    continue;
+                }
+                if !crate::gemini_parser::proves_append(source_path, prior, source)? {
+                    continue;
+                }
+                if compatible && incoming.tokens_history.len() >= current.tokens_history.len() {
+                    SnapshotPolicy::Source
+                } else {
+                    SnapshotPolicy::GeminiRevision
+                }
+            }
+            Some(prior) if source.bytes < prior.bytes => {
+                let known_artifact = match bound_artifact.as_deref() {
+                    Some(artifact) => {
+                        source_artifact_key(transaction, identity, incoming, &key)? == artifact
+                    }
+                    None => false,
+                };
+                let proven_prefix = || {
+                    crate::gemini_parser::proves_append(
+                        Path::new(&current.file_path),
+                        source,
+                        prior,
+                    )
+                    .unwrap_or(false)
+                };
+                if !known_artifact && !proven_prefix() {
+                    continue;
+                }
+                SnapshotPolicy::GeminiStale
+            }
+            None if bound_artifact.is_some() && incoming.last_event_at >= current.last_event_at => {
+                if compatible
+                    && incoming.tokens_history.len() >= current.tokens_history.len()
+                    && fingerprint == current_fingerprint
+                {
+                    continue;
+                }
+                let Some(legacy) =
+                    crate::gemini_parser::verified_legacy_history(source_path, source)?
+                else {
+                    continue;
+                };
+                if legacy.len() < current.tokens_history.len()
+                    || !histories_share_lineage(&legacy, &current.tokens_history)
+                {
+                    continue;
+                }
+                SnapshotPolicy::GeminiRevision
+            }
+            _ => continue,
+        };
+        if bound_artifact.is_some() {
+            return Ok(Some((key, policy)));
+        }
+        if matched.is_some() {
+            // A shared prefix cannot distinguish two diverging copies.
+            return Ok(None);
+        }
+        matched = Some((key, policy));
+    }
+    Ok(matched)
+}
+
 #[derive(Clone, Copy)]
 enum SnapshotPolicy {
     /// Transcript observations must never replace a more complete/newer
     /// materialized snapshot from a different copy of the same lineage.
     Source,
+    /// A verified Gemini source append can revise existing token events.
+    GeminiRevision,
+    /// An older observation of this Gemini source updates availability only.
+    GeminiStale,
     /// Local overlays intentionally change display metadata without a source
     /// scan and must remain writable even when their token history is older.
     MetadataOverlay,
@@ -4973,7 +5091,10 @@ fn observe_one_in_transaction(
     let path = source_path_key(source_path);
     let identity = provider_identity(session)?;
     let fingerprint = first_event_fingerprint(session);
-    let fingerprint_is_final = legacy_token_events(session).next().is_some();
+    let fingerprint_is_final = match &session.gemini_source {
+        Some(source) => source.first_legacy_event.is_some() || !session.tokens_history.is_empty(),
+        None => legacy_token_events(session).next().is_some(),
+    };
     let now = now_ms();
     if lifecycle::is_excluded(transaction, session)? {
         return Err(PurgedSource.into());
@@ -4986,15 +5107,46 @@ fn observe_one_in_transaction(
             |row| row.get(0),
         )
         .optional()?;
-    let key = reconcile_session(
+    let (key, snapshot_policy) = match match_gemini_observation(
         transaction,
+        source_path,
         &path,
         &identity,
         &fingerprint,
-        fingerprint_is_final,
         session,
-        now,
-    )?;
+    )? {
+        Some((key, policy)) => {
+            if matches!(policy, SnapshotPolicy::GeminiStale) {
+                transaction.execute(
+                    "UPDATE durable_sessions SET last_seen_at_ms=?2 WHERE session_key=?1",
+                    params![key, now],
+                )?;
+            } else {
+                transaction.execute(
+                    "UPDATE durable_sessions SET last_seen_at_ms=?2, first_event_fingerprint=?3,
+                        fingerprint_is_final=?4 WHERE session_key=?1",
+                    params![key, now, fingerprint, fingerprint_is_final as i64],
+                )?;
+                transaction.execute(
+                    "UPDATE source_artifacts SET first_event_fingerprint=?2 WHERE session_key=?1",
+                    params![key, fingerprint],
+                )?;
+            }
+            (key, policy)
+        }
+        None => (
+            reconcile_session(
+                transaction,
+                &path,
+                &identity,
+                &fingerprint,
+                fingerprint_is_final,
+                session,
+                now,
+            )?,
+            SnapshotPolicy::Source,
+        ),
+    };
     let mut archived_session = session.clone();
     archived_session.storage_id = key.clone();
     archived_session.source_availability = SourceAvailability::Present;
@@ -5044,7 +5196,7 @@ fn observe_one_in_transaction(
         &raw_snapshot,
         &snapshot_hash,
         now,
-        SnapshotPolicy::Source,
+        snapshot_policy,
     )?;
     if facts_changed {
         store_token_events(
@@ -5425,6 +5577,38 @@ fn rebuild_rollups_in_transaction(transaction: &Transaction<'_>, scope: RollupSc
     Ok(())
 }
 
+fn replace_gemini_token_events(
+    transaction: &Transaction<'_>,
+    key: &str,
+    current: &Session,
+) -> Result<()> {
+    let keys = current.tokens_history.iter().map(token_event_key);
+    let mut statement = transaction.prepare(
+        "SELECT event_index, event_key FROM durable_token_events WHERE session_key=?1 ORDER BY event_index",
+    )?;
+    let mut rows = statement.query([key])?;
+    for (index, expected) in keys.enumerate() {
+        let row = rows
+            .next()?
+            .context("Gemini snapshot has an unretained token event")?;
+        if row.get::<_, i64>(0)? != i64::try_from(index)? || row.get::<_, String>(1)? != expected {
+            bail!("Gemini snapshot does not cover retained token facts for {key}");
+        }
+    }
+    if rows.next()?.is_some() {
+        bail!("Gemini snapshot does not cover retained token facts for {key}");
+    }
+    transaction.execute(
+        "DELETE FROM durable_token_events WHERE session_key=?1",
+        [key],
+    )?;
+    transaction.execute(
+        "DELETE FROM rollup_token_totals WHERE session_key=?1",
+        [key],
+    )?;
+    Ok(())
+}
+
 fn store_snapshot(
     transaction: &Transaction<'_>,
     key: &str,
@@ -5434,6 +5618,9 @@ fn store_snapshot(
     now: i64,
     policy: SnapshotPolicy,
 ) -> Result<bool> {
+    if matches!(policy, SnapshotPolicy::GeminiStale) {
+        return Ok(false);
+    }
     let current = transaction
         .query_row(
             "SELECT d.current_snapshot_version, d.current_snapshot_hash, s.session_json, s.format_version
@@ -5457,11 +5644,16 @@ fn store_snapshot(
         }
         return Ok(false);
     }
-    if matches!(policy, SnapshotPolicy::Source) {
+    if matches!(
+        policy,
+        SnapshotPolicy::Source | SnapshotPolicy::GeminiRevision
+    ) {
         if let Some(current_raw) = current_raw {
             let current: Session = serde_json::from_slice(&current_raw)
                 .with_context(|| format!("corrupt durable session snapshot for {key}"))?;
-            if prior_format == Some(1) && !incoming.legacy_token_deltas.is_empty() {
+            if matches!(policy, SnapshotPolicy::GeminiRevision) {
+                replace_gemini_token_events(transaction, key, &current)?;
+            } else if prior_format == Some(1) && !incoming.legacy_token_deltas.is_empty() {
                 // A shorter copy can have more events after a reparse adds last-only calls.
                 let legacy_keys: Vec<_> = legacy_token_events(incoming)
                     .map(|point| token_event_key(&point))
@@ -5506,7 +5698,10 @@ fn store_snapshot(
     let next_version = version + 1;
     let format_version = match policy {
         SnapshotPolicy::MetadataOverlay => prior_format.unwrap_or(SNAPSHOT_FORMAT_VERSION),
-        SnapshotPolicy::Source => SNAPSHOT_FORMAT_VERSION,
+        SnapshotPolicy::Source | SnapshotPolicy::GeminiRevision => SNAPSHOT_FORMAT_VERSION,
+        SnapshotPolicy::GeminiStale => {
+            unreachable!("stale sources return before writing a snapshot")
+        }
     };
     transaction.execute(
         "INSERT INTO session_snapshots(session_key, version, format_version, snapshot_hash, captured_at_ms, session_json)
@@ -6133,7 +6328,10 @@ fn provider_identity(session: &Session) -> Result<String> {
 
 fn first_event_fingerprint(session: &Session) -> String {
     let first_turn = session.turns.first();
-    let first = legacy_token_events(session).next();
+    let first = match &session.gemini_source {
+        Some(source) => source.first_legacy_event.as_ref().map(Cow::Borrowed),
+        None => legacy_token_events(session).next(),
+    };
     let first_event = first.as_deref();
     let value = format!(
         "v1\u{1f}{}\u{1f}{}\u{1f}{}\u{1f}{}\u{1f}{}\u{1f}{}\u{1f}{}",
@@ -7195,6 +7393,7 @@ mod tests {
             agent_path: None,
             agent_nickname: None,
             file_path: "ignored-by-history-store.jsonl".into(),
+            gemini_source: None,
             source_availability: SourceAvailability::Present,
             lifecycle: crate::model::SessionLifecycle::Present,
             archived: false,
@@ -10448,6 +10647,186 @@ mod tests {
         session.tokens_total += &delta;
         session.last_event_at = point.timestamp;
         session.tokens_history.push(point);
+    }
+
+    #[test]
+    fn gemini_message_revisions_replace_dated_facts_and_rollups() {
+        use std::io::Write;
+
+        let (directory, store) = store();
+        let (_legacy_directory, legacy_store) = self::store();
+        let path = directory.path().join("session-gemini-revisions.jsonl");
+        let older_copy = directory.path().join("older-copy.jsonl");
+        let initial = concat!(
+            "{\"sessionId\":\"gemini-revisions\",\"startTime\":\"2026-01-01T22:15:00Z\"}\n",
+            "{\"id\":\"u1\",\"type\":\"user\",\"timestamp\":\"2026-01-01T22:16:00Z\",\"content\":\"First prompt\"}\n",
+            "{\"id\":\"g1\",\"type\":\"gemini\",\"timestamp\":\"2026-01-01T22:30:00Z\",\"tokens\":{\"input\":0,\"output\":0}}\n",
+            "{\"id\":\"u2\",\"type\":\"user\",\"timestamp\":\"2026-01-01T23:01:00Z\",\"content\":\"Second prompt\"}\n",
+            "{\"id\":\"g2\",\"type\":\"gemini\",\"timestamp\":\"2026-01-01T23:15:00Z\",\"model\":\"gemini-2.5-flash\",\"tokens\":{\"input\":13,\"output\":4}}\n",
+            "{\"id\":\"u3\",\"type\":\"user\",\"timestamp\":\"2026-01-02T00:01:00Z\",\"content\":\"Third prompt\"}\n",
+            "{\"id\":\"g3\",\"type\":\"gemini\",\"timestamp\":\"2026-01-02T00:15:00Z\",\"model\":\"gemini-2.5-flash\",\"tokens\":{\"input\":6,\"output\":1}}\n",
+            "{\"id\":\"u4\",\"type\":\"user\",\"timestamp\":\"2026-01-02T00:16:00Z\",\"content\":\"Waiting for the next reply\"}\n",
+        );
+        let first_usage = r#"{"id":"g1","type":"gemini","timestamp":"2026-01-01T22:30:00Z","model":"gemini-2.5-flash","tokens":{"input":25,"output":8,"cached":5,"thoughts":3}}"#;
+        let revised_usage = r#"{"id":"g1","type":"gemini","timestamp":"2026-01-01T22:30:00Z","model":"gemini-2.5-pro","tokens":{"input":18,"output":2,"cached":4,"thoughts":1}}"#;
+        let repeat_without_usage =
+            r#"{"id":"g1","type":"gemini","timestamp":"2026-01-01T22:30:00Z","tokens":null}"#;
+        std::fs::write(&path, initial).unwrap();
+        std::fs::write(&older_copy, initial).unwrap();
+        let generation = store.begin_scan().unwrap();
+        let legacy_generation = legacy_store.begin_scan().unwrap();
+        let mut parser = crate::gemini_parser::GeminiSessionParser::new(path.clone());
+        assert!(parser.parse_to_end().unwrap());
+        let original = parser.session.as_ref().unwrap();
+        assert_eq!(original.tokens_total.total_tokens, 24);
+        let key = store.observe(&path, original, generation).unwrap().key;
+        let mut legacy = original.clone();
+        legacy.gemini_source = None;
+        let legacy_key = legacy_store
+            .observe(&path, &legacy, legacy_generation)
+            .unwrap()
+            .key;
+        assert_eq!(legacy_key, key);
+
+        let append = |records: &[&str]| {
+            let mut file = std::fs::OpenOptions::new()
+                .append(true)
+                .open(&path)
+                .unwrap();
+            for record in records {
+                writeln!(file, "{record}").unwrap();
+            }
+        };
+        append(&[first_usage, first_usage]);
+        assert!(parser.parse_to_end().unwrap());
+        let first_update = parser.session.as_ref().unwrap();
+        assert_eq!(first_update.tokens_total.total_tokens, 60);
+        assert_eq!(first_update.turns[0].tokens.total_tokens, 36);
+        assert_eq!(first_update.tokens_history.len(), 3);
+        assert_eq!(
+            store.observe(&path, first_update, generation).unwrap().key,
+            key
+        );
+
+        append(&[revised_usage, revised_usage, repeat_without_usage]);
+        assert!(parser.parse_to_end().unwrap());
+        let corrected = parser.session.as_ref().unwrap();
+        let full = crate::gemini_parser::parse_file(&path).unwrap().unwrap();
+        assert_eq!(full.tokens_total, corrected.tokens_total);
+        assert_eq!(full.tokens_history, corrected.tokens_history);
+        assert_eq!(full.tokens_by_model, corrected.tokens_by_model);
+        assert_eq!(corrected.tokens_total.total_tokens, 45);
+        assert_eq!(corrected.tokens_total.cached_input_tokens, 4);
+        assert_eq!(corrected.tokens_total.reasoning_output_tokens, 1);
+        assert_eq!(corrected.tokens_by_model["gemini-2.5-pro"].total_tokens, 21);
+        assert_eq!(
+            corrected.tokens_by_model["gemini-2.5-flash"].total_tokens,
+            24
+        );
+        assert_eq!(corrected.turns[0].tokens.total_tokens, 21);
+        assert_eq!(corrected.turns[0].model.as_deref(), Some("gemini-2.5-pro"));
+        assert_eq!(
+            corrected.turns[3].status,
+            crate::model::TurnStatus::InProgress
+        );
+        assert_eq!(corrected.turns[3].tokens.total_tokens, 0);
+        assert_eq!(corrected.total_turns, 3);
+        assert_eq!(corrected.latest_context_tokens, Some(7));
+        assert_eq!(corrected.tokens_history[0].request_input_tokens, Some(18));
+        assert_eq!(
+            corrected.tokens_history[0].timestamp,
+            timestamp("2026-01-01T22:30:00Z")
+        );
+        assert_eq!(
+            corrected
+                .tokens_history
+                .iter()
+                .map(|event| event.total_tokens)
+                .collect::<Vec<_>>(),
+            vec![21, 38, 45]
+        );
+        let rebuilt = store.observe_bulk(&path, &full, generation).unwrap();
+        assert_eq!(rebuilt.stored.key, key);
+        assert!(rebuilt.rollups_deferred);
+        store.rebuild_rollups_if_stale().unwrap();
+        let upgraded = legacy_store
+            .observe(&path, &full, legacy_generation)
+            .unwrap();
+        assert_eq!(upgraded.key, key);
+
+        let old = crate::gemini_parser::parse_file(&older_copy)
+            .unwrap()
+            .unwrap();
+        let stale = store.observe(&older_copy, &old, generation).unwrap();
+        assert_eq!(stale.key, key);
+        assert_eq!(stale.session.tokens_total, corrected.tokens_total);
+
+        let windows = [
+            (
+                Some(timestamp("2026-01-01T22:25:00Z")),
+                Some(timestamp("2026-01-02T00:20:00Z")),
+            ),
+            (
+                Some(timestamp("2026-01-01T22:30:00Z")),
+                Some(timestamp("2026-01-01T22:30:00Z")),
+            ),
+            (Some(timestamp("2026-01-02T00:00:00Z")), None),
+            (None, None),
+        ];
+        let expected = full.range_totals_multi(&windows);
+        for store in [&store, &legacy_store] {
+            assert_eq!(store.session_keys().unwrap(), vec![key.clone()]);
+            assert_eq!(store.stats().unwrap().token_events, 3);
+            let actual = store
+                .range_totals_multi(std::slice::from_ref(&key), &windows)
+                .unwrap();
+            for (actual, expected) in actual.iter().zip(&expected) {
+                assert_eq!(actual[&key].tokens, expected.tokens);
+                assert_eq!(actual[&key].buckets, expected.buckets);
+            }
+        }
+        assert_eq!(expected[0].tokens.total_tokens, 45);
+        assert_eq!(expected[1].tokens.total_tokens, 21);
+        assert_eq!(expected[2].tokens.total_tokens, 7);
+
+        // A different session artifact can reuse the same id and turn header.
+        // Its differing raw prefix cannot authorize edits to archived facts.
+        let unrelated = directory.path().join("divergent-copy.jsonl");
+        std::fs::write(&unrelated, initial.replace("\"input\":13", "\"input\":80")).unwrap();
+        let divergent = crate::gemini_parser::parse_file(&unrelated)
+            .unwrap()
+            .unwrap();
+        let collision = store.observe(&unrelated, &divergent, generation).unwrap();
+        assert_ne!(collision.key, key);
+        assert_eq!(
+            store
+                .load_one(&key)
+                .unwrap()
+                .session
+                .tokens_total
+                .total_tokens,
+            45
+        );
+
+        // An explicit zero usage object supersedes a positive observation,
+        // removing the corresponding raw event and its model/hour rollup.
+        append(&[
+            r#"{"id":"g1","type":"gemini","timestamp":"2026-01-01T22:30:00Z","tokens":{"input":0,"output":0,"cached":0,"thoughts":0}}"#,
+        ]);
+        assert!(parser.parse_to_end().unwrap());
+        let zeroed = parser.session.as_ref().unwrap();
+        assert_eq!(zeroed.tokens_total.total_tokens, 24);
+        assert_eq!(zeroed.tokens_history.len(), 2);
+        let saved = store.observe(&path, zeroed, generation).unwrap();
+        assert_eq!(saved.key, key);
+        assert_eq!(saved.session.tokens_total, zeroed.tokens_total);
+        assert_eq!(
+            store
+                .range_totals_multi(std::slice::from_ref(&key), &windows)
+                .unwrap()[0][&key]
+                .tokens,
+            zeroed.tokens_total
+        );
     }
 
     #[test]

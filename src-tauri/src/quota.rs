@@ -1970,6 +1970,7 @@ mod tests {
             agent_path: None,
             agent_nickname: None,
             file_path: String::new(),
+            gemini_source: None,
             source_availability: crate::model::SourceAvailability::Present,
             lifecycle: crate::model::SessionLifecycle::Present,
             archived: false,
