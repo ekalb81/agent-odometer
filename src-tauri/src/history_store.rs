@@ -15032,25 +15032,18 @@ mod tests {
         // still its pre-rebuild self, the other holding what the
         // interrupted rebuild managed to write.
         let windows: Vec<RangeWindow> = vec![(None, None)];
-        for (key, fixture) in [
-            (&untouched_key, &untouched_fixture),
-            (&rewritten_key, &rewritten_fixture),
+        for (label, key, fixture) in [
+            ("untouched fixture", &untouched_key, &untouched_fixture),
+            ("rewritten fixture", &rewritten_key, &rewritten_fixture),
         ] {
             let from_ledger = reopened
                 .range_totals_multi(std::slice::from_ref(key), &windows)
                 .unwrap();
             let expected = fixture.range_totals_multi(&windows);
             let expected = &expected[0];
-            match from_ledger[0].get(key) {
-                Some(actual) => {
-                    assert_eq!(&actual.tokens, &expected.tokens, "tokens for {key}");
-                    assert_eq!(
-                        &actual.tool_metrics, &expected.tool_metrics,
-                        "tool_metrics for {key}"
-                    );
-                }
-                None => panic!("rebuilt rollups must still serve {key}'s data, not omit it"),
-            }
+            let actual = from_ledger[0].get(key).expect(label);
+            assert_eq!(&actual.tokens, &expected.tokens, "{label}");
+            assert_eq!(&actual.tool_metrics, &expected.tool_metrics, "{label}");
         }
     }
 
