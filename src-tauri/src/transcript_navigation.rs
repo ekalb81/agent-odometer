@@ -381,6 +381,188 @@ mod tests {
     }
 
     #[test]
+    fn tool_continuations_reject_mid_record_and_out_of_range_offsets() {
+        let mut source = file("{}\n{}\n");
+        assert_eq!(scan(source.as_file_mut(), 1), ToolLookup::Unavailable);
+        assert_eq!(scan(source.as_file_mut(), 7), ToolLookup::Incomplete);
+        assert_eq!(
+            scan(source.as_file_mut(), 3),
+            ToolLookup::Scanned {
+                calls: vec![],
+                results: vec![],
+                next_offset: None,
+            }
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn verified_disk_sources_link_tools_and_children_without_guessing() {
+        use crate::{config::Config, provider::codex_provider_id};
+        use std::{fs, path::Path};
+
+        let Some(root) = std::env::var_os("ODOMETER_NAVIGATION_TEST_ROOT") else {
+            let root = tempfile::tempdir().unwrap();
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "transcript_navigation::tests::verified_disk_sources_link_tools_and_children_without_guessing", "--nocapture"])
+                .env("ODOMETER_NAVIGATION_TEST_ROOT", root.path())
+                .env("XDG_CONFIG_HOME", root.path().join("config"))
+                .env("XDG_DATA_HOME", root.path().join("data"))
+                .env("XDG_CACHE_HOME", root.path().join("cache"))
+                .env("HOME", root.path().join("home"))
+                .env("CODEX_HOME", root.path().join("codex"))
+                .env("CLAUDE_CONFIG_DIR", root.path().join("claude"))
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "{}{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return;
+        };
+
+        let root = Path::new(&root);
+        let config_root = root.join("config");
+        assert_eq!(dirs::config_dir().as_ref(), Some(&config_root));
+        let sources = root.join("sources");
+        fs::create_dir(&sources).unwrap();
+        let mut config = Config::default().normalized();
+        config.config_version = crate::config::CONFIG_VERSION;
+        for settings in config.providers.values_mut() {
+            settings.live_roots.clear();
+            settings.archive_roots.clear();
+        }
+        config
+            .providers
+            .get_mut(&codex_provider_id())
+            .unwrap()
+            .live_roots = vec![sources.clone()];
+        config.save().unwrap();
+
+        let state = AppState::new();
+        let publish = |name: &str, parent: Option<&str>, records: &[Value]| {
+            let path = sources.join(format!("{name}.jsonl"));
+            let meta = json!({"type":"session_meta","payload":{
+                "id":name, "timestamp":"2026-01-01T00:00:00Z", "parent_thread_id":parent
+            }});
+            let mut file = File::create(&path).unwrap();
+            writeln!(file, "{meta}").unwrap();
+            for record in records {
+                writeln!(file, "{record}").unwrap();
+            }
+            drop(file);
+            let session = crate::parser::parse_file(&path, false).unwrap().unwrap();
+            let id = session.effective_storage_id();
+            assert!(state.publish_watched_session(&path, session));
+            state.record_transcript_observation(
+                state.current_scan_generation(),
+                &path,
+                transcript::source_generation(&path),
+            );
+            (id, path)
+        };
+        let (parent, _) = publish(
+            "parent",
+            None,
+            &[
+                json!({"type":"response_item","payload":{
+                    "type":"custom_tool_call","call_id":"synthetic-call","name":"write","input":"tool body"
+                }}),
+                json!({"type":"response_item","payload":{
+                    "type":"custom_tool_call_output","call_id":"synthetic-call","output":"tool result"
+                }}),
+                json!({"type":"event_msg","payload":{
+                    "type":"collab_agent_spawn_end","sender_thread_id":"someone-else","new_thread_id":"child"
+                }}),
+                json!({"type":"event_msg","payload":{
+                    "type":"sub_agent_activity","kind":"started","agent_thread_id":"child"
+                }}),
+            ],
+        );
+        let page = transcript::read_for_session(
+            &state,
+            TranscriptRequest {
+                session_id: parent.clone(),
+                ..Default::default()
+            },
+        );
+        assert_eq!(page.availability, TranscriptAvailability::Available);
+        let source = page.source.unwrap();
+        let tool = |source, call_id: &str| {
+            find_tool(
+                &state,
+                ToolLookupRequest {
+                    session_id: parent.clone(),
+                    source,
+                    call_id: call_id.into(),
+                    offset: 0,
+                },
+            )
+        };
+        let ToolLookup::Scanned {
+            calls,
+            results,
+            next_offset: None,
+        } = tool(source.clone(), "synthetic-call")
+        else {
+            panic!("expected verified tool anchors")
+        };
+        assert_eq!(
+            calls,
+            vec![ToolAnchor {
+                record_id: page.records[1].id.clone(),
+                block_index: 0
+            }]
+        );
+        assert_eq!(
+            results,
+            vec![ToolAnchor {
+                record_id: page.records[2].id.clone(),
+                block_index: 0
+            }]
+        );
+        assert_eq!(tool(source.clone(), ""), ToolLookup::Unavailable);
+        let mut stale = source.clone();
+        stale.generation.push_str("-stale");
+        assert_eq!(tool(stale, "synthetic-call"), ToolLookup::SourceChanged);
+
+        let child = |record: usize| {
+            find_child(
+                &state,
+                ChildLookupRequest {
+                    session_id: parent.clone(),
+                    source: source.clone(),
+                    record_id: page.records[record].id.clone(),
+                },
+            )
+        };
+        assert_eq!(child(1), ChildLookup::Unidentified);
+        assert_eq!(child(3), ChildLookup::Unidentified);
+        assert_eq!(child(4), ChildLookup::Pending);
+        state.set_history_ready(None);
+        state.scanned.store(true, Ordering::Release);
+        assert_eq!(child(4), ChildLookup::Missing);
+        let (child_id, child_path) = publish("child", Some("parent"), &[]);
+        let ChildLookup::Found { session_id, source } = child(4) else {
+            panic!("expected the verified child source");
+        };
+        assert_eq!(session_id, child_id);
+        let reopened = transcript::read_for_session(
+            &state,
+            TranscriptRequest {
+                session_id: child_id,
+                expected_source: Some(source),
+                ..Default::default()
+            },
+        );
+        assert_eq!(reopened.availability, TranscriptAvailability::Available);
+        fs::remove_file(child_path).unwrap();
+        assert_eq!(child(4), ChildLookup::Unavailable);
+    }
+
+    #[test]
     fn child_evidence_requires_the_exact_spawn_event_and_matching_sender() {
         let event = json!({"type":"event_msg","payload":{
             "type":"collab_agent_spawn_end","sender_thread_id":"parent","new_thread_id":"child"

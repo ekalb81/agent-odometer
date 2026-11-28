@@ -280,6 +280,49 @@ mod tests {
     use super::*;
     use serde_json::json;
     #[test]
+    fn navigation_blocks_keep_order_and_ids_without_materializing_bodies() {
+        let mixed = json!({"type":"assistant","message":{"content":[
+            {"type":"thinking","thinking":"private reasoning"},
+            {"type":"tool_use","id":"edit-id","name":"Edit","input":{
+                "file_path":"private.rs","old_string":"private before","new_string":"private after"
+            }},
+            {"type":"future_block","value":"private future data"},
+            {"type":"tool_result","tool_use_id":"edit-id","is_error":true,"content":"private error"}
+        ]}});
+        let links = link_blocks(&mixed);
+        assert_eq!(
+            links
+                .iter()
+                .map(|block| (block.kind, block.call_id.as_deref()))
+                .collect::<Vec<_>>(),
+            vec![
+                ("reasoning", None),
+                ("tool_call", Some("edit-id")),
+                ("source_block", None),
+                ("tool_error", Some("edit-id"))
+            ]
+        );
+        assert!(links
+            .iter()
+            .all(|block| block.text.is_empty() && block.edit.is_none()));
+        assert!(present(&mixed).blocks[1].edit.is_some());
+
+        let prompt = json!({"type":"user","message":{"content":"private plain-text prompt"}});
+        let blocks = link_blocks(&prompt);
+        assert_eq!(blocks.len(), 1);
+        assert_eq!(blocks[0].kind, "text");
+        assert!(blocks[0].text.is_empty());
+
+        let spawn = json!({"type":"event_msg","payload":{
+            "type":"sub_agent_activity","kind":"started","agent_thread_id":"child"
+        }});
+        assert_eq!(link_blocks(&spawn)[0].kind, "agent_spawn");
+        assert!(
+            link_blocks(&json!({"type":"future_event","payload":{"call_id":"edit-id"}})).is_empty()
+        );
+    }
+
+    #[test]
     fn reasoning_summary_text_never_becomes_conversation_text() {
         for role in [serde_json::Value::Null, json!("assistant")] {
             let view = present(
