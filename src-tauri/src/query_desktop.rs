@@ -228,10 +228,14 @@ pub fn price_turn(
 }
 
 pub fn price_session_details(
-    session: Session,
+    mut session: Session,
     rates: &RateCard,
     now: DateTime<Utc>,
 ) -> SessionDetails {
+    // Keep archived reconciliation evidence out of the desktop history payload.
+    if session.codex_usage_lineage.take().is_some() {
+        session.legacy_token_deltas.clear();
+    }
     let harness = session.harness.as_str();
     let history: Vec<_> = session
         .tokens_history
