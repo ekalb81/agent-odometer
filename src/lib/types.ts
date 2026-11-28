@@ -160,6 +160,10 @@ export interface SubscriptionUsageEntry {
 }
 
 export interface Session {
+  claude_worktree_history?: {
+    first_branch_at: number | null;
+    runs: { event_index: number; worktree: { branch: string | null; cwd: string | null } }[];
+  };
   /** Attached by get_session_details only, never stored in Rust Session snapshots. */
   pricing?: SessionPricing;
   id: string;
@@ -383,6 +387,43 @@ export interface SessionPricing {
 }
 
 /** Date-scoped rollup returned by sessions_in_ranges. */
+export type BranchEvidence =
+  | 'recorded'
+  | 'before_first_branch'
+  | 'branch_unavailable'
+  | 'history_not_captured'
+  | 'provider_unsupported';
+
+export interface WorktreeSpendCost {
+  amount: number | null;
+  currency: string;
+  partial: boolean;
+  estimated: boolean;
+}
+
+export interface WorktreeSpendAmounts {
+  harness: Harness;
+  tokens: TokenTotals;
+  sessions: number;
+  plan: WorktreeSpendCost | null;
+  api: WorktreeSpendCost | null;
+}
+
+export interface WorktreeSpendRow extends WorktreeSpendAmounts {
+  evidence: BranchEvidence | null;
+  branch: string | null;
+  cwd: string | null;
+}
+
+export type WorktreeSpendGrouping = 'branch_and_directory' | 'branch' | 'directory';
+
+export interface ProjectWorktreeSpend {
+  rows: WorktreeSpendRow[];
+  totals: WorktreeSpendAmounts[];
+  sessions: number;
+  retained_sessions: number;
+}
+
 export interface RangeTotals {
   /** Authoritative server estimate for this event window.
    * Absent in raw aggregates, older payloads, or when provider identity is unknown. */

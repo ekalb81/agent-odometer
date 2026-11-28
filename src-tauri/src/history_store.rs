@@ -49,7 +49,10 @@ mod plateau_projection;
 mod plateau_repair;
 #[path = "history_workflow.rs"]
 mod workflow;
+#[path = "history_worktree_spend.rs"]
+mod worktree_spend;
 pub use integrity::AccountingIntegrityError;
+pub(crate) use worktree_spend::{ProjectWorktreeSpend, WorktreeSpendGrouping};
 #[path = "history_accounting_export.rs"]
 pub mod accounting_export;
 
@@ -7219,6 +7222,7 @@ mod tests {
             first_user_message: None,
             tokens_total: first.delta.clone(),
             tokens_by_model: HashMap::new(),
+            claude_worktree_history: None,
             legacy_token_deltas: Default::default(),
             tokens_history: vec![first],
             rate_limits_history: Vec::<RateLimitSnapshotPoint>::new(),

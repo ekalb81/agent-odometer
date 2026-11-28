@@ -28,8 +28,8 @@
 //! (and clobber) the parent in the session map.
 
 use crate::model::{
-    storage_id_for_claude_subagent, storage_id_for_session, Session, SourceAvailability,
-    TokenHistoryPoint, TokenTotals, TurnStatus,
+    storage_id_for_claude_subagent, storage_id_for_session, RecordedWorktree, Session,
+    SourceAvailability, TokenHistoryPoint, TokenTotals, TurnStatus,
 };
 use crate::provider::claude_code_provider_id;
 use chrono::{DateTime, Utc};
@@ -57,6 +57,7 @@ pub struct ClaudeSessionParser {
     current_turn_id: Option<String>,
     /// Thread name seen before the session object existed.
     pending_thread_name: Option<String>,
+    worktree_observation: Option<(DateTime<Utc>, RecordedWorktree)>,
 }
 
 impl ClaudeSessionParser {
@@ -75,6 +76,7 @@ impl ClaudeSessionParser {
             seen_tool_ids: HashSet::new(),
             current_turn_id: None,
             pending_thread_name: None,
+            worktree_observation: None,
         }
     }
 
@@ -136,6 +138,7 @@ impl ClaudeSessionParser {
         self.seen_tool_ids.clear();
         self.current_turn_id = None;
         self.pending_thread_name = None;
+        self.worktree_observation = None;
     }
 
     pub fn apply_line(&mut self, line: &str) -> anyhow::Result<()> {
@@ -168,10 +171,14 @@ impl ClaudeSessionParser {
 
         match record_type {
             "user" => {
+                self.observe_worktree(&root, timestamp);
                 self.handle_tool_results(&root, timestamp);
                 self.handle_user(&root, timestamp);
             }
-            "assistant" => self.handle_assistant(&root, timestamp),
+            "assistant" => {
+                let worktree = self.observe_worktree(&root, timestamp);
+                self.handle_assistant(&root, timestamp, worktree);
+            }
             "custom-title" => {
                 let title = root
                     .get("customTitle")
@@ -211,6 +218,62 @@ impl ClaudeSessionParser {
         }
 
         Ok(())
+    }
+
+    fn observe_worktree(
+        &mut self,
+        root: &Value,
+        timestamp: Option<DateTime<Utc>>,
+    ) -> RecordedWorktree {
+        let (Some(session), Some(timestamp)) = (self.session.as_mut(), timestamp) else {
+            return RecordedWorktree::default();
+        };
+        let is_inline_sidechain =
+            !self.is_subagent && root.get("isSidechain").and_then(Value::as_bool) == Some(true);
+        let can_carry = !is_inline_sidechain
+            && self
+                .worktree_observation
+                .as_ref()
+                .is_none_or(|(observed_at, _)| *observed_at <= timestamp);
+        let mut context = self
+            .worktree_observation
+            .as_ref()
+            .filter(|_| can_carry)
+            .map(|(_, context)| context.clone())
+            .unwrap_or_default();
+        let cwd = root
+            .get("cwd")
+            .and_then(Value::as_str)
+            .filter(|value| !value.trim().is_empty());
+        let branch_field = root.get("gitBranch");
+        if let Some(cwd) = cwd {
+            if context
+                .cwd
+                .as_deref()
+                .is_some_and(|previous| previous != cwd)
+            {
+                // The observed branch of one checkout does not describe a different checkout.
+                context.branch = None;
+            }
+            context.cwd = Some(cwd.to_owned());
+        }
+        if let Some(value) = branch_field {
+            context.branch = value
+                .as_str()
+                .filter(|branch| !branch.trim().is_empty())
+                .map(str::to_owned);
+            if context.branch.is_some() {
+                if let Some(history) = &mut session.claude_worktree_history {
+                    history
+                        .first_branch_at
+                        .get_or_insert(session.tokens_history.len());
+                }
+            }
+        }
+        if can_carry && (cwd.is_some() || branch_field.is_some()) {
+            self.worktree_observation = Some((timestamp, context.clone()));
+        }
+        context
     }
 
     /// Creates the Session lazily: the first record carrying a parseable
@@ -302,6 +365,7 @@ impl ClaudeSessionParser {
             first_user_message: None,
             tokens_total: TokenTotals::default(),
             tokens_by_model: HashMap::new(),
+            claude_worktree_history: Some(Default::default()),
             legacy_token_deltas: Default::default(),
             tokens_history: Vec::new(),
             rate_limits_history: Vec::new(),
@@ -437,7 +501,12 @@ impl ClaudeSessionParser {
         }
     }
 
-    fn handle_assistant(&mut self, root: &Value, timestamp: Option<DateTime<Utc>>) {
+    fn handle_assistant(
+        &mut self,
+        root: &Value,
+        timestamp: Option<DateTime<Utc>>,
+        worktree: RecordedWorktree,
+    ) {
         let Some(message) = root.get("message") else {
             return;
         };
@@ -542,6 +611,9 @@ impl ClaudeSessionParser {
                         add_token_totals(entry, &delta);
                     }
                     if let Some(ts) = timestamp {
+                        if let Some(history) = &mut s.claude_worktree_history {
+                            history.record(s.tokens_history.len(), worktree);
+                        }
                         s.tokens_history.push(TokenHistoryPoint {
                             timestamp: ts,
                             model: model.clone(),
