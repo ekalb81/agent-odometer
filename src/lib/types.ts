@@ -1519,8 +1519,18 @@ export interface TranscriptPresentation {
   timestamp: string | null;
   blocks: TranscriptBlock[];
 }
+export type ClaudeCacheMissReason =
+  | 'previous_message_not_found'
+  | 'messages_changed'
+  | 'tools_changed'
+  | 'system_changed'
+  | 'model_changed'
+  | 'unavailable'
+  | 'unrecognized';
+
 export interface TranscriptRecord {
   context_evidence?: {
+    claude_cache_miss?: { reason: ClaudeCacheMissReason; missed_input_tokens: number | null };
     contributors: string[];
     compaction: boolean;
     pre_compaction_tokens: number | null;

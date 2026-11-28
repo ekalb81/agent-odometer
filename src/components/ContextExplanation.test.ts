@@ -41,3 +41,30 @@ it('reports read failure without presenting previous evidence as current', async
   await screen.findByRole('alert');
   expect(screen.queryByText(/Coverage:/)).not.toBeInTheDocument();
 });
+
+it('shows only reported Claude cache-miss reasons on the current page and links to their source', async () => {
+  const evidence = page.records[0].context_evidence!;
+  const record = {
+    ...page.records[0], id: 'synthetic:cache-miss', kind: 'assistant', message_id: 'response-1',
+    context_evidence: { ...evidence, compaction: false, claude_cache_miss: { reason: 'tools_changed' as const, missed_input_tokens: 321 } },
+  };
+  const unavailable = {
+    ...record, id: 'synthetic:unavailable', message_id: 'response-2',
+    context_evidence: { ...record.context_evidence, claude_cache_miss: { reason: 'unavailable' as const, missed_input_tokens: null } },
+  };
+  const cursor = { session_id: 'claude_code:session:synthetic', source_id: 'source', generation: 'generation', offset: 92, record_start: 92, partial: false };
+  mocks.getTranscriptPage
+    .mockResolvedValueOnce({ ...page, provider: 'claude_code', next_cursor: cursor, records: [record, { ...record, id: 'synthetic:repeated' }, unavailable] })
+    .mockResolvedValueOnce({ ...page, provider: 'claude_code', records: [] });
+  const oninspect = vi.fn();
+  render(ContextExplanation, { sessionId: cursor.session_id, onclose: vi.fn(), oninspect });
+  await screen.findByRole('heading', { name: 'Claude cache-miss reasons' });
+  expect(screen.getAllByText('Tools changed')).toHaveLength(1);
+  expect(screen.getByText(/321 missed input tokens/)).toBeInTheDocument();
+  expect(screen.getByText('Reason unavailable')).toBeInTheDocument();
+  await userEvent.click(screen.getAllByRole('button', { name: 'Inspect cache-miss record' })[0]);
+  expect(oninspect).toHaveBeenCalledWith('synthetic:cache-miss');
+  await userEvent.click(screen.getByRole('button', { name: 'Next evidence page' }));
+  expect(await screen.findByText('No cache-miss diagnostic reported on this page.')).toBeInTheDocument();
+  expect(screen.queryByText('Tools changed')).not.toBeInTheDocument();
+});

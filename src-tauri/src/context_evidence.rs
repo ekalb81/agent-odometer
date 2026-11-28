@@ -11,9 +11,46 @@ pub struct ContextEvidence {
     pub output_tokens: Option<u64>,
     pub context_window: Option<u64>,
     pub unsupported: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub claude_cache_miss: Option<ClaudeCacheMiss>,
 }
 
-pub fn project(value: &Value) -> ContextEvidence {
+#[derive(Debug, Serialize)]
+pub struct ClaudeCacheMiss {
+    pub reason: ClaudeCacheMissReason,
+    pub missed_input_tokens: Option<u64>,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ClaudeCacheMissReason {
+    PreviousMessageNotFound,
+    MessagesChanged,
+    ToolsChanged,
+    SystemChanged,
+    ModelChanged,
+    Unavailable,
+    Unrecognized,
+}
+
+fn claude_cache_miss(message: &Value) -> Option<ClaudeCacheMiss> {
+    let diagnostic = message.pointer("/diagnostics/cache_miss_reason")?;
+    let reason = match diagnostic.get("type")?.as_str()? {
+        "previous_message_not_found" => ClaudeCacheMissReason::PreviousMessageNotFound,
+        "messages_changed" => ClaudeCacheMissReason::MessagesChanged,
+        "tools_changed" => ClaudeCacheMissReason::ToolsChanged,
+        "system_changed" => ClaudeCacheMissReason::SystemChanged,
+        "model_changed" => ClaudeCacheMissReason::ModelChanged,
+        "unavailable" => ClaudeCacheMissReason::Unavailable,
+        _ => ClaudeCacheMissReason::Unrecognized,
+    };
+    Some(ClaudeCacheMiss {
+        reason,
+        missed_input_tokens: diagnostic["cache_missed_input_tokens"].as_u64(),
+    })
+}
+
+pub fn project(value: &Value, claude_source: bool) -> ContextEvidence {
     let presentation = crate::transcript_view::present(value);
     let mut contributors = Vec::new();
     for block in &presentation.blocks {
@@ -47,7 +84,13 @@ pub fn project(value: &Value) -> ContextEvidence {
     } else {
         &Value::Null
     };
-    let unsupported = contributors.is_empty() && !compaction && info.is_null();
+    let claude_cache_miss = if claude_source && kind == "assistant" {
+        claude_cache_miss(&value["message"])
+    } else {
+        None
+    };
+    let unsupported =
+        contributors.is_empty() && !compaction && info.is_null() && claude_cache_miss.is_none();
     ContextEvidence {
         contributors,
         compaction,
@@ -60,13 +103,17 @@ pub fn project(value: &Value) -> ContextEvidence {
         output_tokens: info["last_token_usage"]["output_tokens"].as_u64(),
         context_window: info["model_context_window"].as_u64(),
         unsupported,
+        claude_cache_miss,
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::*;
-    use serde_json::json;
+    use serde_json::{json, Value};
+
+    fn project(value: &Value) -> super::ContextEvidence {
+        super::project(value, false)
+    }
 
     #[test]
     fn evidence_does_not_reconstruct_tokens_or_missing_boundaries() {

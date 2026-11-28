@@ -624,6 +624,7 @@ fn read_page_inner(
             "page_budget_too_small",
         ));
     }
+    let claude_source = request.session_id.starts_with("claude_code:");
     let mut raw = Vec::new();
     let mut oversized = offset > start;
     while scanned < MAX_SCAN_BYTES && page.records.len() < max_records {
@@ -690,7 +691,9 @@ fn read_page_inner(
                 .or_else(|| field("/id")),
             issue,
             presentation: parsed.as_ref().map(crate::transcript_view::present),
-            context_evidence: parsed.as_ref().map(crate::context_evidence::project),
+            context_evidence: parsed
+                .as_ref()
+                .map(|value| crate::context_evidence::project(value, claude_source)),
         };
         let mut bytes = serde_json::to_vec(&record)?.len();
         if page.records.is_empty()
@@ -1281,6 +1284,49 @@ mod tests {
         assert_ne!(
             page(&replacement, &request).records[0].id,
             first.records[0].id
+        );
+    }
+
+    #[test]
+    fn exposes_only_recorded_claude_cache_miss_diagnostics() {
+        let file = fixture(concat!(
+            r#"{"type":"assistant","message":{"id":"a1","diagnostics":{"cache_miss_reason":{"type":"tools_changed","cache_missed_input_tokens":321,"ignored":"synthetic detail"}}}}"#, "\n",
+            r#"{"type":"assistant","message":{"id":"a2","diagnostics":{"cache_miss_reason":{"type":"unavailable"}}}}"#, "\n",
+            r#"{"type":"assistant","message":{"id":"a3","diagnostics":{"cache_miss_reason":{"type":"synthetic_unknown","cache_missed_input_tokens":-1}}}}"#, "\n",
+            r#"{"type":"assistant","message":{"id":"a4","usage":{"cache_read_input_tokens":0}}}"#, "\n",
+            r#"{"type":"user","message":{"diagnostics":{"cache_miss_reason":{"type":"tools_changed"}}}}"#, "\n",
+            r#"{"type":"assistant","message":{"id":"a5","diagnostics":{"cache_miss_reason":{"type":"model_changed"}}}}"#,
+        ).as_bytes());
+        let mut request = request();
+        let codex = page(&file, &request);
+        assert!(codex
+            .records
+            .iter()
+            .all(|record| serde_json::to_value(&record.context_evidence)
+                .unwrap()
+                .get("claude_cache_miss")
+                .is_none()));
+
+        request.session_id = "claude_code:session:synthetic".into();
+        let claude = page(&file, &request);
+        assert_eq!(claude.records.len(), 5);
+        assert!(!claude.source_complete);
+        let diagnostics: Vec<_> = claude
+            .records
+            .iter()
+            .map(|record| {
+                serde_json::to_value(&record.context_evidence).unwrap()["claude_cache_miss"].clone()
+            })
+            .collect();
+        assert_eq!(
+            diagnostics,
+            [
+                serde_json::json!({"reason":"tools_changed","missed_input_tokens":321}),
+                serde_json::json!({"reason":"unavailable","missed_input_tokens":null}),
+                serde_json::json!({"reason":"unrecognized","missed_input_tokens":null}),
+                serde_json::Value::Null,
+                serde_json::Value::Null,
+            ]
         );
     }
 
