@@ -1075,6 +1075,7 @@ category_totals.coding.tokens.total_tokens
 category_totals.coding.tool_calls
 category_totals.coding.turns
 claude_worktree_history.first_branch_at
+claude_worktree_history.observed_events
 claude_worktree_history.runs.[].event_index
 claude_worktree_history.runs.[].worktree.branch
 claude_worktree_history.runs.[].worktree.cwd
@@ -1413,6 +1414,7 @@ working_directory"#;
                 response_ids: [(0, "response".into())].into(),
             }),
             claude_worktree_history: Some(crate::model::ClaudeWorktreeHistory {
+                observed_events: 1,
                 first_branch_at: Some(0),
                 runs: vec![crate::model::RecordedWorktreeRun {
                     event_index: 0,
