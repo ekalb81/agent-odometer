@@ -42,6 +42,7 @@
   let contentSearchOpen = $state(false);
   let contextOpen = $state(false);
   let contextAnchor = $state<string | null>(null);
+  let pane: HTMLDivElement | undefined;
 
 
   const numFmt = new Intl.NumberFormat();
@@ -126,9 +127,13 @@
     expandedTurn = expandedTurn === id ? null : id;
   }
 
+  function turnElement(id: string) {
+    return Array.from(pane?.querySelectorAll<HTMLElement>('[data-turn-row]') ?? []).find(row => row.id === `turn-${id}`);
+  }
+
   function focusFindingTurn(id: string) {
     expandedTurn = id;
-    setTimeout(() => document.getElementById(`turn-${id}`)?.scrollIntoView({ behavior: 'smooth', block: 'start' }));
+    void tick().then(() => turnElement(id)?.scrollIntoView?.({ behavior: 'smooth', block: 'start' }));
   }
   // Collapse the expanded turn when switching sessions — but not on live
   // refreshes of the same session, which replace the object while it's busy.
@@ -156,7 +161,7 @@
     lastTurnTarget = target;
     expandedTurn = target.turnId;
     void tick().then(() => {
-      const element = document.getElementById(`turn-${target.turnId}`);
+      const element = turnElement(target.turnId);
       element?.querySelector('button')?.focus({ preventScroll: true });
       element?.scrollIntoView?.({ block: 'start' });
     });
@@ -258,7 +263,7 @@
   );
 </script>
 
-<div class="flex flex-col h-full bg-panel overflow-hidden" aria-label="Session details">
+<div bind:this={pane} class="flex flex-col h-full bg-panel overflow-hidden" aria-label="Session details">
   {#if !session}
     <div class="flex-1 flex flex-col items-center justify-center gap-2 text-ink-faint text-xs p-6 text-center relative">
       <button type="button" class="absolute right-3 top-3 p-1 text-ink-muted hover:text-ink" aria-label="Close session details" title="Close details" onclick={onclose}>Close</button>
@@ -507,7 +512,7 @@
             {#each turnsDesc as turn (turn.turn_id)}
               {@const credit = turnCost(turn.turn_id)}
               {@const isOpen = expandedTurn === turn.turn_id}
-              <div id={`turn-${turn.turn_id}`} class="bg-card border border-edge rounded-lg overflow-hidden scroll-mt-3">
+              <div id={`turn-${turn.turn_id}`} data-turn-row class="bg-card border border-edge rounded-lg overflow-hidden scroll-mt-3">
                 <button
                   type="button"
                   class="w-full text-left px-3 py-2 hover:bg-(--row-hover) transition-colors"
