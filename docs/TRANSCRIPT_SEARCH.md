@@ -34,3 +34,25 @@ Unit tests cover scope privacy, Unicode/literal matching and bounded retained
 targets. Component tests cover stale results, exact landing and honest coverage.
 Browser visuals use synthetic typed fixtures and do not prove the Rust search
 path; native validation exercises synthetic source files through the real IPC.
+
+## Search across sessions
+
+Choose **Search transcripts** in the Sessions toolbar. The dialog takes the
+current visible session set, including date bounds, provider tab, active or
+archived choices, and subagent filters. Date filters include sessions that
+overlap the window. Search can match a message elsewhere in one of those
+sessions. The dialog can narrow the set further by provider and effective project.
+
+Each search pass takes at most 16 sessions, reads up to 24 bounded content
+pages, and checks a 250 ms time budget between pages. **Continue search**
+resumes the current session or advances to the next batch. Results show the
+first exact match per session, with the latest active sessions examined first.
+Each pass displays its own hits and the progress totals cover completed
+passes. A match opens the exact source block or labeled retained field. A
+session whose source could not be fully searched counts as incomplete if no
+match was found. A changed source may require a fresh search.
+
+Conversation is selected by default. Tool call arguments and tool results
+each require an explicit checkbox, just as they do for single-session search.
+The dialog keeps only the current page of snippets. Queries, snippets, and
+opened content stay ephemeral and use no persistent index or MCP surface.

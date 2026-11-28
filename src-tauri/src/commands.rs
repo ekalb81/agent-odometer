@@ -860,6 +860,44 @@ pub async fn get_transcript_page(
     .map_err(|_| "transcript_reader_unavailable".to_owned())
 }
 
+/// Reads prompt text only for an explicitly selected project. The response is ephemeral.
+#[tauri::command]
+pub async fn get_repeated_prompts(
+    state: State<'_, Arc<AppState>>,
+    request: crate::repeated_prompts::RepeatedPromptsRequest,
+) -> Result<crate::repeated_prompts::RepeatedPromptsReport, String> {
+    let state = state.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || crate::repeated_prompts::report(&state, request))
+        .await
+        .map_err(|_| "Repeated prompts are unavailable.".to_owned())?
+}
+
+#[tauri::command]
+pub async fn find_transcript_tool(
+    state: State<'_, Arc<AppState>>,
+    request: crate::transcript_navigation::ToolLookupRequest,
+) -> Result<crate::transcript_navigation::ToolLookup, String> {
+    let state = state.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        crate::transcript_navigation::find_tool(&state, request)
+    })
+    .await
+    .map_err(|_| "tool_lookup_unavailable".to_owned())
+}
+
+#[tauri::command]
+pub async fn find_transcript_child(
+    state: State<'_, Arc<AppState>>,
+    request: crate::transcript_navigation::ChildLookupRequest,
+) -> Result<crate::transcript_navigation::ChildLookup, String> {
+    let state = state.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        crate::transcript_navigation::find_child(&state, request)
+    })
+    .await
+    .map_err(|_| "child_lookup_unavailable".to_owned())
+}
+
 /// Board metadata only; bounded source bodies are discarded before IPC serialization.
 #[tauri::command]
 pub async fn get_execution_page(
@@ -886,6 +924,19 @@ pub async fn search_session_content(
     let state = state.inner().clone();
     tauri::async_runtime::spawn_blocking(move || {
         crate::transcript_search::search_for_session(&state, request)
+    })
+    .await
+    .map_err(|_| "content_search_unavailable".to_owned())?
+}
+
+#[tauri::command]
+pub async fn search_across_session_content(
+    state: State<'_, Arc<AppState>>,
+    request: crate::transcript_search::AcrossSearchRequest,
+) -> Result<crate::transcript_search::AcrossSearchPage, String> {
+    let state = state.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        crate::transcript_search::search_across_sessions(&state, request)
     })
     .await
     .map_err(|_| "content_search_unavailable".to_owned())?
@@ -1056,6 +1107,39 @@ pub struct RangeBounds {
     pub to: Option<String>,
 }
 
+#[tauri::command]
+pub(crate) async fn get_project_worktree_spend(
+    state: State<'_, Arc<AppState>>,
+    session_ids: Vec<String>,
+    range: RangeBounds,
+    grouping: crate::history_store::WorktreeSpendGrouping,
+) -> Result<crate::history_store::ProjectWorktreeSpend, String> {
+    let parse = |bound: Option<String>| {
+        bound
+            .map(|value| value.parse())
+            .transpose()
+            .map_err(|error| format!("invalid timestamp: {error}"))
+    };
+    let bounds = (parse(range.from)?, parse(range.to)?);
+    let state = state.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let unverified = || crate::history_store::AccountingIntegrityError::Unverified.to_string();
+        if session_ids.iter().any(|key| state.ledger_is_stale(key)) {
+            return Err(unverified());
+        }
+        let history = state.history_ready().ok_or_else(unverified)?;
+        let report = history
+            .project_worktree_spend(&session_ids, bounds, grouping, &get_rates(), Utc::now())
+            .map_err(|error| error.to_string())?;
+        if session_ids.iter().any(|key| state.ledger_is_stale(key)) {
+            return Err(unverified());
+        }
+        Ok(report)
+    })
+    .await
+    .map_err(|error| error.to_string())?
+}
+
 /// Date-scoped token/credit rollups for every session across several windows
 /// at once, computed from the in-memory event histories in a single pass.
 /// Sessions with no token or tool activity in a window are omitted from that
@@ -1067,6 +1151,7 @@ pub async fn sessions_in_ranges(
     ranges: Vec<RangeBounds>,
     session_ids: Option<Vec<String>>,
     aggregate_session_ids: Option<Vec<String>>,
+    include_recorded_model_calls: Option<bool>,
 ) -> Result<Vec<HashMap<String, RangeTotals>>, String> {
     let started = Instant::now();
     if ranges.len() > 64 {
@@ -1081,6 +1166,16 @@ pub async fn sessions_in_ranges(
         .iter()
         .map(|r| Ok((parse(&r.from)?, parse(&r.to)?)))
         .collect::<Result<Vec<_>, String>>()?;
+    let include_recorded_model_calls = include_recorded_model_calls.unwrap_or(false);
+    if include_recorded_model_calls
+        && (bounds.len() != 2
+            || bounds.iter().any(|(from, to)| match (from, to) {
+                (Some(from), Some(to)) => from > to,
+                _ => true,
+            }))
+    {
+        return Err("period comparison requires two bounded windows".into());
+    }
     let app_state = state.inner().clone();
     let keys: Vec<String> = match session_ids {
         Some(ids) => ids,
@@ -1119,6 +1214,7 @@ pub async fn sessions_in_ranges(
             &bounds,
             &get_rates(),
             Utc::now(),
+            include_recorded_model_calls,
         )
     })
     .await
@@ -1152,6 +1248,7 @@ pub(crate) fn range_totals_for_sessions(
     bounds: &[crate::model::RangeWindow],
     rates: &RateCard,
     now: DateTime<Utc>,
+    include_recorded_model_calls: bool,
 ) -> Result<(PricedRangeMaps, &'static str), String> {
     if matches!(state.history_readiness(), HistoryReadinessKind::Pending) {
         return Err("durable history is still preparing; retry shortly".into());
@@ -1163,9 +1260,12 @@ pub(crate) fn range_totals_for_sessions(
         return Err(unverified());
     }
     let history = state.history_ready().ok_or_else(unverified)?;
-    let mut out = history
-        .range_totals_multi_for_scope(&keys, &aggregate_keys, bounds)
-        .map_err(|error| error.to_string())?;
+    let mut out = if include_recorded_model_calls {
+        history.range_totals_with_recorded_model_calls(&keys, &aggregate_keys, bounds)
+    } else {
+        history.range_totals_multi_for_scope(&keys, &aggregate_keys, bounds)
+    }
+    .map_err(|error| error.to_string())?;
     if aggregate_keys.iter().any(|key| state.ledger_is_stale(key)) {
         return Err(unverified());
     }
@@ -1334,6 +1434,60 @@ pub async fn compare_tool_impact(
         BTreeMap::from([("sessions".into(), session_count.to_string())]),
     );
     result
+}
+
+#[derive(Debug, serde::Deserialize)]
+pub struct ModelComparisonQuery {
+    pub from: Option<String>,
+    pub to: Option<String>,
+    pub session_ids: Vec<String>,
+}
+
+#[tauri::command]
+pub async fn compare_model_turns(
+    state: State<'_, Arc<AppState>>,
+    query: ModelComparisonQuery,
+) -> Result<crate::model_comparison::ModelComparison, String> {
+    let (from, to) = parse_tool_impact_range(query.from, query.to)?;
+    let app_state = state.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        use crate::history_store::AccountingIntegrityError;
+
+        if query.session_ids.len() > crate::query_control::QueryControl::default().max_sessions {
+            return Err("Too many sessions. Narrow the date or project filters.".into());
+        }
+        let mut candidates = Vec::new();
+        for key in query.session_ids {
+            let entry = app_state
+                .sessions
+                .get(&key)
+                .ok_or_else(|| AccountingIntegrityError::Unverified.to_string())?;
+            if from.is_none_or(|from| entry.summary.last_event_at >= from)
+                && to.is_none_or(|to| entry.summary.started_at <= to)
+            {
+                drop(entry);
+                candidates.push(key);
+            }
+        }
+        if candidates.is_empty() {
+            return Ok(crate::model_comparison::ModelComparison::default());
+        }
+        if candidates.iter().any(|key| app_state.ledger_is_stale(key)) {
+            return Err(AccountingIntegrityError::Unverified.to_string());
+        }
+        let history = app_state
+            .history_ready()
+            .ok_or_else(|| AccountingIntegrityError::Unverified.to_string())?;
+        let result = history
+            .accounting_model_comparison(&candidates, from, to)
+            .map_err(|error| error.to_string())?;
+        if candidates.iter().any(|key| app_state.ledger_is_stale(key)) {
+            return Err(AccountingIntegrityError::Unverified.to_string());
+        }
+        Ok(result)
+    })
+    .await
+    .map_err(|error| error.to_string())?
 }
 
 pub(crate) fn range_has_data(range: &RangeTotals) -> bool {
@@ -3748,6 +3902,7 @@ mod tests {
     fn range_filter_keeps_tool_only_observations() {
         let range = RangeTotals {
             pricing: None,
+            recorded_model_calls: None,
             tokens: TokenTotals::default(),
             buckets: Vec::new(),
             tool_metrics: ToolMetrics {
@@ -3913,6 +4068,7 @@ mod tests {
             agent_path: None,
             agent_nickname: None,
             file_path: format!("{id}.jsonl"),
+            gemini_source: None,
             source_availability: SourceAvailability::Present,
             lifecycle: crate::model::SessionLifecycle::Present,
             archived: false,
@@ -3937,10 +4093,13 @@ mod tests {
             first_user_message: None,
             tokens_total: TokenTotals::default(),
             tokens_by_model: Default::default(),
+            claude_worktree_history: None,
             legacy_token_deltas: Default::default(),
+            codex_usage_lineage: None,
             tokens_history: Vec::new(),
             rate_limits_history,
             turns: Vec::new(),
+            tool_catalog: Default::default(),
             tool_observations: Vec::new(),
             tool_metrics: ToolMetrics::default(),
             tool_metrics_by_model: Default::default(),
@@ -4739,7 +4898,7 @@ pub(crate) struct ProjectBudgetScope {
 }
 
 impl ProjectBudgetScope {
-    fn includes(&self, session: &SessionSummary, project_key: &str) -> bool {
+    pub(crate) fn includes(&self, session: &SessionSummary, project_key: &str) -> bool {
         let effective = self
             .sessions
             .get(&session.storage_id)

@@ -99,6 +99,12 @@ export function addTotals(target: TokenTotals, value: TokenTotals): void {
   target.input_tokens += value.input_tokens;
   target.cached_input_tokens += value.cached_input_tokens;
   target.cache_creation_input_tokens += value.cache_creation_input_tokens;
+  if (value.cache_creation_5m_input_tokens) {
+    target.cache_creation_5m_input_tokens = (target.cache_creation_5m_input_tokens ?? 0) + value.cache_creation_5m_input_tokens;
+  }
+  if (value.cache_creation_1h_input_tokens) {
+    target.cache_creation_1h_input_tokens = (target.cache_creation_1h_input_tokens ?? 0) + value.cache_creation_1h_input_tokens;
+  }
   target.output_tokens += value.output_tokens;
   target.reasoning_output_tokens += value.reasoning_output_tokens;
   target.total_tokens += value.total_tokens;

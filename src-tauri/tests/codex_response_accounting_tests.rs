@@ -1,0 +1,488 @@
+use chrono::{DateTime, Utc};
+use odometer_lib::history_store::HistoryStore;
+use odometer_lib::model::Session;
+use odometer_lib::parser::{self, SessionParser};
+use serde_json::{json, Value};
+use std::io::Write;
+use std::path::Path;
+
+const THREAD: &str = "019b76da-a800-7000-8000-000000000001";
+const SESSION: &str = "019b76da-a800-7000-8000-000000000002";
+const FIRST_TURN: &str = "019b76da-a800-7000-8000-000000000003";
+const LAST_TURN: &str = "019b76da-a800-7000-8000-000000000004";
+const PARENT: &str = "019b76da-a800-7000-8000-000000000005";
+
+fn usage(input: u64, cached: u64, write: u64, output: u64, thinking: u64) -> Value {
+    json!({
+        "input_tokens": input, "cached_input_tokens": cached, "cache_write_input_tokens": write,
+        "output_tokens": output, "reasoning_output_tokens": thinking, "total_tokens": input + output
+    })
+}
+
+fn event(at: &str, kind: &str, payload: Value) -> Value {
+    json!({"timestamp": at, "type": kind, "payload": payload})
+}
+
+fn header(forked_from: Option<&str>) -> Value {
+    event(
+        "2026-01-01T00:00:00Z",
+        "session_meta",
+        json!({
+            "id": THREAD, "timestamp": "2026-01-01T00:00:00Z",
+            "cli_version": "0.172.0", "forked_from_id": forked_from,
+        }),
+    )
+}
+
+fn turn(at: &str, id: &str, model: &str) -> Value {
+    event(at, "turn_context", json!({"turn_id": id, "model": model}))
+}
+
+fn native(
+    at: &str,
+    turn_id: &str,
+    response_id: &str,
+    request: Value,
+    turn_total: Value,
+    thread_total: Value,
+) -> Value {
+    event(
+        at,
+        "token_usage_record",
+        json!({
+            "thread_id": THREAD, "session_id": SESSION, "turn_id": turn_id, "root_turn_id": turn_id,
+            "response_id": response_id, "usage": request, "turn_token_usage": turn_total,
+            "thread_token_usage": thread_total,
+        }),
+    )
+}
+
+fn checkpoint(at: &str, total: Option<Value>, last: Option<Value>) -> Value {
+    event(
+        at,
+        "event_msg",
+        json!({"type":"token_count", "info":{
+            "total_token_usage":total, "last_token_usage":last, "model_context_window":128000,
+        }}),
+    )
+}
+
+fn mixed() -> Vec<Value> {
+    let first = usage(40, 8, 4, 4, 1);
+    let second = usage(20, 4, 2, 2, 1);
+    let third = usage(10, 2, 1, 1, 0);
+    let first_two = usage(60, 12, 6, 6, 2);
+    let all = usage(70, 14, 7, 7, 2);
+    vec![
+        header(None),
+        turn("2026-01-01T00:00:01Z", FIRST_TURN, "gpt-5.4"),
+        native(
+            "2026-01-01T00:00:02Z",
+            FIRST_TURN,
+            "resp_1",
+            first.clone(),
+            first.clone(),
+            first.clone(),
+        ),
+        checkpoint("2026-01-01T00:00:03Z", Some(first.clone()), Some(first)),
+        // Resume repeats metadata without changing ownership or the accounting baseline.
+        header(None),
+        native(
+            "2026-01-01T01:00:05Z",
+            FIRST_TURN,
+            "resp_2",
+            second,
+            first_two.clone(),
+            first_two,
+        ),
+        turn("2026-01-01T02:00:01Z", LAST_TURN, "gpt-5.4-mini"),
+        native(
+            "2026-01-01T02:00:02Z",
+            LAST_TURN,
+            "resp_3",
+            third.clone(),
+            third.clone(),
+            all.clone(),
+        ),
+        checkpoint("2026-01-01T02:00:03Z", Some(all), Some(third)),
+    ]
+}
+
+fn lines(rows: &[Value]) -> String {
+    rows.iter().map(|row| format!("{row}\n")).collect()
+}
+
+fn parse(path: &Path, rows: &[Value]) -> Session {
+    std::fs::write(path, lines(rows)).unwrap();
+    parser::parse_file(path, false).unwrap().unwrap()
+}
+
+fn time(at: &str) -> DateTime<Utc> {
+    at.parse().unwrap()
+}
+
+fn assert_mixed(session: &Session) {
+    assert_eq!(session.tokens_total.total_tokens, 77);
+    assert_eq!(session.tokens_total.cache_creation_input_tokens, 7);
+    let events = &session.tokens_history;
+    assert_eq!(events.len(), 3);
+    assert_eq!(
+        events
+            .iter()
+            .map(|event| (
+                event.timestamp,
+                event.delta.total_tokens,
+                event.total_tokens
+            ))
+            .collect::<Vec<_>>(),
+        [
+            (time("2026-01-01T00:00:02Z"), 44, 44),
+            (time("2026-01-01T01:00:05Z"), 22, 66),
+            (time("2026-01-01T02:00:02Z"), 11, 77),
+        ]
+    );
+    assert_eq!(session.tokens_by_model["gpt-5.4"].total_tokens, 66);
+    assert_eq!(session.tokens_by_model["gpt-5.4-mini"].total_tokens, 11);
+    assert_eq!(session.turns[0].tokens.total_tokens, 66);
+    assert_eq!(session.turns[1].tokens.total_tokens, 11);
+}
+
+#[test]
+fn native_response_carry_reconciles_once_at_every_append_boundary() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("mixed.jsonl");
+    let rows = mixed();
+    let expected = parse(&path, &rows);
+    assert_mixed(&expected);
+    let serialized = lines(&rows);
+    for split in serialized
+        .match_indices('\n')
+        .map(|(offset, _)| offset + 1)
+        .chain([serialized.len() - 1])
+    {
+        std::fs::write(&path, &serialized[..split]).unwrap();
+        let mut incremental = SessionParser::new(path.clone(), false);
+        incremental.parse_to_end().unwrap();
+        std::fs::OpenOptions::new()
+            .append(true)
+            .open(&path)
+            .unwrap()
+            .write_all(&serialized.as_bytes()[split..])
+            .unwrap();
+        incremental.parse_to_end().unwrap();
+        let actual = incremental.session.unwrap();
+        assert_eq!(
+            actual.tokens_history, expected.tokens_history,
+            "split at {split}"
+        );
+        assert_eq!(
+            actual.codex_usage_lineage, expected.codex_usage_lineage,
+            "split at {split}"
+        );
+        assert_mixed(&actual);
+    }
+}
+
+#[test]
+fn equal_requests_remain_distinct_but_replayed_response_ids_only_charge_once() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("equal.jsonl");
+    let piece = usage(10, 2, 1, 2, 0);
+    let sum = usage(20, 4, 2, 4, 0);
+    let one = native(
+        "2026-01-01T00:00:09Z",
+        FIRST_TURN,
+        "resp_equal_1",
+        piece.clone(),
+        piece.clone(),
+        piece.clone(),
+    );
+    let two = native(
+        "2026-01-01T00:00:09Z",
+        FIRST_TURN,
+        "resp_equal_2",
+        piece.clone(),
+        sum.clone(),
+        sum.clone(),
+    );
+    let rows = [
+        header(None),
+        turn("2026-01-01T00:00:01Z", FIRST_TURN, "gpt-5.4"),
+        one.clone(),
+        checkpoint("2026-01-01T00:00:10Z", None, Some(piece.clone())),
+        two,
+        checkpoint("2026-01-01T00:00:11Z", Some(sum), Some(piece)),
+        one,
+    ];
+    let parsed = parse(&path, &rows);
+    assert_eq!(parsed.tokens_total.total_tokens, 24);
+    assert_eq!(parsed.tokens_history.len(), 2);
+    let store = HistoryStore::open(&directory.path().join("ledger.sqlite")).unwrap();
+    let saved = store
+        .observe(&path, &parsed, store.begin_scan().unwrap())
+        .unwrap();
+    let bounds = [(
+        Some(time("2026-01-01T00:00:00Z")),
+        Some(time("2026-01-01T00:59:59Z")),
+    )];
+    let actual = store
+        .range_totals_multi(std::slice::from_ref(&saved.key), &bounds)
+        .unwrap();
+    assert_eq!(actual[0][&saved.key].tokens.total_tokens, 24);
+}
+
+#[test]
+fn fork_replay_is_baseline_and_a_foreign_response_does_not_own_a_child_turn() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("fork.jsonl");
+    let parent = usage(200, 50, 0, 10, 1);
+    let child = usage(25, 9, 3, 2, 0);
+    let through_child = usage(225, 59, 3, 12, 1);
+    let mut replay = native(
+        "2026-01-01T00:00:02Z",
+        FIRST_TURN,
+        "resp_parent",
+        parent.clone(),
+        parent.clone(),
+        parent.clone(),
+    );
+    replay["payload"]["thread_id"] = json!(PARENT);
+    let mut other = replay.clone();
+    other["payload"]["thread_id"] = json!("019b76da-a800-7000-8000-000000000099");
+    let rows = [
+        header(Some(PARENT)),
+        turn("2026-01-01T00:00:01Z", FIRST_TURN, "gpt-5.4"),
+        replay.clone(),
+        checkpoint("2026-01-01T00:00:03Z", Some(parent.clone()), Some(parent)),
+        event(
+            "2026-01-01T00:01:00Z",
+            "event_msg",
+            json!({ "type": "thread_settings_applied", "thread_id": THREAD, "thread_settings": {"model": "gpt-5.4-mini"}}),
+        ),
+        turn("2026-01-01T00:01:01Z", LAST_TURN, "gpt-5.4-mini"),
+        other,
+        replay,
+        native(
+            "2026-01-01T00:01:02Z",
+            LAST_TURN,
+            "resp_child",
+            child.clone(),
+            child.clone(),
+            through_child.clone(),
+        ),
+        checkpoint("2026-01-01T00:01:03Z", Some(through_child), Some(child)),
+    ];
+    let parsed = parse(&path, &rows);
+    assert_eq!(parsed.tokens_total.total_tokens, 27);
+    assert_eq!(parsed.tokens_history.len(), 1);
+    assert_eq!(parsed.tokens_by_model["gpt-5.4-mini"].total_tokens, 27);
+    assert_eq!(parsed.turns[0].tokens.total_tokens, 0);
+    assert_eq!(parsed.turns[1].tokens.total_tokens, 27);
+}
+
+#[test]
+fn legacy_upgrade_replaces_window_facts_in_place_and_a_stale_copy_cannot_undo_it() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("upgrade.jsonl");
+    let rows = mixed();
+    let legacy: Vec<_> = rows
+        .iter()
+        .filter(|row| row["type"] != "token_usage_record")
+        .cloned()
+        .collect();
+    let old = parse(&path, &legacy);
+    assert!(old.codex_usage_lineage.is_none());
+    assert_eq!(old.tokens_total.total_tokens, 77);
+    assert_eq!(old.tokens_by_model["gpt-5.4-mini"].total_tokens, 33);
+    let old_path = directory.path().join("old-copy.jsonl");
+    let old_copy = parse(&old_path, &legacy);
+
+    let store = HistoryStore::open(&directory.path().join("ledger.sqlite")).unwrap();
+    let generation = store.begin_scan().unwrap();
+    let before = store.observe(&path, &old, generation).unwrap();
+    let corrected = parse(&path, &rows);
+    let current = store.observe(&path, &corrected, generation).unwrap();
+    assert_eq!(current.key, before.key);
+    assert_eq!(
+        current.first_event_fingerprint,
+        before.first_event_fingerprint
+    );
+    assert_mixed(&current.session);
+    let stale = store.observe(&old_path, &old_copy, generation).unwrap();
+    assert_eq!(stale.key, before.key);
+    assert!(!stale.collision);
+    assert_mixed(&stale.session);
+    assert!(store.dirty_session_keys().unwrap().is_empty());
+
+    let bound = |at| Some(time(at));
+    let windows = [
+        (bound("2026-01-01T00:00:01Z"), bound("2026-01-01T02:00:10Z")),
+        (
+            bound("2026-01-01T01:00:00Z"),
+            bound("2026-01-01T01:59:59.999Z"),
+        ),
+        (bound("2026-01-01T02:00:00Z"), bound("2026-01-01T02:30:00Z")),
+    ];
+    let expected = corrected.range_totals_multi(&windows);
+    let actual = store
+        .range_totals_multi(std::slice::from_ref(&current.key), &windows)
+        .unwrap();
+    for (ledger, parsed) in actual.iter().zip(&expected) {
+        let ledger = &ledger[&current.key];
+        assert_eq!(ledger.tokens, parsed.tokens);
+        assert_eq!(ledger.buckets, parsed.buckets);
+    }
+    assert_eq!(actual[1][&current.key].tokens.total_tokens, 22);
+    assert_eq!(actual[2][&current.key].tokens.total_tokens, 11);
+}
+
+#[test]
+fn a_legacy_checkpoint_can_cover_an_earlier_native_request_on_its_own() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("legacy-ending.jsonl");
+    let mut rows = mixed();
+    rows.remove(7); // The last request appears only in the legacy checkpoint.
+    let session = parse(&path, &rows);
+    assert_eq!(session.tokens_total.total_tokens, 77);
+    assert_eq!(session.tokens_by_model["gpt-5.4"].total_tokens, 66);
+    assert_eq!(session.tokens_by_model["gpt-5.4-mini"].total_tokens, 11);
+    assert_eq!(session.tokens_history[2].request_input_tokens, Some(10));
+    assert_eq!(
+        session.tokens_history[2].timestamp,
+        time("2026-01-01T02:00:03Z")
+    );
+}
+
+#[test]
+fn a_legacy_confirmation_can_describe_different_splits_of_the_same_request() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("different-splits.jsonl");
+    let request = usage(20, 5, 2, 4, 2);
+    let legacy = usage(20, 7, 0, 4, 0);
+    let rows = [
+        header(None),
+        turn("2026-01-01T00:00:01Z", FIRST_TURN, "gpt-5.4"),
+        native(
+            "2026-01-01T00:00:02Z",
+            FIRST_TURN,
+            "resp_split",
+            request.clone(),
+            request.clone(),
+            request,
+        ),
+        checkpoint("2026-01-01T00:00:03Z", Some(legacy.clone()), Some(legacy)),
+    ];
+    let session = parse(&path, &rows);
+    assert_eq!(session.tokens_history.len(), 1);
+    assert_eq!(session.tokens_total.total_tokens, 24);
+    assert_eq!(session.tokens_total.cached_input_tokens, 5);
+    assert_eq!(session.tokens_total.cache_creation_input_tokens, 2);
+    assert_eq!(session.tokens_total.reasoning_output_tokens, 2);
+}
+
+#[test]
+fn nonadvancing_context_checkpoint_does_not_charge_or_hide_compaction() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("compaction.jsonl");
+    let mut rows = mixed();
+    let before = usage(40, 8, 4, 4, 1);
+    let without_compaction = usage(50, 10, 5, 5, 1);
+    rows.insert(
+        6,
+        event(
+            "2026-01-01T01:00:06Z",
+            "compacted",
+            json!({"replacement_history": []}),
+        ),
+    );
+    rows.insert(
+        7,
+        checkpoint("2026-01-01T01:00:07Z", Some(before.clone()), Some(before)),
+    );
+    rows[10]["payload"]["info"]["total_token_usage"] = without_compaction;
+    assert_mixed(&parse(&path, &rows));
+}
+
+#[test]
+fn an_upgrade_with_unproved_indexed_facts_does_not_replace_them() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("upgrade-unproved.jsonl");
+    let ledger_path = directory.path().join("ledger.sqlite");
+    let rows = mixed();
+    let legacy: Vec<_> = rows
+        .iter()
+        .filter(|row| row["type"] != "token_usage_record")
+        .cloned()
+        .collect();
+    let old = parse(&path, &legacy);
+    let store = HistoryStore::open(&ledger_path).unwrap();
+    let generation = store.begin_scan().unwrap();
+    let saved = store.observe(&path, &old, generation).unwrap();
+
+    let connection = rusqlite::Connection::open(&ledger_path).unwrap();
+    connection.execute(
+        "UPDATE durable_token_events SET event_key = 'unproved-example' WHERE session_key=?1 AND event_index=1",
+        [&saved.key],
+    ).unwrap();
+    let corrected = parse(&path, &rows);
+    let error = store.observe(&path, &corrected, generation).unwrap_err();
+    assert!(error
+        .to_string()
+        .contains("source does not cover retained token facts"));
+    let remaining: i64 = connection.query_row(
+        "SELECT COUNT(*) FROM durable_token_events WHERE session_key=?1 AND event_key='unproved-example'",
+        [&saved.key],
+        |row| row.get(0),
+    ).unwrap();
+    assert_eq!(remaining, 1);
+}
+
+#[test]
+fn referenced_fork_excludes_omitted_inherited_cumulative_baseline() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("reference-fork.jsonl");
+    let first_child = usage(25, 9, 3, 2, 0);
+    let through_first = usage(225, 59, 3, 12, 1);
+    let second_child = usage(5, 0, 0, 1, 0);
+    let through_second = usage(230, 59, 3, 13, 1);
+    let rows = [
+        header(Some(PARENT)),
+        event(
+            "2026-01-01T00:00:01Z",
+            "event_msg",
+            json!({ "type": "thread_settings_applied", "thread_id": THREAD, "thread_settings": {"model":"gpt-5.4-mini"}}),
+        ),
+        turn("2026-01-01T00:00:02Z", LAST_TURN, "gpt-5.4-mini"),
+        native(
+            "2026-01-01T00:00:03Z",
+            LAST_TURN,
+            "resp_child_1",
+            first_child.clone(),
+            first_child.clone(),
+            through_first.clone(),
+        ),
+        checkpoint(
+            "2026-01-01T00:00:04Z",
+            Some(through_first),
+            Some(first_child),
+        ),
+        native(
+            "2026-01-01T00:00:05Z",
+            LAST_TURN,
+            "resp_child_2",
+            second_child.clone(),
+            usage(30, 9, 3, 3, 0),
+            through_second.clone(),
+        ),
+        checkpoint(
+            "2026-01-01T00:00:06Z",
+            Some(through_second),
+            Some(second_child),
+        ),
+    ];
+    let session = parse(&path, &rows);
+    assert_eq!(session.tokens_total.total_tokens, 33);
+    assert_eq!(session.tokens_history.len(), 2);
+    assert_eq!(session.turns[0].tokens.total_tokens, 33);
+    assert_eq!(session.tokens_by_model["gpt-5.4-mini"].total_tokens, 33);
+}

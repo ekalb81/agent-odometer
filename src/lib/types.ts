@@ -13,6 +13,9 @@ export interface TokenTotals {
   /** Reported cache-creation ("cache write") tokens, a subset of input_tokens
    * distinct from cached_input_tokens (cache reads). */
   cache_creation_input_tokens: number;
+  /** Observed duration subsets of cache_creation_input_tokens. Unclassified writes are the remainder. */
+  cache_creation_5m_input_tokens?: number;
+  cache_creation_1h_input_tokens?: number;
   output_tokens: number;
   reasoning_output_tokens: number;
   total_tokens: number;
@@ -58,6 +61,7 @@ export interface ToolObservation {
   timestamp: string;
   kind: ToolKind;
   name: string;
+  namespace?: string;
   providers: string[];
   effective_tools: string[];
   target: string | null;
@@ -66,6 +70,18 @@ export interface ToolObservation {
   outcome: ToolOutcome;
   duration_ms: number | null;
   output_bytes: number;
+}
+
+export type CatalogSource =
+  | 'codex_dynamic_tools' | 'codex_additional_tools' | 'codex_tool_search'
+  | 'claude_init' | 'claude_request_shape' | 'claude_deferred_tools';
+
+export type ToolLoading = 'unknown' | 'eager' | 'deferred' | 'mixed';
+
+export interface ToolCatalog {
+  sources: CatalogSource[];
+  offers: Record<string, ToolLoading>;
+  limited: boolean;
 }
 
 export interface TurnClassification {
@@ -212,6 +228,8 @@ export interface Session {
   legacy_token_deltas?: Record<string, { model_was_missing: boolean; delta: TokenTotals } | null>;
   rate_limits_history: RateLimitSnapshotPoint[];
   turns: TurnInfo[];
+  /** Partial availability evidence omitted when the transcript supplied no catalog. */
+  tool_catalog?: ToolCatalog;
   tool_observations: ToolObservation[];
   tool_metrics: ToolMetrics;
   tool_metrics_by_model: Record<string, ToolMetrics>;
@@ -383,10 +401,49 @@ export interface SessionPricing {
 }
 
 /** Date-scoped rollup returned by sessions_in_ranges. */
+export type BranchEvidence =
+  | 'recorded'
+  | 'before_first_branch'
+  | 'branch_unavailable'
+  | 'history_not_captured'
+  | 'provider_unsupported';
+
+export interface WorktreeSpendCost {
+  amount: number | null;
+  currency: string;
+  partial: boolean;
+  estimated: boolean;
+}
+
+export interface WorktreeSpendAmounts {
+  harness: Harness;
+  tokens: TokenTotals;
+  sessions: number;
+  plan: WorktreeSpendCost | null;
+  api: WorktreeSpendCost | null;
+}
+
+export interface WorktreeSpendRow extends WorktreeSpendAmounts {
+  evidence: BranchEvidence | null;
+  branch: string | null;
+  cwd: string | null;
+}
+
+export type WorktreeSpendGrouping = 'branch_and_directory' | 'branch' | 'directory';
+
+export interface ProjectWorktreeSpend {
+  rows: WorktreeSpendRow[];
+  totals: WorktreeSpendAmounts[];
+  sessions: number;
+  retained_sessions: number;
+}
+
 export interface RangeTotals {
   /** Authoritative server estimate for this event window.
    * Absent in raw aggregates, older payloads, or when provider identity is unknown. */
   pricing?: RangePricing;
+  /** Usage-bearing model requests with per-request evidence. Included only for a supported period comparison. */
+  recorded_model_calls?: number;
   tokens: TokenTotals;
   buckets: TierBucket[];
   tool_metrics: ToolMetrics;
@@ -398,6 +455,27 @@ export interface RangeTotals {
    *  `ProviderDescriptor`'s matching `*_dimension` flag to tell a real zero
    *  from a provider that cannot supply the dimension at all. */
   tool_dimensions?: Partial<Record<ToolDimensionKind, Record<string, ToolDimensionMetrics>>>;
+}
+
+export interface ModelComparisonSample {
+  session_id: string;
+  turn_id: string;
+  turn_index: number;
+  harness: Harness;
+  model: string;
+  category: TaskCategory | null;
+  completed_at: string;
+  tokens: number;
+}
+
+export interface ModelComparison {
+  sessions: number;
+  examined: number;
+  exclusions: Record<
+    'incomplete' | 'no_recorded_edit' | 'missing_or_ambiguous_usage' | 'crosses_window' | 'mixed_models' | 'unknown_model',
+    number
+  >;
+  samples: ModelComparisonSample[];
 }
 
 export interface ToolImpactCohort {
@@ -863,17 +941,12 @@ export interface PerformanceLiveStatus {
 export interface ModelRate {
   input: number;
   cached_input: number;
-  /** Cache-creation ("cache write") rate — a normalized dimension distinct
-   * from both `input` and `cached_input`.
-   *
-   * Deliberately nullable, and `null`/absent is NOT "free": it means the
-   * publisher has not stated a cache-write premium for this model, and
-   * cache-creation tokens must be priced at the ordinary `input` rate
-   * (exactly today's pre-#42 accounting) rather than at zero. `0` is a
-   * real, deliberate "this is free" claim, distinct from "unknown". Always
-   * price through Rust's ModelRate::cache_creation_rate; the frontend only
-   * edits this field and displays returned prices. */
+  /** Standard cache-write rate. Claude uses this for five-minute writes and
+   * estimates writes with unknown duration. Null uses the base input rate. */
   cache_creation_input: number | null;
+  /** Claude one-hour cache-write rate. When absent or null, Rust uses the
+   * standard cache-write rate as an estimate. */
+  cache_creation_1h_input?: number | null;
   output: number;
   reasoning: number;
 }
@@ -1447,19 +1520,72 @@ export interface TranscriptCursor {
   record_start: number;
   partial: boolean;
 }
+export interface TranscriptStamp {
+  source_id: string;
+  generation: string;
+}
 export interface TranscriptRequest {
   session_id: string;
   cursor?: TranscriptCursor | null;
   max_records?: number;
   max_bytes?: number;
   record_id?: string | null;
+  expected_source?: TranscriptStamp;
 }
+export interface TranscriptToolLookupRequest {
+  session_id: string;
+  source: TranscriptStamp;
+  call_id: string;
+  offset: number;
+}
+export interface TranscriptToolAnchor {
+  record_id: string;
+  block_index: number;
+}
+export type TranscriptToolLookup =
+  | { status: 'scanned'; calls: TranscriptToolAnchor[]; results: TranscriptToolAnchor[]; next_offset: number | null }
+  | { status: 'incomplete' | 'ambiguous' | 'source_changed' | 'unavailable' };
+export interface TranscriptChildLookupRequest {
+  session_id: string;
+  source: TranscriptStamp;
+  record_id: string;
+}
+export type TranscriptChildLookup =
+  | { status: 'found'; session_id: string; source: TranscriptStamp }
+  | { status: 'unidentified' | 'pending' | 'missing' | 'ambiguous' | 'source_changed' | 'unavailable' };
 
 /** Explicit search/saved-query content choice. Tool bodies are off by default. */
 export interface TranscriptContentScope {
   conversation: boolean;
   tool_calls: boolean;
   tool_results: boolean;
+}
+
+export interface RepeatedPromptsRequest {
+  project_key: string;
+  provider: string | null;
+}
+
+export interface RepeatedPrompt {
+  text: string;
+  occurrences: number;
+  sessions: number;
+  session_id: string;
+  record_id: string;
+}
+
+export interface RepeatedPromptsReport {
+  groups: RepeatedPrompt[];
+  repeated_groups: number;
+  coverage: {
+    project_sessions: number;
+    complete_sessions: number;
+    partial_sessions: number;
+    unavailable_sessions: number;
+    unscanned_sessions: number;
+    scope_complete: boolean;
+    limit_reached: boolean;
+  };
 }
 
 export type TranscriptSearchTarget =
@@ -1502,6 +1628,43 @@ export interface TranscriptSearchPage {
   scanned_records: number;
   scanned_messages: number;
 }
+export interface AcrossTranscriptSearchCursor {
+  session_ids: string[];
+  query: string;
+  scope: TranscriptContentScope;
+  session_index: number;
+  position: TranscriptSearchPosition | null;
+}
+
+export interface AcrossTranscriptSearchRequest {
+  session_ids: string[];
+  query: string;
+  scope: TranscriptContentScope;
+  cursor: AcrossTranscriptSearchCursor | null;
+}
+
+export interface AcrossTranscriptSearchPage {
+  hits: TranscriptSearchHit[];
+  next_cursor: AcrossTranscriptSearchCursor | null;
+  finished_sessions: number;
+  incomplete_unmatched_sessions: number;
+  scanned_records: number;
+  scanned_messages: number;
+}
+
+export interface AcrossTranscriptSearchSelection {
+  candidates: {
+    id: string;
+    title: string;
+    provider: string;
+    providerLabel: string;
+    project: string;
+    projectLabel: string;
+  }[];
+  dateLabel: string;
+  discoveryComplete: boolean;
+}
+
 export interface RetainedSearchLanding {
   target: TranscriptSearchTarget;
   text: string;
@@ -1519,8 +1682,18 @@ export interface TranscriptPresentation {
   timestamp: string | null;
   blocks: TranscriptBlock[];
 }
+export type ClaudeCacheMissReason =
+  | 'previous_message_not_found'
+  | 'messages_changed'
+  | 'tools_changed'
+  | 'system_changed'
+  | 'model_changed'
+  | 'unavailable'
+  | 'unrecognized';
+
 export interface TranscriptRecord {
   context_evidence?: {
+    claude_cache_miss?: { reason: ClaudeCacheMissReason; missed_input_tokens: number | null };
     contributors: string[];
     compaction: boolean;
     pre_compaction_tokens: number | null;
@@ -1543,6 +1716,7 @@ export interface TranscriptPage {
   availability: 'available' | 'partial' | 'missing' | 'unreadable' | 'unsupported' | 'unknown_session' | 'cursor_invalid';
   issues: string[];
   records: TranscriptRecord[];
+  source?: TranscriptStamp | null;
   next_cursor: TranscriptCursor | null;
   source_complete: boolean;
 }
@@ -1729,7 +1903,7 @@ export interface CuratedCandidates {
 }
 
 export interface PromptVariant { id: string; prompt_id: string; prompt_version: string; prompt: string; provider: string; model: string; service_tier: string }
-export interface FrozenRate { configured_version: number; currency: string; table: string; quoted_at: string; resolved_model: string; basis: PricingBasis; cache_creation_basis: PricingBasis; effective_per_million: ModelRate | null; applied_tier_multiplier: number | null; modifier: { id: string; surface: string; effective_from: string; effective_to: string | null; evidence: string; verified_at: string } | null }
+export interface FrozenRate { configured_version: number; currency: string; table: string; quoted_at: string; resolved_model: string; basis: PricingBasis; cache_creation_basis: PricingBasis; cache_creation_5m_basis?: PricingBasis; cache_creation_1h_basis?: PricingBasis; effective_per_million: ModelRate | null; applied_tier_multiplier: number | null; modifier: { id: string; surface: string; effective_from: string; effective_to: string | null; evidence: string; verified_at: string } | null }
 export interface FrozenVariant { conditions: PromptVariant; prompt_hash: string; rate: FrozenRate }
 export interface ExperimentMember { case_id: number; dataset_case_version: number; dataset_content_hash: string; input_hash: string; expected_outcome: string }
 export interface ExperimentManifest { format_version: number; mode: string; active_replay: string; name: string; rubric: string; dataset_revision: number; captured_at: string; rate_snapshot_hash: string; variants: FrozenVariant[]; members: ExperimentMember[] }

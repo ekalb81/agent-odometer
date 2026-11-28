@@ -1,6 +1,7 @@
 <script lang="ts">
   import { accountingUnavailable, hasVerifiedTokens, unavailableTokens } from '../lib/accountingAvailability';
   import ExecutionBoard from './ExecutionBoard.svelte';
+  import TranscriptSearch from './TranscriptSearch.svelte';
   import { onDestroy, onMount, tick, untrack } from 'svelte';
   import { organizationStore } from '../lib/stores/organization.svelte';
   import { matchesOrganization } from '../lib/organization';
@@ -15,7 +16,7 @@
   import { formatCredits, harnessCurrency } from '../lib/currency';
   import { formatCompactTokens } from '../lib/format';
   import { getSessionPricing, getSessionDetails, listExternalEvents, onConfigEvent, sessionsInRanges, prepareSessionSummaryExport, publishSessionSummaryExport } from '../lib/ipc';
-  import type { ExternalEvent, Harness, RangeTotals, RateCard, SummaryPricing, Session } from '../lib/types';
+  import type { AcrossTranscriptSearchSelection, ExternalEvent, Harness, RangeTotals, RateCard, SummaryPricing, Session } from '../lib/types';
   import type { FilterState } from './Filters.svelte';
   import { rangeLabelFor } from '../lib/dateRange';
   import { findingRuleTitle, optimizationSummaryOrCount } from '../lib/optimization';
@@ -39,9 +40,13 @@
   import GitOutcomes from './GitOutcomes.svelte';
   import HumanOutcomes from './HumanOutcomes.svelte';
   import ToolImpact from './ToolImpact.svelte';
+  import ModelTurnComparison from './ModelTurnComparison.svelte';
   import WorkflowIntelligence from './WorkflowIntelligence.svelte';
+  import RepeatedPrompts from './RepeatedPrompts.svelte';
   import SpeedMonitor from './SpeedMonitor.svelte';
   import CalendarActivity from './CalendarActivity.svelte';
+  import PeriodComparison from './PeriodComparison.svelte';
+  import ProjectWorktreeSpend from './ProjectWorktreeSpend.svelte';
   import { calendarFilterValue, type ActivityDay } from '../lib/calendarActivity';
   import { measureAsync, measureNextPaint } from '../lib/performance';
   import { clearRenderedSessionRows, publishRenderedSessionRows } from '../lib/paintContext';
@@ -294,6 +299,29 @@
     return out;
   })());
   const filteredIds = $derived(filtered.map((session) => session.storage_id));
+  let contentSearchSelection = $state.raw<AcrossTranscriptSearchSelection | null>(null);
+
+  function openContentSearch(): void {
+    const candidates = [...new Map(filtered.map(session => [session.storage_id, session])).values()]
+      .sort((left, right) => right.last_event_at.localeCompare(left.last_event_at)
+        || left.storage_id.localeCompare(right.storage_id))
+      .map(session => {
+        const resolvedProject = projectStore.forSession(session);
+        return {
+          id: session.storage_id,
+          title: sessionName(session).slice(0, 120),
+          provider: session.harness,
+          providerLabel: providersStore.displayName(session.harness),
+          project: resolvedProject?.project_key ?? session.project_key ?? 'missing:',
+          projectLabel: resolvedProject?.label ?? session.project_label ?? 'Unassigned project',
+        };
+      });
+    contentSearchSelection = {
+      candidates,
+      dateLabel: windowLabel,
+      discoveryComplete: scanStore.status.complete && historyStore.status.status !== 'pending',
+    };
+  }
   // Store flushes rebuild `filteredNoDate` wholesale, so a plain `.map` hands
   // out a fresh array identity every couple of seconds even when the id list is
   // unchanged. Consumers that key `$effect`s on this prop (ToolImpact,
@@ -323,6 +351,20 @@
     }
     return [...groups.values()].sort((a, b) => a.label.localeCompare(b.label));
   })());
+
+  const promptProjects = $derived.by(() => {
+    if (!changesVisible) return [];
+    const projects = new Map<string, { key: string; label: string }>();
+    for (const session of allSessions) {
+      if (session.parent_thread_id) continue;
+      const resolved = projectStore.forSession(session);
+      const key = resolved?.project_key ?? session.project_key;
+      if (key && !projects.has(key)) {
+        projects.set(key, { key, label: resolved?.label ?? session.project_label ?? key });
+      }
+    }
+    return [...projects.values()].sort((a, b) => a.label.localeCompare(b.label) || a.key.localeCompare(b.key));
+  });
 
   // True when the user has narrowed by date — drives whether per-session
   // tokens and costs are "all-time" or scoped to the visible window.
@@ -1638,10 +1680,11 @@
       : '',
   ].filter(Boolean).join('\n'));
   const haikuPricingNote = $derived(moneyIsUsd && windowStats.byModel.some(row => row.model === 'claude-haiku-5-5')
-    ? 'Haiku 5.5 uses a base-rate reference for requests up to 100k tokens and 5-minute cache writes. Larger requests cost 5×; open session details for request-size pricing.'
+    ? 'Haiku 5.5 uses a base-rate reference for requests up to 100k tokens. Larger requests cost 5×; open session details for request-size pricing.'
     : '');
 
   const modelComparison = $derived(windowStats.byModel);
+  let modelComparisonOpen = $state(false);
   const modelComparisonCostTotal = $derived(
     modelComparison.reduce((total, metric) => total + metric.cost, 0),
   );
@@ -1818,6 +1861,7 @@
   // doesn't re-serialize its full history several times a second.
   // ---------------------------------------------------------------------------
   let selectedSessionId = $state<string | null>(null);
+  let comparisonTurn = $state<{ sessionId: string; turnId: string } | null>(null);
   let selectedSession = $state<Session | null>(null);
   let selectedDetailState = $state<'empty' | 'loading' | 'updating' | 'error' | 'ready'>('empty');
   let selectedDetailRetry = $state(0);
@@ -1913,6 +1957,7 @@
   });
 
   function selectSession(id: string) {
+    comparisonTurn = null;
     const sameSelection = selectedSessionId === id;
     selectedSessionId = id;
     if (untrack(() => selectedSession?.storage_id) !== id) {
@@ -1931,6 +1976,11 @@
     selectSession(id);
     returnToAnalytics = true;
     analyticsOpen = false;
+  }
+
+  function reviewComparisonTurn(sessionId: string, turnId: string) {
+    reviewFindingSession(sessionId);
+    comparisonTurn = { sessionId, turnId };
   }
 
   function selectCalendarDay(day: ActivityDay): void {
@@ -2211,6 +2261,9 @@
       <button type="button" class="workspace-tab" aria-pressed={analyticsOpen} onclick={() => analyticsOpen = true}>Analytics</button>
     </nav>
     <span class="text-ink-muted">{harness === 'all' ? 'All providers' : providersStore.displayName(harness)} · {windowLabel} · {filtered.length} matching sessions</span>
+    {#if !analyticsOpen}
+      <button type="button" class="workspace-tab" onclick={openContentSearch}>Search transcripts</button>
+    {/if}
     {#if returnToAnalytics && !analyticsOpen}<button type="button" class="text-accent-chipfg underline" onclick={() => analyticsOpen = true}>Back to analytics</button>{/if}
     <details class="ml-auto relative projection-export">
       <summary class="cursor-pointer rounded-md border border-edge px-3 py-1">Export projection</summary>
@@ -2236,6 +2289,14 @@
       {#if visitedAnalytics.has('usage')}
         <div hidden={analyticsGroup !== 'usage'} class="analytics-content flex-1 min-h-0 overflow-y-auto p-4 space-y-3" data-analytics-group="usage">
       {@render overviewCards()}
+      <ProjectWorktreeSpend
+        active={usageVisible}
+        from={fromUtc}
+        to={toUtc}
+        projects={calendarProjects}
+        projectLoaded={projectStore.loaded}
+        projectError={projectStore.error}
+      />
       <CalendarActivity
         active={usageVisible}
         {harness}
@@ -2247,6 +2308,8 @@
         projectError={projectStore.error}
         onbucket={selectCalendarDay}
       />
+      <PeriodComparison active={usageVisible} sessionIds={analyticsSessionIds} sessions={filteredNoDate}
+        projects={calendarProjects} projectLoaded={projectStore.loaded} projectError={projectStore.error} onReview={reviewFindingSession} />
       <SubscriptionUsage
         active={usageVisible}
         {harness}
@@ -2260,8 +2323,9 @@
       </div>
       {/if}
 
-      <details class="bg-card border border-edge rounded-lg px-3 py-2">
+      <details class="bg-card border border-edge rounded-lg px-3 py-2" bind:open={modelComparisonOpen}>
       <summary class="cursor-pointer text-xs font-semibold text-ink">Model comparison · {windowLabel} · {analyticsReady ? modelComparison.length : 'unavailable'} models</summary>
+      <ModelTurnComparison active={usageVisible && modelComparisonOpen} ready={!accountingPreparing} {analyticsSessionIds} {fromUtc} {toUtc} onopen={reviewComparisonTurn} />
       {#if !analyticsAccountingReady}
         <p class="text-xs text-ink-muted py-3">Preparing complete usage for model aggregates.</p>
       {:else if harness === 'all' && !allUsdAvailable}
@@ -2340,6 +2404,15 @@
       {/if}
       {#if visitedAnalytics.has('changes')}
         <div hidden={analyticsGroup !== 'changes'} class="analytics-content flex-1 min-h-0 overflow-y-auto p-4 space-y-3" data-analytics-group="changes">
+      {#if changesVisible}
+        <RepeatedPrompts
+          projects={promptProjects}
+          projectLoaded={projectStore.loaded}
+          projectError={projectStore.error}
+          projectRevision={projectStore.revision}
+          provider={harness === 'all' ? null : harness}
+        />
+      {/if}
       <WorkflowIntelligence active={changesVisible} sessionIds={analyticsSessionIds} onReview={reviewFindingSession} />
 
       <details class="bg-card border border-edge rounded-lg px-3 py-2">
@@ -2616,7 +2689,7 @@
       <div id="session-detail-pane" class="shrink-0 min-h-0 overflow-hidden" style:width={detailShown ? `${detailWidth}px` : '0px'} inert={!detailShown}>
         <div class="h-full flex flex-col" style:width={`${detailWidth}px`}>
           {#if selectedSessionId && !filteredIds.includes(selectedSessionId)}<p class="px-4 py-2 text-ink-muted border-b border-edge">Outside current filter</p>{/if}
-          <DetailPane session={selectedSession} detailState={selectedDetailState} onretry={retrySelectedDetails}
+          <DetailPane session={selectedSession} detailState={selectedDetailState} onretry={retrySelectedDetails} turnTarget={comparisonTurn}
             childCount={selectedSessionId ? (childCounts.get(selectedSessionId) ?? 0) : 0} onclose={closeDetails} />
         </div>
       </div>
@@ -2661,11 +2734,12 @@
   }
 </style>
 
+{#if active && contentSearchSelection}<TranscriptSearch selection={contentSearchSelection} onclose={() => { contentSearchSelection = null; }} />{/if}
 {#if executionBoardInitialId}<ExecutionBoard sessions={Array.from(sessionsStore.map.values())} initialId={executionBoardInitialId} onclose={() => { executionBoardInitialId = null; }} />{/if}
 {#if !isWide}
   <dialog bind:this={detailDialog} class="session-dialog" aria-label="Session details" oncancel={(event) => { event.preventDefault(); closeDetails(); }}>
     {#if selectedSessionId && !filteredIds.includes(selectedSessionId)}<p class="px-4 py-2 text-ink-muted border-b border-edge">Outside current filter</p>{/if}
-    <DetailPane session={selectedSession} detailState={selectedDetailState} onretry={retrySelectedDetails}
+    <DetailPane session={selectedSession} detailState={selectedDetailState} onretry={retrySelectedDetails} turnTarget={comparisonTurn}
       childCount={selectedSessionId ? (childCounts.get(selectedSessionId) ?? 0) : 0} onclose={closeDetails} />
   </dialog>
 {/if}

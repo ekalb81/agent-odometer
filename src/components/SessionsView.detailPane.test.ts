@@ -105,6 +105,7 @@ const { ipcMocks, getSessionDetails } = vi.hoisted(() => {
       prepareSessionSummaryExport: vi.fn(),
       publishSessionSummaryExport: vi.fn(),
       publishToolDimensionExport: vi.fn(),
+      compareModelTurns: vi.fn().mockResolvedValue(null),
       listToolImpactTargets: vi.fn().mockResolvedValue([]),
       getSubscriptionUsage: vi.fn().mockResolvedValue([]),
       getQuotaSnapshots: vi.fn().mockResolvedValue([]),
@@ -464,6 +465,43 @@ describe('SessionsView wide-layout detail pane', () => {
     await waitFor(() => expect(getSessionDetails).toHaveBeenCalledTimes(2));
     await within(screen.getByLabelText('Session details')).findByText('Fix login bug');
     expect(props.onfilterschange).not.toHaveBeenCalled();
+  });
+
+  it('reports editing turn percentiles and opens the exact supporting turn', async () => {
+    const sessionId = 'codex:thread:alpha';
+    const timestamp = '2026-07-14T01:00:00Z';
+    const value = fullSession(sessionId, 'Fix login bug');
+    value.turns = [{
+      turn_id: 'edit-turn', index: 2, model: 'edit-model', reasoning_effort: null, collaboration_mode: null, service_tier: null,
+      status: 'completed', abort_reason: null, started_at: timestamp, completed_at: timestamp,
+      duration_ms: 0, time_to_first_token_ms: null, user_message: 'Make the recorded edit', last_agent_message: null,
+      tokens: { ...zeroTokens, total_tokens: 100 }, tool_metrics: value.tool_metrics,
+      classification: { category: 'coding', version: 1, confidence: 1, signals: [] },
+    }];
+    getSessionDetails.mockResolvedValueOnce(value);
+    const sample = { session_id: sessionId, turn_id: 'edit-turn', turn_index: 2, harness: 'codex', model: 'edit-model',
+      category: 'coding', completed_at: timestamp, tokens: 100 };
+    ipcMocks.compareModelTurns.mockResolvedValueOnce({
+      sessions: 1, examined: 3,
+      exclusions: { incomplete: 0, no_recorded_edit: 0, missing_or_ambiguous_usage: 0, crosses_window: 0, mixed_models: 1, unknown_model: 0 },
+      samples: [sample, { ...sample, turn_id: 'test-turn', turn_index: 1, category: 'testing', tokens: 300 }],
+    });
+    renderView();
+    await fireEvent.click(screen.getByRole('button', { name: 'Analytics' }));
+    await fireEvent.click(screen.getByText(/^Model comparison/));
+    const cohort = await screen.findByRole('region', { name: 'Editing turn comparison' });
+    expect(await within(cohort).findByText(/2 eligible \/ 3 examined/)).toBeVisible();
+    expect(within(cohort).getByText('200')).toBeVisible();
+    expect(within(cohort).getByText('280')).toBeVisible();
+    expect(within(cohort).getByText('Mixed models').nextElementSibling).toHaveTextContent('1');
+    await fireEvent.change(within(cohort).getByLabelText('Task category'), { target: { value: 'coding' } });
+    await fireEvent.click(within(cohort).getByRole('button', { name: /^Inspect turns for codex · edit-model$/i }));
+    expect(within(cohort).queryByRole('button', { name: 'Fix login bug · Turn 1' })).not.toBeInTheDocument();
+    await fireEvent.click(within(cohort).getByRole('button', { name: 'Fix login bug · Turn 2' }));
+    await waitFor(() => expect(getSessionDetails).toHaveBeenCalledWith(sessionId));
+    await waitFor(() => expect(document.getElementById('turn-edit-turn')?.querySelector('button')).toHaveAttribute('aria-expanded', 'true'));
+    expect(document.getElementById('turn-edit-turn')).toHaveTextContent('Make the recorded edit');
+    await waitFor(() => expect(document.getElementById('turn-edit-turn')?.querySelector('button')).toHaveFocus());
   });
 
   it('keeps each mounted provider grouping and tree mode independent', async () => {

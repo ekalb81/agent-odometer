@@ -913,6 +913,7 @@ mod tests {
                         model: Some("gpt-5.4".into()),
                         timestamp: start + Duration::minutes(index),
                         name: "read_file".into(),
+                        namespace: None,
                         arguments: &serde_json::json!({"path": if day > 7 { "PRIVATE-FILENAME".into() } else { format!("PRIVATE-FILENAME-{index}") }}),
                     },
                 );

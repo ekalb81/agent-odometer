@@ -27,13 +27,15 @@
 //!   ("cache write") token dimension, so that field is always 0.
 
 use crate::model::{
-    storage_id_for_session, Session, SourceAvailability, TokenHistoryPoint, TokenTotals, TurnStatus,
+    storage_id_for_session, GeminiSourceProof, Session, SourceAvailability, TokenHistoryPoint,
+    TokenTotals, TurnStatus,
 };
 use crate::provider::gemini_cli_provider_id;
 use chrono::{DateTime, Utc};
 use serde_json::Value;
-use std::collections::HashSet;
-use std::io::{BufRead, BufReader, Seek, SeekFrom};
+use sha2::{Digest, Sha256};
+use std::collections::{HashMap, HashSet};
+use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 
 /// Max characters retained for per-turn prompt previews, matching the limit
@@ -44,13 +46,22 @@ pub struct GeminiSessionParser {
     pub session: Option<Session>,
     pub byte_offset: u64,
     pub file_path: PathBuf,
-    /// Message `id`s whose usage has already been counted.
-    seen_message_ids: HashSet<String>,
+    /// A repeated id revises the message in its original source position.
+    message_index: HashMap<String, usize>,
+    messages: Vec<GeminiMessage>,
+    source_digest: Sha256,
+    first_legacy_event: Option<TokenHistoryPoint>,
     /// Tool-call `id`s already observed (Gemini logs one record per call, so
     /// this guards against a line being re-applied after a watcher restart).
     seen_tool_ids: HashSet<String>,
-    /// uuid of the user prompt that opened the current turn.
-    current_turn_id: Option<String>,
+}
+
+struct GeminiMessage {
+    turn_index: Option<usize>,
+    timestamp: Option<DateTime<Utc>>,
+    model: Option<String>,
+    text: Option<String>,
+    usage: Option<TokenTotals>,
 }
 
 impl GeminiSessionParser {
@@ -59,9 +70,11 @@ impl GeminiSessionParser {
             session: None,
             byte_offset: 0,
             file_path,
-            seen_message_ids: HashSet::new(),
+            message_index: HashMap::new(),
+            messages: Vec::new(),
+            source_digest: Sha256::new(),
+            first_legacy_event: None,
             seen_tool_ids: HashSet::new(),
-            current_turn_id: None,
         }
     }
 
@@ -91,6 +104,7 @@ impl GeminiSessionParser {
             }
 
             self.byte_offset = start + n as u64;
+            self.source_digest.update(&line);
 
             let trimmed = match std::str::from_utf8(&line) {
                 Ok(line) => line.trim(),
@@ -110,9 +124,7 @@ impl GeminiSessionParser {
         }
 
         if updated {
-            if let Some(session) = self.session.as_mut() {
-                crate::telemetry::refresh_session(session);
-            }
+            self.refresh_session();
         }
         Ok(updated)
     }
@@ -120,9 +132,11 @@ impl GeminiSessionParser {
     fn reset_for_replaced_file(&mut self) {
         self.session = None;
         self.byte_offset = 0;
-        self.seen_message_ids.clear();
+        self.message_index.clear();
+        self.messages.clear();
+        self.source_digest = Sha256::new();
+        self.first_legacy_event = None;
         self.seen_tool_ids.clear();
-        self.current_turn_id = None;
     }
 
     fn apply_line(&mut self, line: &str) -> anyhow::Result<()> {
@@ -189,6 +203,7 @@ impl GeminiSessionParser {
             agent_path: None,
             agent_nickname: None,
             file_path: self.file_path.to_string_lossy().into_owned(),
+            gemini_source: None,
             source_availability: SourceAvailability::Present,
             lifecycle: crate::model::SessionLifecycle::Present,
             archived: false,
@@ -218,10 +233,13 @@ impl GeminiSessionParser {
             first_user_message: None,
             tokens_total: TokenTotals::default(),
             tokens_by_model: Default::default(),
+            claude_worktree_history: None,
             legacy_token_deltas: Default::default(),
+            codex_usage_lineage: None,
             tokens_history: Vec::new(),
             rate_limits_history: Vec::new(),
             turns: Vec::new(),
+            tool_catalog: Default::default(),
             tool_observations: Vec::new(),
             tool_metrics: Default::default(),
             tool_metrics_by_model: Default::default(),
@@ -252,73 +270,92 @@ impl GeminiSessionParser {
             return;
         };
 
-        // A new prompt closes the previous turn; one that never saw a
-        // "gemini" response was interrupted before the agent replied.
-        if let Some(prev_id) = self.current_turn_id.take() {
-            if let Some(prev) = s.turns.iter_mut().find(|t| t.turn_id == prev_id) {
-                if prev.status == TurnStatus::InProgress {
-                    prev.status = TurnStatus::Aborted;
-                }
-            }
-        }
-
         if s.first_user_message.is_none() {
             s.first_user_message = Some(truncated.chars().take(200).collect());
         }
 
         let index = s.turns.len() as u32 + 1;
         s.turns.push(crate::model::TurnInfo {
-            turn_id: turn_id.clone(),
+            turn_id,
             index,
             started_at: timestamp,
             user_message: Some(truncated),
             ..Default::default()
         });
-        self.current_turn_id = Some(turn_id);
     }
 
     fn handle_gemini(&mut self, root: &Value, timestamp: Option<DateTime<Utc>>) {
-        let model = root.get("model").and_then(Value::as_str).map(str::to_owned);
-        let message_id = root
-            .get("id")
-            .and_then(Value::as_str)
-            .unwrap_or_default()
-            .to_owned();
-        let first_occurrence = !message_id.is_empty() && self.seen_message_ids.insert(message_id);
-
-        let last_agent_message = last_text(root);
-        let tool_calls = tool_calls_of(root);
-
-        let Some(s) = self.session.as_mut() else {
+        let Some(session) = self.session.as_mut() else {
             return;
         };
-
-        if let Some(model) = &model {
-            s.model = Some(model.clone());
+        let id = root
+            .get("id")
+            .and_then(Value::as_str)
+            .filter(|id| !id.is_empty());
+        let index = id
+            .map(|id| {
+                *self
+                    .message_index
+                    .entry(id.to_owned())
+                    .or_insert(self.messages.len())
+            })
+            .unwrap_or(self.messages.len());
+        let record_model = root.get("model").and_then(Value::as_str);
+        let usage = usage_to_totals(root);
+        if index == self.messages.len() {
+            if self.first_legacy_event.is_none() && id.is_some() {
+                if let (Some(delta), Some(ts)) =
+                    (usage.as_ref().filter(|usage| has_usage(usage)), timestamp)
+                {
+                    let model = record_model.map(str::to_owned);
+                    self.first_legacy_event =
+                        Some(usage_point(&mut TokenTotals::default(), delta, ts, model));
+                }
+            }
+            self.messages.push(GeminiMessage {
+                turn_index: session.turns.len().checked_sub(1),
+                timestamp,
+                model: None,
+                text: None,
+                usage: None,
+            });
+        }
+        let message = &mut self.messages[index];
+        // The provider retains the message timestamp when appending revisions.
+        // Keep the original date and turn for delayed usage.
+        message.timestamp = message.timestamp.or(timestamp);
+        if let Some(model) = record_model {
+            message.model = Some(model.to_owned());
+        }
+        if let Some(text) = last_text(root) {
+            message.text = Some(text);
+        }
+        if let (Some(_), Some(usage)) = (id, usage) {
+            message.usage = Some(usage);
         }
 
         if let Some(ts) = timestamp {
-            for (call_id, name, args, status) in tool_calls {
+            let turn_id = session.turns.last().map(|turn| turn.turn_id.clone());
+            for (call_id, name, args, status) in tool_calls_of(root) {
                 if call_id.is_empty() || !self.seen_tool_ids.insert(call_id.clone()) {
                     continue;
                 }
                 crate::telemetry::observe_call(
-                    &mut s.tool_observations,
+                    &mut session.tool_observations,
                     crate::telemetry::ToolCallInput {
                         call_id: call_id.clone(),
-                        turn_id: self.current_turn_id.clone(),
+                        turn_id: turn_id.clone(),
                         harness: gemini_cli_provider_id(),
-                        model: model.clone(),
+                        model: record_model.map(str::to_owned),
                         timestamp: ts,
                         name,
+                        namespace: None,
                         arguments: &args,
                     },
                 );
-                // Gemini logs each tool call as one already-settled record
-                // (no separate call/result pairing), so the outcome is
-                // known immediately.
+                // Gemini logs settled tool calls alongside the message.
                 crate::telemetry::observe_result(
-                    &mut s.tool_observations,
+                    &mut session.tool_observations,
                     &call_id,
                     outcome_from_status(status.as_deref()),
                     None,
@@ -327,59 +364,102 @@ impl GeminiSessionParser {
                 );
             }
         }
+    }
 
-        if first_occurrence && tokens_any_positive(root) {
-            if let (Some(delta), Some(ts)) = (usage_to_totals(root), timestamp) {
-                crate::model::add_totals(&mut s.tokens_total, &delta);
-                s.latest_context_tokens = Some(delta.input_tokens + delta.output_tokens);
-                if let Some(model) = &model {
-                    let entry = s.tokens_by_model.entry(model.clone()).or_default();
-                    crate::model::add_totals(entry, &delta);
-                }
-                s.tokens_history.push(TokenHistoryPoint {
-                    timestamp: ts,
-                    model: model.clone(),
-                    service_tier: None,
-                    request_input_tokens: Some(delta.input_tokens),
-                    total_tokens: s.tokens_total.total_tokens,
-                    delta: delta.clone(),
-                });
-                if let Some(tid) = &self.current_turn_id {
-                    if let Some(turn) = s.turns.iter_mut().find(|t| &t.turn_id == tid) {
-                        crate::model::add_totals(&mut turn.tokens, &delta);
-                    }
-                }
-            }
+    fn refresh_session(&mut self) {
+        let Some(session) = self.session.as_mut() else {
+            return;
+        };
+        session.gemini_source = Some(GeminiSourceProof {
+            bytes: self.byte_offset,
+            sha256: self.source_digest.clone().finalize().into(),
+            first_legacy_event: self.first_legacy_event.clone(),
+        });
+        session.model = None;
+        session.total_turns = 0;
+        session.tokens_total = TokenTotals::default();
+        session.tokens_by_model.clear();
+        session.tokens_history.clear();
+        session.latest_context_tokens = None;
+        let turn_count = session.turns.len();
+        for (index, turn) in session.turns.iter_mut().enumerate() {
+            turn.tokens = TokenTotals::default();
+            turn.status = if index + 1 == turn_count {
+                TurnStatus::InProgress
+            } else {
+                TurnStatus::Aborted
+            };
+            turn.model = None;
+            turn.completed_at = None;
+            turn.duration_ms = None;
+            turn.last_agent_message = None;
         }
-
-        // Update the active turn's lifecycle regardless of whether this
-        // record carried new usage.
-        if let Some(tid) = &self.current_turn_id {
-            if let Some(turn) = s.turns.iter_mut().find(|t| &t.turn_id == tid) {
-                if model.is_some() {
-                    turn.model = model;
+        for message in &self.messages {
+            let model = &message.model;
+            if model.is_some() {
+                session.model.clone_from(model);
+            }
+            let turn = message.turn_index.map(|index| &mut session.turns[index]);
+            let usage = message.usage.as_ref().filter(|delta| has_usage(delta));
+            if let (Some(delta), Some(ts)) = (usage, message.timestamp) {
+                let point = usage_point(&mut session.tokens_total, delta, ts, model.clone());
+                session.latest_context_tokens = Some(delta.total_tokens);
+                if let Some(model) = model {
+                    let entry = session.tokens_by_model.entry(model.clone()).or_default();
+                    crate::model::add_totals(entry, delta);
                 }
-                if turn.status == TurnStatus::InProgress {
+                session.tokens_history.push(point);
+            }
+            if let Some(turn) = turn {
+                if turn.status != TurnStatus::Completed {
                     turn.status = TurnStatus::Completed;
-                    s.total_turns += 1;
+                    session.total_turns += 1;
                 }
-                if let Some(ts) = timestamp {
+                if model.is_some() {
+                    turn.model.clone_from(model);
+                }
+                if let Some(ts) = message.timestamp {
                     turn.completed_at = Some(ts);
                     if let Some(started) = turn.started_at {
                         turn.duration_ms = (ts - started).num_milliseconds().try_into().ok();
                     }
+                    if let Some(delta) = usage {
+                        crate::model::add_totals(&mut turn.tokens, delta);
+                    }
                 }
-                if let Some(text) = last_agent_message {
-                    turn.last_agent_message = Some(text);
+                if message.text.is_some() {
+                    turn.last_agent_message.clone_from(&message.text);
                 }
             }
         }
+        crate::telemetry::refresh_session(session);
+    }
+}
+
+fn has_usage(delta: &TokenTotals) -> bool {
+    delta.total_tokens > 0 || delta.cached_input_tokens > 0
+}
+
+fn usage_point(
+    total: &mut TokenTotals,
+    delta: &TokenTotals,
+    timestamp: DateTime<Utc>,
+    model: Option<String>,
+) -> TokenHistoryPoint {
+    crate::model::add_totals(total, delta);
+    TokenHistoryPoint {
+        timestamp,
+        model,
+        service_tier: None,
+        request_input_tokens: Some(delta.input_tokens),
+        total_tokens: total.total_tokens,
+        delta: delta.clone(),
     }
 }
 
 /// Extracts the plain-text prompt from a `user` record's `content`, which is
 /// either a bare string or an array of `{"text": "..."}` parts.
-fn user_message_text(root: &Value) -> Option<String> {
+pub(crate) fn user_message_text(root: &Value) -> Option<String> {
     match root.get("content")? {
         Value::String(s) if !s.trim().is_empty() => Some(s.clone()),
         Value::Array(parts) => {
@@ -437,16 +517,6 @@ fn tokens_field(tokens: &Value, key: &str) -> u64 {
     tokens.get(key).and_then(Value::as_u64).unwrap_or(0)
 }
 
-fn tokens_any_positive(root: &Value) -> bool {
-    let Some(tokens) = root.get("tokens") else {
-        return false;
-    };
-    tokens_field(tokens, "input") > 0
-        || tokens_field(tokens, "output") > 0
-        || tokens_field(tokens, "cached") > 0
-        || tokens_field(tokens, "thoughts") > 0
-}
-
 /// Maps Gemini's token fields onto the viewer's TokenTotals convention.
 /// `input` is already gross (inclusive of `cached`); `thoughts` is a subset
 /// of output and billed at the output rate, so it is folded into
@@ -456,18 +526,104 @@ fn tokens_any_positive(root: &Value) -> bool {
 /// sources this parser is built from, so it is intentionally not read.
 fn usage_to_totals(root: &Value) -> Option<TokenTotals> {
     let tokens = root.get("tokens")?;
+    let fields = tokens.as_object()?;
+    if !["input", "output", "cached", "thoughts"]
+        .iter()
+        .any(|key| fields.get(*key).is_some_and(Value::is_u64))
+    {
+        return None;
+    }
     let input = tokens_field(tokens, "input");
     let cached = tokens_field(tokens, "cached");
     let thoughts = tokens_field(tokens, "thoughts");
-    let output = tokens_field(tokens, "output") + thoughts;
+    let output = tokens_field(tokens, "output").saturating_add(thoughts);
     Some(TokenTotals {
         input_tokens: input,
         cached_input_tokens: cached,
         cache_creation_input_tokens: 0,
         output_tokens: output,
         reasoning_output_tokens: thoughts,
-        total_tokens: input + output,
+        total_tokens: input.saturating_add(output),
+        ..Default::default()
     })
+}
+
+/// Verify that both parsed observations are of the same raw append-only source.
+pub(crate) fn proves_append(
+    path: &Path,
+    older: &GeminiSourceProof,
+    newer: &GeminiSourceProof,
+) -> std::io::Result<bool> {
+    if older.bytes >= newer.bytes {
+        return Ok(false);
+    }
+    let mut file = std::fs::File::open(path)?;
+    let mut digest = Sha256::new();
+    let size = std::io::copy(&mut (&mut file).take(older.bytes), &mut digest)?;
+    if size != older.bytes || <[u8; 32]>::from(digest.clone().finalize()) != older.sha256 {
+        return Ok(false);
+    }
+    let suffix = newer.bytes - older.bytes;
+    let size = std::io::copy(&mut file.take(suffix), &mut digest)?;
+    Ok(size == suffix && <[u8; 32]>::from(digest.finalize()) == newer.sha256)
+}
+
+/// Recover the pre-revision parser's projection from the exact parsed bytes.
+/// This is only needed to verify an older snapshot that predates source digests.
+pub(crate) fn verified_legacy_history(
+    path: &Path,
+    source: &GeminiSourceProof,
+) -> std::io::Result<Option<Vec<TokenHistoryPoint>>> {
+    let mut reader = BufReader::new(std::fs::File::open(path)?.take(source.bytes));
+    let mut digest = Sha256::new();
+    let mut line = Vec::new();
+    let mut message_ids = HashSet::new();
+    let mut has_header = false;
+    let mut events = Vec::new();
+    let mut total = TokenTotals::default();
+    while reader.read_until(b'\n', &mut line)? != 0 {
+        digest.update(&line);
+        let root = serde_json::from_slice::<Value>(&line);
+        line.clear();
+        let Ok(root) = root else { continue };
+        let record_type = root.get("type").and_then(Value::as_str);
+        if !has_header {
+            has_header = record_type.is_none()
+                && root
+                    .get("sessionId")
+                    .and_then(Value::as_str)
+                    .is_some_and(|id| !id.is_empty())
+                && root
+                    .get("startTime")
+                    .and_then(Value::as_str)
+                    .is_some_and(|timestamp| timestamp.parse::<DateTime<Utc>>().is_ok());
+            continue;
+        }
+        if record_type != Some("gemini") {
+            continue;
+        }
+        let Some(id) = root
+            .get("id")
+            .and_then(Value::as_str)
+            .filter(|id| !id.is_empty())
+        else {
+            continue;
+        };
+        if !message_ids.insert(id.to_owned()) {
+            continue;
+        }
+        let timestamp = root
+            .get("timestamp")
+            .and_then(Value::as_str)
+            .and_then(|ts| ts.parse().ok());
+        if let (Some(delta), Some(ts)) = (usage_to_totals(&root).filter(has_usage), timestamp) {
+            let model = root.get("model").and_then(Value::as_str).map(str::to_owned);
+            events.push(usage_point(&mut total, &delta, ts, model));
+        }
+    }
+    let matches =
+        reader.get_ref().limit() == 0 && <[u8; 32]>::from(digest.finalize()) == source.sha256;
+    Ok(matches.then_some(events))
 }
 
 pub fn parse_file(path: &Path) -> anyhow::Result<Option<Session>> {

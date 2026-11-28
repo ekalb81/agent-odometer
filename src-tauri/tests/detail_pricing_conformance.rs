@@ -1,8 +1,8 @@
 //! Shared immutable detail oracle captured from the pre-migration desktop
 //! engine. Checks production DTO serialization, not a second pricing formula.
-use odometer_lib::model::{Session, SessionSummary};
+use odometer_lib::model::{Session, SessionSummary, TokenTotals};
 use odometer_lib::query::{price_session_details, price_summary};
-use odometer_lib::rates::RateCard;
+use odometer_lib::rates::{PricingBasis, RateCard};
 use serde_json::Value;
 
 fn fixture() -> Value {
@@ -100,9 +100,99 @@ fn serialized_detail_pricing_matches_legacy_desktop_for_every_case() {
             expected["plan"]["by_model"][0]["unpriced"] = serde_json::json!(true);
             expected["plan"]["unpriced_models"] = serde_json::json!(["unknown"]);
         }
+        // The captured Claude record gives no cache write durations. Keep its
+        // legacy amounts and mark the five-minute-rate estimate on every surface.
+        if case["name"] == "Claude flat and dated API scenario uses Anthropic surface" {
+            for surface in ["plan", "flat_api", "time_aware_api"] {
+                expected[surface]["by_model"][0]["basis"] = "estimated".into();
+            }
+            expected["turn_prices"]["claude"]["plan"]["basis"] = "estimated".into();
+        }
         normalize(&mut actual);
         normalize(&mut expected);
         assert_eq!(actual, expected, "{}", case["name"]);
+    }
+}
+
+#[test]
+fn claude_duration_prices_and_estimates_match_on_flat_and_dated_surfaces() {
+    let fixture = fixture();
+    let now = fixture["now"].as_str().unwrap().parse().unwrap();
+    let case = fixture["cases"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|case| case["name"] == "Claude flat and dated API scenario uses Anthropic surface")
+        .unwrap();
+    let base_session: Session =
+        serde_json::from_value(merge(&fixture["base_session"], &case["session"])).unwrap();
+    let base_rates: RateCard = serde_json::from_value(fixture["rate_card"].clone()).unwrap();
+
+    // Ordinary input costs $3, cache reads $0.20, and output $3. The
+    // 250k-hour writes cost $5 flat or $6 dated, and the other 250k writes
+    // cost $3.125 at $12.50/MTok whether measured as 5m or estimated.
+    for (five_minute_tokens, flat_hour_rate, dated_hour_rate, flat, dated, basis) in [
+        (
+            100_000,
+            Some(20.0),
+            Some(24.0),
+            14.325,
+            15.325,
+            PricingBasis::Estimated,
+        ),
+        (
+            250_000,
+            Some(20.0),
+            Some(24.0),
+            14.325,
+            15.325,
+            PricingBasis::Direct,
+        ),
+        (250_000, None, None, 12.45, 12.45, PricingBasis::Estimated),
+    ] {
+        let tokens = TokenTotals {
+            input_tokens: 1_000_000,
+            cached_input_tokens: 200_000,
+            cache_creation_input_tokens: 500_000,
+            cache_creation_5m_input_tokens: five_minute_tokens,
+            cache_creation_1h_input_tokens: 250_000,
+            output_tokens: 100_000,
+            reasoning_output_tokens: 0,
+            total_tokens: 1_100_000,
+        };
+        let mut session = base_session.clone();
+        session.tokens_history[0].delta = tokens.clone();
+        session.turns[0].tokens = tokens;
+        let mut rates = base_rates.clone();
+        rates
+            .models
+            .get_mut("base-model")
+            .unwrap()
+            .cache_creation_1h_input = flat_hour_rate;
+        rates
+            .pricing_catalog
+            .rate_periods
+            .iter_mut()
+            .find(|period| period.id == "anthropic")
+            .unwrap()
+            .rate
+            .cache_creation_1h_input = dated_hour_rate;
+
+        let priced = price_session_details(session, &rates, now).pricing;
+        let dated_surface = priced.time_aware_api.unwrap();
+        for (surface, amount) in [
+            (&priced.plan, flat),
+            (&priced.flat_api.unwrap(), flat),
+            (&dated_surface.pricing, dated),
+        ] {
+            assert!((surface.total - amount).abs() < 1e-9);
+            assert!((surface.by_model[0].cost - amount).abs() < 1e-9);
+            assert_eq!(surface.by_model[0].basis, basis);
+            assert!(surface.unpriced_models.is_empty());
+        }
+        let turn = &priced.turn_prices["claude"].plan;
+        assert!((turn.cost - flat).abs() < 1e-9);
+        assert_eq!(turn.basis, basis);
     }
 }
 

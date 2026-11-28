@@ -4,12 +4,13 @@ import { beforeEach, expect, it, vi } from 'vitest';
 import TranscriptInspector from './TranscriptInspector.svelte';
 import { organizationStore } from '../lib/stores/organization.svelte';
 import type { TranscriptCursor, TranscriptPage, TranscriptRecord } from '../lib/types';
-const mocks = vi.hoisted(() => ({ getTranscriptPage: vi.fn(), getRecordBookmarks: vi.fn(), editRecordBookmark: vi.fn() }));
+const mocks = vi.hoisted(() => ({ getTranscriptPage: vi.fn(), getRecordBookmarks: vi.fn(), editRecordBookmark: vi.fn(), findTranscriptTool: vi.fn(), findTranscriptChild: vi.fn() }));
 vi.mock('../lib/ipc', () => mocks);
 const cursor: TranscriptCursor = { session_id: 'session-a', source_id: 'source', generation: 'g', offset: 100, record_start: 100, partial: false };
+const source = { source_id: cursor.source_id, generation: cursor.generation };
 const call: TranscriptRecord = { id: 'source:call', byte_offset: 0, byte_length: 90, raw_json: '{"synthetic":"call"}', kind: 'response_item', message_id: null, issue: null, presentation: { role: 'assistant', timestamp: null, blocks: [{ kind: 'tool_call', name: 'Read', call_id: 'call-1', text: 'synthetic.rs', edit: null }] } };
 const output: TranscriptRecord = { ...call, id: 'source:result', byte_offset: 100, presentation: { role: 'tool', timestamp: null, blocks: [{ kind: 'tool_result', name: null, call_id: 'call-1', text: 'line one\nline two', edit: null }] } };
-function page(records: TranscriptRecord[], next = false): TranscriptPage { return { provider: 'codex', availability: 'available', issues: [], records, next_cursor: next ? cursor : null, source_complete: !next }; }
+function page(records: TranscriptRecord[], next = false): TranscriptPage { return { provider: 'codex', source, availability: 'available', issues: [], records, next_cursor: next ? cursor : null, source_complete: !next }; }
 beforeEach(() => {
   vi.resetAllMocks();
   organizationStore.invalidate('reset');
@@ -76,21 +77,77 @@ it('discards a delayed bookmark success after history invalidation and replaceme
   await waitFor(() => expect(screen.getByText('Record bookmarks (0)')).toBeInTheDocument());
   expect(screen.queryByRole('button', { name: 'Remove record bookmark' })).not.toBeInTheDocument();
 });
-it('pairs explicit tool IDs across bounded pages and returns to an anchored page', async () => {
-  mocks.getTranscriptPage.mockImplementation(async (request) => request.cursor ? page([output]) : page([call], true));
+it('finds a tool result on unopened pages and lands on its exact block', async () => {
+  mocks.getTranscriptPage.mockImplementation(async request => request.record_id === output.id ? page([output]) : page([call], true));
+  mocks.findTranscriptTool.mockResolvedValueOnce({
+    status: 'scanned', calls: [{ record_id: call.id, block_index: 0 }], results: [], next_offset: 2,
+  }).mockResolvedValueOnce({
+    status: 'scanned', calls: [], results: [{ record_id: output.id, block_index: 0 }], next_offset: null,
+  });
   render(TranscriptInspector, { sessionId: 'session-a', onclose: vi.fn() });
-  await screen.findByRole('button', { name: 'Expand assistant' });
-  expect(screen.queryByText('synthetic.rs')).not.toBeInTheDocument();
-  await userEvent.click(screen.getByRole('button', { name: 'Expand assistant' }));
-  await userEvent.click(screen.getByRole('button', { name: 'Next page' }));
-  await userEvent.click(await screen.findByRole('button', { name: 'Expand tool' }));
-  await userEvent.click(screen.getByRole('button', { name: 'Jump to tool call' }));
-  await waitFor(() => expect(mocks.getTranscriptPage).toHaveBeenLastCalledWith(expect.objectContaining({ record_id: call.id, cursor: null, max_bytes: 131_072 })));
-  await screen.findByRole('button', { name: 'Collapse assistant' });
+  await userEvent.click(await screen.findByRole('button', { name: 'Expand assistant' }));
+  await userEvent.click(screen.getByRole('button', { name: 'Find tool result' }));
+  await screen.findByRole('button', { name: 'Collapse tool' });
+  expect(mocks.findTranscriptTool).toHaveBeenNthCalledWith(2, { session_id: 'session-a', source, call_id: 'call-1', offset: 2 });
+  expect(mocks.getTranscriptPage).toHaveBeenLastCalledWith(expect.objectContaining({ record_id: output.id, cursor: null, expected_source: source }));
+  expect(document.getElementById('transcript-' + output.id + '-block-0')).toHaveFocus();
   await userEvent.click(screen.getByRole('button', { name: 'Previous page' }));
-  await screen.findByRole('button', { name: 'Expand tool' });
+  await screen.findByRole('button', { name: 'Expand assistant' });
   await userEvent.click(screen.getByRole('button', { name: 'Return to selected record' }));
-  await screen.findByRole('button', { name: 'Collapse assistant' });
+  await screen.findByRole('button', { name: 'Collapse tool' });
+});
+
+it('reports duplicate IDs across batches instead of navigating to the first match', async () => {
+  mocks.getTranscriptPage.mockResolvedValue(page([call]));
+  mocks.findTranscriptTool.mockResolvedValueOnce({
+    status: 'scanned', calls: [{ record_id: call.id, block_index: 0 }], results: [], next_offset: 2,
+  }).mockResolvedValueOnce({
+    status: 'scanned', calls: [{ record_id: 'source:duplicate-call', block_index: 0 }], results: [{ record_id: output.id, block_index: 0 }], next_offset: null,
+  });
+  render(TranscriptInspector, { sessionId: 'session-a', onclose: vi.fn() });
+  await userEvent.click(await screen.findByRole('button', { name: 'Expand assistant' }));
+  await userEvent.click(screen.getByRole('button', { name: 'Find tool result' }));
+  await screen.findByText(/ambiguous matches/);
+  expect(mocks.getTranscriptPage).toHaveBeenCalledTimes(1);
+});
+
+it('cancels lookup before starting the next batch', async () => {
+  let completeBatch!: (value: unknown) => void;
+  mocks.getTranscriptPage.mockResolvedValue(page([call]));
+  mocks.findTranscriptTool.mockReturnValue(new Promise(resolve => { completeBatch = resolve; }));
+  render(TranscriptInspector, { sessionId: 'session-a', onclose: vi.fn() });
+  await userEvent.click(await screen.findByRole('button', { name: 'Expand assistant' }));
+  await userEvent.click(screen.getByRole('button', { name: 'Find tool result' }));
+  await userEvent.click(await screen.findByRole('button', { name: 'Cancel lookup' }));
+  completeBatch({ status: 'scanned', calls: [], results: [], next_offset: 2 });
+  await waitFor(() => expect(screen.getByRole('button', { name: 'Find tool result' })).toBeEnabled());
+  expect(mocks.findTranscriptTool).toHaveBeenCalledTimes(1);
+  expect(mocks.getTranscriptPage).toHaveBeenCalledTimes(1);
+});
+
+it('opens only a resolved spawn child and returns to the exact parent record', async () => {
+  const spawn: TranscriptRecord = {
+    ...call, id: 'source:spawn', kind: 'event_msg',
+    presentation: { role: null, timestamp: null, blocks: [{ kind: 'agent_spawn', name: null, call_id: null, text: '', edit: null }] },
+  };
+  const childSource = { source_id: 'child-source', generation: 'another-generation' };
+  mocks.getTranscriptPage.mockImplementation(async request => request.session_id === 'child'
+    ? { ...page([output]), source: childSource }
+    : page([spawn]));
+  mocks.findTranscriptChild.mockResolvedValueOnce({ status: 'pending' })
+    .mockResolvedValueOnce({ status: 'found', session_id: 'child', source: childSource });
+  render(TranscriptInspector, { sessionId: 'session-a', onclose: vi.fn() });
+  await userEvent.click(await screen.findByRole('button', { name: 'Expand event_msg' }));
+  await userEvent.click(screen.getByRole('button', { name: 'Open spawned agent transcript' }));
+  await screen.findByText(/Session discovery is still running/);
+  expect(mocks.getTranscriptPage).toHaveBeenCalledTimes(1);
+  await userEvent.click(screen.getByRole('button', { name: 'Open spawned agent transcript' }));
+  await screen.findByText('Spawned agent transcript');
+  expect(mocks.findTranscriptChild).toHaveBeenLastCalledWith({ session_id: 'session-a', source, record_id: spawn.id });
+  expect(mocks.getTranscriptPage).toHaveBeenLastCalledWith(expect.objectContaining({ session_id: 'child', expected_source: childSource }));
+  await userEvent.click(screen.getByRole('button', { name: 'Return to parent transcript' }));
+  await screen.findByRole('button', { name: 'Collapse event_msg' });
+  expect(mocks.getTranscriptPage).toHaveBeenLastCalledWith(expect.objectContaining({ session_id: 'session-a', record_id: spawn.id, expected_source: source }));
 });
 it('discards a delayed response after switching sessions', async () => {
   let resolveFirst!: (value: TranscriptPage) => void;
@@ -118,14 +175,17 @@ it('discards previously opened bodies and anchors immediately while a different 
   resolveNext(page([output]));
   await screen.findByRole('button', { name: 'Expand tool' });
 });
-it.each(['__proto__', 'constructor'])('pairs literal provider call ID %s without inherited object entries', async (call_id) => {
+it.each(['__proto__', 'constructor'])('looks up literal provider call ID %s', async (call_id) => {
   const withId = (record: TranscriptRecord): TranscriptRecord => ({ ...record, presentation: { ...record.presentation!, blocks: record.presentation!.blocks.map(block => ({ ...block, call_id })) } });
   mocks.getTranscriptPage.mockResolvedValue(page([withId(call), withId(output)]));
+  mocks.findTranscriptTool.mockResolvedValue({
+    status: 'scanned', calls: [{ record_id: call.id, block_index: 0 }], results: [{ record_id: output.id, block_index: 0 }], next_offset: null,
+  });
   render(TranscriptInspector, { sessionId: 'session-a', onclose: vi.fn() });
   await userEvent.click(await screen.findByRole('button', { name: 'Expand tool' }));
-  await userEvent.click(screen.getByRole('button', { name: 'Jump to tool call' }));
+  await userEvent.click(screen.getByRole('button', { name: 'Find tool call' }));
   await waitFor(() => expect(mocks.getTranscriptPage).toHaveBeenLastCalledWith(expect.objectContaining({ record_id: call.id })));
-  expect(screen.queryByRole('alert')).not.toBeInTheDocument();
+  expect(mocks.findTranscriptTool).toHaveBeenCalledWith(expect.objectContaining({ call_id }));
 });
 it('renders omitted payloads honestly and escapes explicitly opened raw content', async () => {
   const record = { ...call, id: 'source:unsafe', raw_json: '<script>window.secret=1</script>', presentation: null };

@@ -614,6 +614,7 @@ mod tests {
             input: value,
             cached_input: value,
             cache_creation_input: Some(value),
+            cache_creation_1h_input: None,
             output: value,
             reasoning: value,
         }
@@ -629,6 +630,7 @@ mod tests {
             output_tokens: 20_000,
             reasoning_output_tokens: 10_000,
             total_tokens: 120_000,
+            ..Default::default()
         };
         let turn = TurnInfo {
             turn_id: "turn-7".into(),
@@ -656,6 +658,7 @@ mod tests {
             agent_path: None,
             agent_nickname: None,
             file_path: "fixture.jsonl".into(),
+            gemini_source: None,
             source_availability: Default::default(),
             lifecycle: crate::model::SessionLifecycle::Present,
             archived: false,
@@ -680,7 +683,9 @@ mod tests {
             first_user_message: None,
             tokens_total: tokens.clone(),
             tokens_by_model: HashMap::from([("gpt-test".into(), tokens)]),
+            claude_worktree_history: None,
             legacy_token_deltas: Default::default(),
+            codex_usage_lineage: None,
             tokens_history: Vec::new(),
             rate_limits_history: vec![
                 RateLimitSnapshotPoint {
@@ -703,6 +708,7 @@ mod tests {
                 },
             ],
             turns: vec![turn],
+            tool_catalog: Default::default(),
             tool_observations: Vec::new(),
             tool_metrics: Default::default(),
             tool_metrics_by_model: BTreeMap::new(),
@@ -907,6 +913,7 @@ mod tests {
             output_tokens: 5_000,
             reasoning_output_tokens: 0,
             total_tokens: 105_000,
+            ..Default::default()
         };
 
         let cost = token_cost(&tokens, &rate_without_premium, 1.0);
@@ -964,6 +971,7 @@ mod tests {
                 output_tokens: 500_000,
                 reasoning_output_tokens: 100_000,
                 total_tokens: 1_500_000,
+                ..Default::default()
             };
             // Fold cache-creation and reasoning back into their parent
             // ordinary bucket, exactly as sessions were priced before those

@@ -1,12 +1,12 @@
 use crate::model::{
-    storage_id_for_session, LegacyTokenDelta, RateLimitSnapshotPoint, RateLimitWindow, Session,
-    SourceAvailability, TokenHistoryPoint, TokenTotals, TurnStatus,
+    storage_id_for_session, CodexUsageLineage, LegacyTokenDelta, RateLimitSnapshotPoint,
+    RateLimitWindow, Session, SourceAvailability, TokenHistoryPoint, TokenTotals, TurnStatus,
 };
 use crate::provider::codex_provider_id;
 use anyhow::Context;
 use chrono::{DateTime, Utc};
 use serde_json::Value;
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::{BufRead, BufReader, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 
@@ -22,6 +22,27 @@ pub struct SessionParser {
     // Only the historical identity calculation uses these pre-schema-17 counters.
     legacy_reported: TokenTotals,
     legacy_attributed: TokenTotals,
+    response_usage: ResponseAccounting,
+}
+
+/// The public rollout writer persists a response before its legacy token-count
+/// event. Keep that response's time and attribution even if the latter is late.
+#[derive(Default)]
+struct ResponseAccounting {
+    checkpoint_totals: TokenTotals,
+    pending: VecDeque<PendingResponse>,
+    anchor: Option<(TokenTotals, TokenTotals)>,
+    seen: HashSet<String>,
+    inherited: Option<TokenTotals>,
+    copied_fork_baseline: TokenTotals,
+    omitted_fork_baseline: Option<TokenTotals>,
+    waiting_for_fork_owner: bool,
+}
+
+struct PendingResponse {
+    turn_id: String,
+    usage: TokenTotals,
+    thread_checkpoint: TokenTotals,
 }
 
 /// Max characters retained for per-turn prompt / agent-message previews.
@@ -40,6 +61,7 @@ impl SessionParser {
             seen_tool_ids: HashSet::new(),
             legacy_reported: TokenTotals::default(),
             legacy_attributed: TokenTotals::default(),
+            response_usage: ResponseAccounting::default(),
         }
     }
 
@@ -104,6 +126,7 @@ impl SessionParser {
         self.seen_tool_ids.clear();
         self.legacy_reported = TokenTotals::default();
         self.legacy_attributed = TokenTotals::default();
+        self.response_usage = ResponseAccounting::default();
     }
 
     pub fn apply_line(&mut self, line: &str) -> anyhow::Result<()> {
@@ -136,7 +159,8 @@ impl SessionParser {
             .get("timestamp")
             .and_then(Value::as_str)
             .unwrap_or_default();
-        let last_event_at: DateTime<Utc> = timestamp_str.parse().unwrap_or_else(|_| Utc::now());
+        let timestamp = timestamp_str.parse::<DateTime<Utc>>().ok();
+        let last_event_at = timestamp.unwrap_or_else(Utc::now);
 
         if let Some(s) = self.session.as_mut() {
             if last_event_at > s.last_event_at {
@@ -165,6 +189,11 @@ impl SessionParser {
             "session_meta" => self.handle_session_meta(payload, last_event_at)?,
             "turn_context" => self.handle_turn_context(payload)?,
             "event_msg" => self.handle_event_msg(payload, last_event_at)?,
+            "token_usage_record" => {
+                if let Some(timestamp) = timestamp {
+                    self.handle_token_usage_record(&payload, timestamp);
+                }
+            }
             _ => {}
         }
 
@@ -202,6 +231,10 @@ impl SessionParser {
                             model: self.current_model.clone(),
                             timestamp,
                             name: name.to_owned(),
+                            namespace: match payload.get("namespace") {
+                                None | Some(Value::Null) => None,
+                                Some(namespace) => Some(namespace.as_str().unwrap_or_default()),
+                            },
                             arguments: &arguments,
                         },
                     );
@@ -227,7 +260,11 @@ impl SessionParser {
                     );
                 }
             }
-            _ => {}
+            _ => {
+                if let Some(session) = self.session.as_mut() {
+                    session.tool_catalog.codex_response(item_type, payload);
+                }
+            }
         }
     }
 
@@ -254,6 +291,8 @@ impl SessionParser {
                     "session_meta id changed mid-file (was {}, now {}); keeping prior session state",
                     s.id, id
                 );
+            } else {
+                s.tool_catalog.codex_dynamic_tools(&payload);
             }
             if let Some(name) = payload.get("thread_name").and_then(Value::as_str) {
                 s.thread_name = Some(name.to_owned());
@@ -347,6 +386,14 @@ impl SessionParser {
             .and_then(Value::as_str)
             .map(str::to_owned);
 
+        let mut tool_catalog = crate::tool_catalog::ToolCatalog::default();
+        tool_catalog.codex_dynamic_tools(&payload);
+
+        // Codex v0.172.0 writes copied fork history before an explicit child
+        // thread-settings marker. Those legacy counts establish its baseline.
+        self.response_usage.waiting_for_fork_owner =
+            forked_from_id.is_some() && cli_version.as_deref().is_some_and(has_owned_fork_boundary);
+
         self.session = Some(Session {
             storage_id: storage_id_for_session(&codex_provider_id(), &id),
             id,
@@ -357,6 +404,7 @@ impl SessionParser {
             agent_path,
             agent_nickname,
             file_path: self.file_path.to_string_lossy().into_owned(),
+            gemini_source: None,
             source_availability: SourceAvailability::Present,
             lifecycle: crate::model::SessionLifecycle::Present,
             archived: self.archived,
@@ -381,10 +429,13 @@ impl SessionParser {
             first_user_message: None,
             tokens_total: TokenTotals::default(),
             tokens_by_model: HashMap::new(),
+            claude_worktree_history: None,
             legacy_token_deltas: Default::default(),
+            codex_usage_lineage: None,
             tokens_history: Vec::new(),
             rate_limits_history: Vec::new(),
             turns: Vec::new(),
+            tool_catalog,
             tool_observations: Vec::new(),
             tool_metrics: Default::default(),
             tool_metrics_by_model: Default::default(),
@@ -463,6 +514,12 @@ impl SessionParser {
     }
 
     fn handle_thread_settings(&mut self, payload: &Value) {
+        if self.session.as_ref().is_some_and(|session| {
+            payload.get("thread_id").and_then(Value::as_str) == Some(session.id.as_str())
+        }) {
+            self.response_usage.waiting_for_fork_owner = false;
+            self.response_usage.inherited = None;
+        }
         let Some(settings) = payload.get("thread_settings") else {
             return;
         };
@@ -692,6 +749,234 @@ impl SessionParser {
         Ok(())
     }
 
+    fn handle_token_usage_record(&mut self, payload: &Value, timestamp: DateTime<Utc>) {
+        let Some(session) = self.session.as_mut() else {
+            return;
+        };
+        let Some(thread_id) = payload.get("thread_id").and_then(Value::as_str) else {
+            return;
+        };
+        let Some(response_id) = nonempty_string(payload, "response_id") else {
+            return;
+        };
+        let Some(turn_id) = nonempty_string(payload, "turn_id") else {
+            return;
+        };
+        let Some(usage) = payload.get("usage").and_then(parse_response_totals) else {
+            return;
+        };
+        if usage.total_tokens == 0 {
+            return;
+        }
+        if thread_id != session.id {
+            if session.forked_from_id.as_deref() == Some(thread_id) {
+                self.response_usage.inherited = Some(usage);
+            }
+            return;
+        }
+        let Some(thread_checkpoint) = payload
+            .get("thread_token_usage")
+            .and_then(parse_response_totals)
+        else {
+            return;
+        };
+        if !covers_counts(&thread_checkpoint, &usage)
+            || !self.response_usage.seen.insert(response_id.to_owned())
+        {
+            return;
+        }
+
+        if session.forked_from_id.is_some() && self.response_usage.seen.len() == 1 {
+            // A referenced fork omits the parent's JSONL while Codex seeds
+            // its thread counters from that history. Preserve the portion
+            // of the inherited baseline we didn't see in copied events.
+            let native_baseline = subtract_totals_saturating(&thread_checkpoint, &usage);
+            let omitted = subtract_totals_saturating(
+                &native_baseline,
+                &self.response_usage.copied_fork_baseline,
+            );
+            if omitted.total_tokens != 0 {
+                self.response_usage.omitted_fork_baseline = Some(omitted);
+            }
+        }
+        self.response_usage.waiting_for_fork_owner = false;
+        self.response_usage.inherited = None;
+        initialize_response_lineage(session);
+        // A nested response belongs to the user-visible root turn when it is
+        // present in this thread. Root IDs from a different thread cannot
+        // override the explicit local turn.
+        let root_turn = nonempty_string(payload, "root_turn_id");
+        let turn_id = root_turn
+            .filter(|root| session.turns.iter().any(|turn| turn.turn_id == *root))
+            .unwrap_or(turn_id)
+            .to_owned();
+        let recorded_turn = session.turns.iter().find(|turn| turn.turn_id == turn_id);
+        let model = nonempty_string(payload, "model")
+            .map(str::to_owned)
+            .or_else(|| recorded_turn.and_then(|turn| turn.model.clone()))
+            .or_else(|| {
+                self.current_model.clone().filter(|_| {
+                    self.current_turn_id
+                        .as_deref()
+                        .is_none_or(|current| current == turn_id)
+                })
+            });
+        let service_tier = nonempty_string(payload, "service_tier")
+            .map(str::to_owned)
+            .or_else(|| self.current_service_tier.clone());
+
+        let index = session.tokens_history.len();
+        let opaque_id = crate::stable_hash::fnv1a64(response_id.as_bytes());
+        session
+            .codex_usage_lineage
+            .as_mut()
+            .expect("initialized")
+            .response_ids
+            .insert(index, format!("{opaque_id:016x}"));
+        self.response_usage.pending.push_back(PendingResponse {
+            turn_id: turn_id.clone(),
+            usage: usage.clone(),
+            thread_checkpoint,
+        });
+        session.latest_context_tokens = Some(usage.total_tokens);
+        ensure_turn_index(session, &turn_id);
+        let point = TokenHistoryPoint {
+            timestamp,
+            model: Some(model.unwrap_or_else(|| "unknown".to_owned())),
+            service_tier,
+            request_input_tokens: Some(usage.input_tokens),
+            total_tokens: session.tokens_total.total_tokens + usage.total_tokens,
+            delta: usage,
+        };
+        publish_token_point(session, point, Some(&turn_id));
+    }
+
+    fn account_token_checkpoint(
+        &mut self,
+        timestamp: DateTime<Utc>,
+        total: Option<TokenTotals>,
+        last: Option<TokenTotals>,
+    ) {
+        let Some(session) = self.session.as_mut() else {
+            return;
+        };
+        let imported = self.response_usage.inherited.take();
+        let inherited = self.response_usage.waiting_for_fork_owner
+            || imported
+                .as_ref()
+                .zip(last.as_ref())
+                .is_some_and(|(foreign, last)| same_counts(foreign, last));
+        if inherited {
+            initialize_response_lineage(session);
+        }
+
+        // Reproduce the previous parser's checkpoint projection, including its
+        // old event order, for provable history upgrades and purge identities.
+        let previous = &self.response_usage.checkpoint_totals;
+        let gross = match &total {
+            Some(total) => subtract_totals_saturating(total, previous),
+            None => last.clone().unwrap_or_default(),
+        };
+        let mut gross = gross;
+        let empty = TokenTotals::default();
+        let direct = last.as_ref().unwrap_or(&empty);
+        let available = gross.input_tokens.saturating_sub(gross.cached_input_tokens);
+        let direct_writes = direct.cache_creation_input_tokens.min(available);
+        let remainder = subtract_totals_saturating(&gross, direct);
+        gross.cache_creation_input_tokens = direct_writes
+            + remainder
+                .cache_creation_input_tokens
+                .min(
+                    remainder
+                        .input_tokens
+                        .saturating_sub(remainder.cached_input_tokens),
+                )
+                .min(available - direct_writes);
+        self.response_usage.checkpoint_totals += &gross;
+        let model = self.current_model.clone();
+        let mut point = TokenHistoryPoint {
+            timestamp,
+            model: Some(model.clone().unwrap_or_else(|| "unknown".to_owned())),
+            service_tier: self.current_service_tier.clone(),
+            request_input_tokens: last.as_ref().map(|usage| usage.input_tokens),
+            total_tokens: total
+                .as_ref()
+                .unwrap_or(&self.response_usage.checkpoint_totals)
+                .total_tokens,
+            delta: gross.clone(),
+        };
+        let index = if let Some(lineage) = session.codex_usage_lineage.as_mut() {
+            let index = lineage.checkpoint_events.len();
+            lineage.checkpoint_events.push(point.clone());
+            index
+        } else {
+            session.tokens_history.len()
+        };
+        if let Some(total) = &total {
+            self.legacy_reported = total.clone();
+        }
+        let mut legacy = last.clone().unwrap_or_default();
+        if model.is_some() {
+            self.legacy_attributed += &legacy;
+            let remainder =
+                subtract_totals_saturating(&self.legacy_reported, &self.legacy_attributed);
+            self.legacy_attributed += &remainder;
+            legacy += &remainder;
+        }
+        // Cache-write enrichment never participated in durable event identity.
+        legacy.cache_creation_input_tokens = gross.cache_creation_input_tokens;
+        if total.is_none() {
+            session.legacy_token_deltas.insert(index, None);
+        } else if model.is_none() || legacy != gross {
+            session.legacy_token_deltas.insert(
+                index,
+                Some(LegacyTokenDelta {
+                    model_was_missing: model.is_none(),
+                    delta: legacy,
+                }),
+            );
+        }
+
+        if inherited {
+            self.response_usage.copied_fork_baseline += &gross;
+            return;
+        }
+        if session.codex_usage_lineage.is_some() {
+            let gross =
+                self.response_usage
+                    .remove_fork_baseline(gross, total.as_ref(), last.as_ref());
+            let (covered, matches_request) = self.response_usage.confirm(
+                &gross,
+                total.as_ref(),
+                last.as_ref(),
+                self.current_turn_id.as_deref(),
+            );
+            point.delta = subtract_totals_saturating(&gross, &covered);
+            point.delta.cached_input_tokens = point
+                .delta
+                .cached_input_tokens
+                .min(point.delta.input_tokens);
+            point.delta.reasoning_output_tokens = point
+                .delta
+                .reasoning_output_tokens
+                .min(point.delta.output_tokens);
+            point.delta.cache_creation_input_tokens = point.delta.cache_creation_input_tokens.min(
+                point
+                    .delta
+                    .input_tokens
+                    .saturating_sub(point.delta.cached_input_tokens),
+            );
+            if point.delta == TokenTotals::default() {
+                return;
+            }
+            if matches_request {
+                point.request_input_tokens = None;
+            }
+            point.total_tokens = session.tokens_total.total_tokens + point.delta.total_tokens;
+        }
+        publish_token_point(session, point, self.current_turn_id.as_deref());
+    }
+
     fn handle_token_count(
         &mut self,
         payload: Value,
@@ -709,13 +994,10 @@ impl SessionParser {
             .and_then(|value| value.get("last_token_usage"))
             .filter(|usage| usage.is_object())
             .map(parse_token_totals);
-        let request_input_tokens = last_usage.as_ref().map(|usage| usage.input_tokens);
         let context_window = info
             .and_then(|value| value.get("model_context_window"))
             .and_then(Value::as_u64)
             .map(|v| v as u32);
-        let model = self.current_model.clone();
-        let service_tier = self.current_service_tier.clone();
         let turn_id = self.current_turn_id.clone();
 
         if let Some(s) = self.session.as_mut() {
@@ -727,79 +1009,10 @@ impl SessionParser {
             if let Some(last) = &last_usage {
                 s.latest_context_tokens = Some(last.input_tokens + last.output_tokens);
             }
+        }
 
-            if total_usage.is_some() || last_usage.is_some() {
-                let last = last_usage.unwrap_or_default();
-                let mut contribution = match &total_usage {
-                    Some(total) => subtract_totals_saturating(total, &s.tokens_total),
-                    None => last.clone(),
-                };
-                // Delayed writes can only attach to uncached input beyond the direct call.
-                let available = contribution
-                    .input_tokens
-                    .saturating_sub(contribution.cached_input_tokens);
-                let direct = last.cache_creation_input_tokens.min(available);
-                let remainder = subtract_totals_saturating(&contribution, &last);
-                contribution.cache_creation_input_tokens = direct
-                    + remainder
-                        .cache_creation_input_tokens
-                        .min(
-                            remainder
-                                .input_tokens
-                                .saturating_sub(remainder.cached_input_tokens),
-                        )
-                        .min(available - direct);
-                s.tokens_total += &contribution;
-                let attributed_model = model.as_deref().unwrap_or("unknown");
-                *s.tokens_by_model
-                    .entry(attributed_model.to_owned())
-                    .or_default() += &contribution;
-
-                let index = s.tokens_history.len();
-                if let Some(total) = &total_usage {
-                    self.legacy_reported = total.clone();
-                }
-                let mut legacy = last;
-                if model.is_some() {
-                    self.legacy_attributed += &legacy;
-                    let remainder =
-                        subtract_totals_saturating(&self.legacy_reported, &self.legacy_attributed);
-                    self.legacy_attributed += &remainder;
-                    legacy += &remainder;
-                }
-                // Cache-write enrichment never participated in durable event identity.
-                legacy.cache_creation_input_tokens = contribution.cache_creation_input_tokens;
-                if total_usage.is_none() {
-                    s.legacy_token_deltas.insert(index, None);
-                } else if model.is_none() || legacy != contribution {
-                    s.legacy_token_deltas.insert(
-                        index,
-                        Some(LegacyTokenDelta {
-                            model_was_missing: model.is_none(),
-                            delta: legacy,
-                        }),
-                    );
-                }
-                s.tokens_history.push(TokenHistoryPoint {
-                    timestamp: event_ts,
-                    model: Some(attributed_model.to_owned()),
-                    service_tier: service_tier.clone(),
-                    request_input_tokens,
-                    total_tokens: total_usage
-                        .as_ref()
-                        .map_or(s.tokens_total.total_tokens, |total| total.total_tokens),
-                    delta: contribution.clone(),
-                });
-
-                if let Some(tid) = &turn_id {
-                    if let Some(turn) = s.turns.iter_mut().find(|t| &t.turn_id == tid) {
-                        add_token_totals(&mut turn.tokens, &contribution);
-                        if service_tier.is_some() {
-                            turn.service_tier = service_tier;
-                        }
-                    }
-                }
-            }
+        if total_usage.is_some() || last_usage.is_some() {
+            self.account_token_checkpoint(event_ts, total_usage, last_usage);
         }
 
         if let Some(rate_limits) = payload.get("rate_limits") {
@@ -860,9 +1073,6 @@ impl SessionParser {
 /// missing `","type":"` separator, or any other record type. Correctness over
 /// cleverness: the fast path only fires when the line shape is unambiguous.
 fn fast_skip_timestamp(line: &str) -> Option<&str> {
-    if line.contains("\"type\":\"function_call") || line.contains("\"type\":\"custom_tool_call") {
-        return None;
-    }
     let rest = line.strip_prefix("{\"timestamp\":\"")?;
     let ts_end = rest.find('"')?;
     let ts = &rest[..ts_end];
@@ -874,7 +1084,18 @@ fn fast_skip_timestamp(line: &str) -> Option<&str> {
     let after = rest[ts_end + 1..].strip_prefix(",\"type\":\"")?;
     let ty_end = after.find('"')?;
     match &after[..ty_end] {
-        "response_item" | "compacted" => Some(ts),
+        "compacted" => Some(ts),
+        // Only skip known non-tool payloads with the exact compact wire
+        // prefix. Other field orders and whitespace use the full parser.
+        "response_item" => {
+            let payload = after[ty_end + 1..].strip_prefix(",\"payload\":{\"type\":\"")?;
+            let kind_end = payload.find('"')?;
+            matches!(
+                &payload[..kind_end],
+                "message" | "agent_message" | "reasoning"
+            )
+            .then_some(ts)
+        }
         _ => None,
     }
 }
@@ -947,6 +1168,243 @@ fn ensure_turn_index(s: &mut Session, turn_id: &str) -> usize {
     s.turns.len() - 1
 }
 
+impl ResponseAccounting {
+    fn remove_fork_baseline(
+        &mut self,
+        gross: TokenTotals,
+        cumulative: Option<&TokenTotals>,
+        last: Option<&TokenTotals>,
+    ) -> TokenTotals {
+        let (Some(baseline), Some(total)) = (&self.omitted_fork_baseline, cumulative) else {
+            return gross;
+        };
+        // Require the cumulative report to line up with a native thread
+        // counter. A legacy last-only report cannot establish inheritance.
+        let aligned = self.pending.iter().any(|response| {
+            same_counts(total, &response.thread_checkpoint)
+                || last.is_some_and(|last| {
+                    covers_counts(total, last)
+                        && same_counts(
+                            &subtract_totals_saturating(total, last),
+                            &response.thread_checkpoint,
+                        )
+                })
+        });
+        if aligned && covers_counts(&gross, baseline) {
+            let owned = subtract_totals_saturating(&gross, baseline);
+            self.omitted_fork_baseline = None;
+            return owned;
+        }
+        gross
+    }
+
+    fn confirm(
+        &mut self,
+        gross: &TokenTotals,
+        cumulative: Option<&TokenTotals>,
+        last: Option<&TokenTotals>,
+        turn_id: Option<&str>,
+    ) -> (TokenTotals, bool) {
+        let thread_aligned = |candidate: &PendingResponse| {
+            cumulative.is_some_and(|total| {
+                same_counts(total, &candidate.thread_checkpoint)
+                    || self
+                        .anchor
+                        .as_ref()
+                        .is_some_and(|(native_checkpoint, legacy_checkpoint)| {
+                            covers_counts(&candidate.thread_checkpoint, native_checkpoint)
+                                && covers_counts(total, legacy_checkpoint)
+                                && same_counts(
+                                    &subtract_totals_saturating(
+                                        &candidate.thread_checkpoint,
+                                        native_checkpoint,
+                                    ),
+                                    &subtract_totals_saturating(total, legacy_checkpoint),
+                                )
+                        })
+            })
+        };
+        let explicit_last = last.filter(|last| last.total_tokens != 0);
+        let matched_direct = explicit_last
+            .filter(|last| {
+                gross.input_tokens >= last.input_tokens
+                    && gross.output_tokens >= last.output_tokens
+                    && gross.total_tokens >= last.total_tokens
+            })
+            .and_then(|last| {
+                self.pending
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, candidate)| {
+                        turn_id.is_none_or(|turn| turn == candidate.turn_id)
+                            && same_request(last, &candidate.usage)
+                    })
+                    .max_by_key(|(_, candidate)| thread_aligned(candidate))
+                    .map(|(index, _)| index)
+            });
+        // If the last delta belongs to a legacy-only request, search for an
+        // earlier native endpoint using the cumulative prefix before that delta.
+        let cumulative_prefix = cumulative.map(|total| {
+            explicit_last.map_or_else(
+                || total.clone(),
+                |last| subtract_totals_saturating(total, last),
+            )
+        });
+        let mut available = gross.clone();
+        if matched_direct.is_none() {
+            if let Some(last) = explicit_last {
+                available = subtract_totals_saturating(gross, last);
+            }
+        }
+        let aligned_prefix = |candidate: &PendingResponse| {
+            cumulative_prefix
+                .as_ref()
+                .is_some_and(|total| same_counts(total, &candidate.thread_checkpoint))
+        };
+        let index = matched_direct.or_else(|| {
+            self.pending.iter().rposition(|candidate| {
+                covers_counts(&available, &candidate.usage)
+                    && if explicit_last.is_some() {
+                        aligned_prefix(candidate)
+                    } else {
+                        thread_aligned(candidate)
+                    }
+            })
+        });
+        let Some(index) = index else {
+            return (TokenTotals::default(), false);
+        };
+        let candidate = &self.pending[index];
+        let mut covered = if matched_direct.is_some() {
+            explicit_last.cloned().expect("matched existing last delta")
+        } else {
+            candidate.usage.clone()
+        };
+        let mut start = index;
+        // A cumulative checkpoint can include prior requests with missing
+        // direct confirmations. Only absorb a contiguous native checkpoint
+        // chain and only when the legacy checkpoint aligns with its endpoint.
+        if (matched_direct.is_some() && thread_aligned(candidate))
+            || (matched_direct.is_none() && aligned_prefix(candidate))
+        {
+            let mut after = &candidate.thread_checkpoint;
+            let mut request = &candidate.usage;
+            while start > 0 {
+                let prior = &self.pending[start - 1];
+                if !same_counts(
+                    &subtract_totals_saturating(after, request),
+                    &prior.thread_checkpoint,
+                ) {
+                    break;
+                }
+                let mut expanded = covered.clone();
+                expanded += &prior.usage;
+                if !covers_counts(&available, &expanded) {
+                    break;
+                }
+                covered = expanded;
+                start -= 1;
+                after = &prior.thread_checkpoint;
+                request = &prior.usage;
+            }
+        }
+        let endpoint = if matched_direct.is_some() {
+            cumulative.cloned()
+        } else {
+            cumulative_prefix
+        };
+        if let Some(endpoint) = endpoint {
+            self.anchor = Some((candidate.thread_checkpoint.clone(), endpoint));
+        }
+        self.pending.drain(start..=index);
+        (covered, matched_direct.is_some())
+    }
+}
+
+fn initialize_response_lineage(session: &mut Session) {
+    if session.codex_usage_lineage.is_none() {
+        session.codex_usage_lineage = Some(CodexUsageLineage {
+            checkpoint_events: session.tokens_history.clone(),
+            response_ids: Default::default(),
+        });
+    }
+}
+
+fn publish_token_point(session: &mut Session, point: TokenHistoryPoint, turn_id: Option<&str>) {
+    session.tokens_total += &point.delta;
+    let model = point.model.as_deref().unwrap_or("unknown");
+    *session.tokens_by_model.entry(model.to_owned()).or_default() += &point.delta;
+    if let Some(turn_id) = turn_id {
+        if let Some(turn) = session
+            .turns
+            .iter_mut()
+            .find(|turn| turn.turn_id == turn_id)
+        {
+            add_token_totals(&mut turn.tokens, &point.delta);
+            if point.service_tier.is_some() {
+                turn.service_tier = point.service_tier.clone();
+            }
+        }
+    }
+    session.tokens_history.push(point);
+}
+
+fn has_owned_fork_boundary(version: &str) -> bool {
+    let mut components = version.split(['.', '-']);
+    let major = components
+        .next()
+        .and_then(|major| major.parse::<u64>().ok());
+    let minor = components
+        .next()
+        .and_then(|minor| minor.parse::<u64>().ok());
+    major.zip(minor).is_some_and(|version| version >= (0, 172))
+}
+
+fn nonempty_string<'a>(value: &'a Value, field: &str) -> Option<&'a str> {
+    value
+        .get(field)
+        .and_then(Value::as_str)
+        .filter(|s| !s.trim().is_empty())
+}
+
+fn parse_response_totals(value: &Value) -> Option<TokenTotals> {
+    for field in [
+        "input_tokens",
+        "cached_input_tokens",
+        "output_tokens",
+        "reasoning_output_tokens",
+        "total_tokens",
+    ] {
+        value.get(field)?.as_u64()?;
+    }
+    let usage = parse_token_totals(value);
+    (usage.input_tokens.checked_add(usage.output_tokens) == Some(usage.total_tokens)
+        && usage.cached_input_tokens <= usage.input_tokens
+        && usage.reasoning_output_tokens <= usage.output_tokens)
+        .then_some(usage)
+}
+
+// The ready-context legacy event can have a different cache or reasoning
+// split than the provider's response record while reporting the same request.
+fn same_request(left: &TokenTotals, right: &TokenTotals) -> bool {
+    left.input_tokens == right.input_tokens
+        && left.output_tokens == right.output_tokens
+        && left.total_tokens == right.total_tokens
+}
+
+// Cache-write enrichment has varied independently between the two wire records.
+fn covers_counts(total: &TokenTotals, part: &TokenTotals) -> bool {
+    total.input_tokens >= part.input_tokens
+        && total.cached_input_tokens >= part.cached_input_tokens
+        && total.output_tokens >= part.output_tokens
+        && total.reasoning_output_tokens >= part.reasoning_output_tokens
+        && total.total_tokens >= part.total_tokens
+}
+
+fn same_counts(left: &TokenTotals, right: &TokenTotals) -> bool {
+    covers_counts(left, right) && covers_counts(right, left)
+}
+
 fn parse_token_totals(v: &Value) -> TokenTotals {
     let input_tokens = v.get("input_tokens").and_then(Value::as_u64).unwrap_or(0);
     let cached_input_tokens = v
@@ -967,6 +1425,7 @@ fn parse_token_totals(v: &Value) -> TokenTotals {
             .and_then(Value::as_u64)
             .unwrap_or(0),
         total_tokens: v.get("total_tokens").and_then(Value::as_u64).unwrap_or(0),
+        ..Default::default()
     }
 }
 
@@ -1018,6 +1477,7 @@ fn subtract_totals_saturating(a: &TokenTotals, b: &TokenTotals) -> TokenTotals {
             .reasoning_output_tokens
             .saturating_sub(b.reasoning_output_tokens),
         total_tokens: a.total_tokens.saturating_sub(b.total_tokens),
+        ..Default::default()
     }
 }
 

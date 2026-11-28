@@ -81,7 +81,7 @@ struct Oracle {
     rate_card: RateCard,
     cases: Vec<OracleCase>,
 }
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize)]
 struct OracleCase {
     name: String,
     harness: String,
@@ -92,18 +92,41 @@ struct OracleCase {
 fn oracle() -> Oracle {
     let mut oracle: Oracle =
         serde_json::from_str(include_str!("../../tests/conformance/pricing-cases.json")).unwrap();
-    // Preserve the immutable oracle; issue #248 intentionally removes the old
-    // unsupported-Fast 1x price from every live query/report path.
+    const PUBLISHED_CACHE_RATE: &str =
+        "cache creation with a published premium keeps direct provenance";
+    let mut observed_duration = oracle
+        .cases
+        .iter()
+        .find(|case| case.name == PUBLISHED_CACHE_RATE)
+        .unwrap()
+        .clone();
+    observed_duration.name = "Cache writes with a recorded 5-minute duration".into();
+    for bucket in &mut observed_duration.buckets {
+        bucket.tokens.cache_creation_5m_input_tokens = bucket.tokens.cache_creation_input_tokens;
+    }
+
+    // Keep the captured amounts and document corrections to the live contract.
+    // The captured Claude usage does not attest the duration of its cache writes.
     for case in &mut oracle.cases {
-        if case.name == "fast service tier does not multiply a model without a published premium" {
-            case.expected["total"] = serde_json::json!(0);
-            for model in case.expected["by_model"].as_array_mut().unwrap() {
-                model["cost"] = serde_json::json!(0);
-                model["basis"] = serde_json::json!("unavailable");
-                model["unpriced"] = serde_json::json!(true);
+        match case.name.as_str() {
+            "fast service tier does not multiply a model without a published premium" => {
+                case.expected["total"] = serde_json::json!(0);
+                for model in case.expected["by_model"].as_array_mut().unwrap() {
+                    model["cost"] = serde_json::json!(0);
+                    model["basis"] = serde_json::json!("unavailable");
+                    model["unpriced"] = serde_json::json!(true);
+                }
             }
+            PUBLISHED_CACHE_RATE
+            | "cached and cache-creation together exceed input, so the remainder floors at zero" => {
+                for model in case.expected["by_model"].as_array_mut().unwrap() {
+                    model["basis"] = serde_json::json!("estimated");
+                }
+            }
+            _ => {}
         }
     }
+    oracle.cases.push(observed_duration);
     oracle
 }
 
@@ -216,6 +239,7 @@ fn tool(at: i64, id: &str) -> ToolObservation {
         timestamp: instant() + Duration::minutes(at),
         kind: ToolKind::Read,
         name: "read".into(),
+        namespace: None,
         providers: vec!["synthetic_mcp".into()],
         effective_tools: Vec::new(),
         target: None,
@@ -676,6 +700,7 @@ fn retention_lifecycle_reconciles_copies_replacement_purge_and_hour_edges_across
             output_tokens: 40,
             reasoning_output_tokens: 9,
             total_tokens: 140,
+            ..Default::default()
         },
     };
     for minute in [0, 30, 75, 150, 210] {

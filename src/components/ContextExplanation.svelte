@@ -1,13 +1,36 @@
 <script lang="ts">
   import { onMount } from 'svelte';
   import { getTranscriptPage } from '../lib/ipc';
-  import type { TranscriptCursor, TranscriptPage } from '../lib/types';
+  import type { ClaudeCacheMissReason, TranscriptCursor, TranscriptPage } from '../lib/types';
   let { sessionId, onclose, oninspect }: { sessionId: string; onclose: () => void; oninspect: (anchor: string) => void } = $props();
   let dialog: HTMLDialogElement;
   let page = $state<TranscriptPage | null>(null);
   let loading = $state(false);
   let error = $state(false);
   let generation = 0;
+
+  const cacheMissLabels: Record<ClaudeCacheMissReason, string> = {
+    previous_message_not_found: 'Previous message not found',
+    messages_changed: 'Messages changed',
+    tools_changed: 'Tools changed',
+    system_changed: 'System prompt changed',
+    model_changed: 'Model changed',
+    unavailable: 'Reason unavailable',
+    unrecognized: 'Unrecognized reason',
+  };
+  const cacheMissRows = $derived.by(() => {
+    if (page?.provider !== 'claude_code') return [];
+    const seen = new Set<string>();
+    return page.records.flatMap((record) => {
+      const diagnostic = record.context_evidence?.claude_cache_miss;
+      if (!diagnostic) return [];
+      const key = JSON.stringify([record.message_id ?? record.id, diagnostic.reason, diagnostic.missed_input_tokens]);
+      if (seen.has(key)) return [];
+      seen.add(key);
+      return [{ id: record.id, diagnostic }];
+    });
+  });
+
   async function read(cursor: TranscriptCursor | null = null): Promise<void> {
     const request = ++generation;
     loading = true; error = false;
@@ -33,6 +56,26 @@
       <p role="status">Coverage: {page.records.length} source records in this page · {page.availability.replaceAll('_', ' ')}. {page.source_complete ? 'Reached current source end; this is still page evidence, not complete context reconstruction.' : 'Partial history: earlier, later, or omitted records may not be represented.'}</p>
       {#if page.issues.length}<p role="status">Source gaps: {page.issues.map(issue => issue.replaceAll('_', ' ')).join('; ')}.</p>{/if}
       {#if !page.records.length}<p>No source evidence available. Missing values are unavailable, never zero.</p>{/if}
+      {#if page.provider === 'claude_code' && !loading}
+        <section class="cache-miss-section">
+          <h3>Claude cache-miss reasons</h3>
+          {#if cacheMissRows.length}
+            <ul>
+              {#each cacheMissRows as { id, diagnostic } (id)}
+                <li>
+                  <span>
+                    <strong>{cacheMissLabels[diagnostic.reason]}</strong>
+                    {#if diagnostic.missed_input_tokens !== null} · {diagnostic.missed_input_tokens.toLocaleString()} missed input tokens{/if}
+                  </span>
+                  <button type="button" onclick={() => oninspect(id)}>Inspect cache-miss record</button>
+                </li>
+              {/each}
+            </ul>
+          {:else}
+            <p>No cache-miss diagnostic reported on this page.</p>
+          {/if}
+        </section>
+      {/if}
       {#each page.records as record (record.id)}
         <article>
           <button type="button" onclick={() => oninspect(record.id)}>Inspect source record</button>
@@ -61,5 +104,8 @@
   h2 { font-size: 18px; } h3 { font-size: 15px; }
   p { margin: 12px 0; font-size: 13px; } button { color: var(--accent); border: 1px solid var(--border); background: var(--card); border-radius: 4px; padding: 4px 8px; font-size: 13px; } button:disabled { opacity: .45; }
   button:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+  .cache-miss-section { border-top: 1px solid var(--border); padding: 12px 0; }
+  .cache-miss-section ul { display: grid; gap: 8px; margin-top: 8px; }
+  .cache-miss-section li { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px; font-size: 13px; }
   article { border-top: 1px solid var(--border); padding: 12px 0; } code { display: block; overflow-wrap: anywhere; font-size: 11px; margin-top: 6px; }
 </style>

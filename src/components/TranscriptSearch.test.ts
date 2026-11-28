@@ -2,8 +2,8 @@ import { render, screen, waitFor } from '@testing-library/svelte';
 import userEvent from '@testing-library/user-event';
 import { beforeEach, expect, it, vi } from 'vitest';
 import TranscriptSearch from './TranscriptSearch.svelte';
-import type { TranscriptSearchPage, TranscriptSearchHit } from '../lib/types';
-const mocks = vi.hoisted(() => ({ searchSessionContent: vi.fn(), resolveRetainedSearchTarget: vi.fn(), getTranscriptPage: vi.fn() }));
+import type { AcrossTranscriptSearchCursor, AcrossTranscriptSearchSelection, TranscriptSearchPage, TranscriptSearchHit } from '../lib/types';
+const mocks = vi.hoisted(() => ({ searchAcrossSessionContent: vi.fn(), searchSessionContent: vi.fn(), resolveRetainedSearchTarget: vi.fn(), getTranscriptPage: vi.fn() }));
 vi.mock('../lib/ipc', () => mocks);
 const source: TranscriptSearchHit = { target: { kind: 'source_record', session_id: 'session-a', record_id: 'source:exact', block_index: 1 }, content_kind: 'text', snippet: { text: '🦀 needle <script>synthetic</script>', match_start: 3, match_end: 9, truncated_before: false, truncated_after: false } };
 const retained: TranscriptSearchHit = { ...source, target: { kind: 'retained_turn', session_id: 'session-a', session_identity: 'lineage:old', snapshot_revision: 'snapshot:1:hash', turn_id: 'exact-turn', field: 'user_message' }, content_kind: 'user_message' };
@@ -93,4 +93,53 @@ it('opens and focuses the exact matching source block in the inspector', async (
   await screen.findByText('Exact matching needle');
   expect(mocks.getTranscriptPage).toHaveBeenCalledWith(expect.objectContaining({ session_id: 'session-a', record_id: 'source:exact', cursor: null }));
   await waitFor(() => expect(document.getElementById('transcript-source:exact-block-1')).toHaveFocus());
+});
+
+const selection: AcrossTranscriptSearchSelection = {
+  dateLabel: 'Last 7 days',
+  discoveryComplete: true,
+  candidates: [
+    { id: 'session-a', title: 'First session', provider: 'codex', providerLabel: 'Codex', project: 'repo-a', projectLabel: 'Project A' },
+    { id: 'session-b', title: 'Second session', provider: 'codex', providerLabel: 'Codex', project: 'repo-b', projectLabel: 'Project B' },
+    { id: 'session-c', title: 'Third session', provider: 'claude_code', providerLabel: 'Claude Code', project: 'repo-a', projectLabel: 'Project A' },
+  ],
+};
+const acrossScope = { conversation: true, tool_calls: false, tool_results: false };
+const acrossPage = (overrides = {}) => ({
+  hits: [source], next_cursor: null, finished_sessions: 1, incomplete_unmatched_sessions: 0,
+  scanned_records: 2, scanned_messages: 0, ...overrides,
+});
+it('narrows the captured date scope by provider and effective project before sending IDs', async () => {
+  mocks.searchAcrossSessionContent.mockResolvedValue(acrossPage());
+  render(TranscriptSearch, { selection, onclose: vi.fn() });
+  await userEvent.selectOptions(screen.getByLabelText('Provider'), 'codex');
+  await userEvent.selectOptions(screen.getByLabelText('Project'), 'repo-a');
+  expect(screen.getByText(/Last 7 days · 1 session/)).toBeInTheDocument();
+  await run();
+  expect(mocks.searchAcrossSessionContent).toHaveBeenLastCalledWith({ session_ids: ['session-a'], query: 'needle', scope: acrossScope, cursor: null });
+  expect(await screen.findByText('First session')).toBeInTheDocument();
+  expect(screen.queryByText('Second session')).not.toBeInTheDocument();
+  await userEvent.click(screen.getByLabelText('Tool results and errors'));
+  expect(screen.queryByText('First session')).not.toBeInTheDocument();
+  await userEvent.click(screen.getByRole('button', { name: 'Search from start' }));
+  expect(mocks.searchAcrossSessionContent).toHaveBeenLastCalledWith(expect.objectContaining({ scope: { ...acrossScope, tool_results: true } }));
+});
+it('continues the same batch, reports incomplete coverage, and opens an exact hit from another session', async () => {
+  const session_ids = ['session-a', 'session-b', 'session-c'];
+  const cursor: AcrossTranscriptSearchCursor = { session_ids, query: 'needle', scope: acrossScope, session_index: 1, position: null };
+  const nextHit: TranscriptSearchHit = { ...source, target: { kind: 'source_record', session_id: 'session-c', record_id: 'source:c', block_index: 0 } };
+  mocks.searchAcrossSessionContent
+    .mockResolvedValueOnce(acrossPage({ next_cursor: cursor }))
+    .mockResolvedValueOnce(acrossPage({ hits: [nextHit], finished_sessions: 2, incomplete_unmatched_sessions: 1 }));
+  mocks.getTranscriptPage.mockResolvedValue({ provider: 'claude_code', availability: 'missing', issues: [], source_complete: false, next_cursor: null, records: [] });
+  render(TranscriptSearch, { selection, onclose: vi.fn() });
+  await run();
+  await userEvent.click(await screen.findByRole('button', { name: 'Continue search' }));
+  expect(mocks.searchAcrossSessionContent).toHaveBeenLastCalledWith({ session_ids, query: 'needle', scope: acrossScope, cursor });
+  expect(await screen.findByText(/3 of 3 sessions checked · 2 matching sessions/)).toBeInTheDocument();
+  expect(screen.getByText(/Incomplete source coverage in 1 session/)).toBeInTheDocument();
+  expect(screen.queryByRole('button', { name: 'Continue search' })).not.toBeInTheDocument();
+  expect(screen.getByText('Third session')).toBeInTheDocument();
+  await userEvent.click(screen.getByRole('button', { name: 'Open source record · text' }));
+  expect(mocks.getTranscriptPage).toHaveBeenCalledWith(expect.objectContaining({ session_id: 'session-c', record_id: 'source:c' }));
 });

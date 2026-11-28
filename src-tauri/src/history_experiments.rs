@@ -32,6 +32,11 @@ pub struct FrozenRate {
     pub resolved_model: String,
     pub basis: PricingBasis,
     pub cache_creation_basis: PricingBasis,
+    // Omit new optional evidence for legacy manifests so their hashes survive.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache_creation_5m_basis: Option<PricingBasis>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache_creation_1h_basis: Option<PricingBasis>,
     pub effective_per_million: Option<ModelRate>,
     pub applied_tier_multiplier: Option<f64>,
     pub modifier: Option<FrozenModifier>,
@@ -294,6 +299,25 @@ fn quote_rate(
         total_tokens: 1_000_000,
         ..Default::default()
     });
+    let claude = variant.provider == "claude_code";
+    let creation_5m = claude.then(|| {
+        quote(TokenTotals {
+            input_tokens: 1_000_000,
+            cache_creation_input_tokens: 1_000_000,
+            cache_creation_5m_input_tokens: 1_000_000,
+            total_tokens: 1_000_000,
+            ..Default::default()
+        })
+    });
+    let creation_1h = claude.then(|| {
+        quote(TokenTotals {
+            input_tokens: 1_000_000,
+            cache_creation_input_tokens: 1_000_000,
+            cache_creation_1h_input_tokens: 1_000_000,
+            total_tokens: 1_000_000,
+            ..Default::default()
+        })
+    });
     let output = quote(TokenTotals {
         output_tokens: 1_000_000,
         total_tokens: 1_000_000,
@@ -329,6 +353,7 @@ fn quote_rate(
             input,
             cached_input,
             cache_creation_input: Some(cache_creation_input),
+            cache_creation_1h_input: creation_1h.as_ref().and_then(|quote| quote.amount),
             output,
             reasoning,
         }),
@@ -389,6 +414,8 @@ fn quote_rate(
         } else {
             PricingBasis::Unavailable
         },
+        cache_creation_5m_basis: creation_5m.map(|quote| quote.basis),
+        cache_creation_1h_basis: creation_1h.map(|quote| quote.basis),
         effective_per_million: effective,
         applied_tier_multiplier,
         modifier,
@@ -398,6 +425,33 @@ fn estimate(tokens: &TokenTotals, rate: &FrozenRate) -> Option<f64> {
     rate.effective_per_million
         .as_ref()
         .map(|r| query::token_cost(tokens, r, 1.0))
+}
+fn estimate_basis(tokens: &TokenTotals, rate: &FrozenRate) -> PricingBasis {
+    let unclassified = tokens.unclassified_cache_creation_input_tokens();
+    let bases = [
+        (unclassified, rate.cache_creation_basis),
+        (
+            tokens.cache_creation_5m_input_tokens,
+            rate.cache_creation_5m_basis
+                .unwrap_or(rate.cache_creation_basis),
+        ),
+        (
+            tokens.cache_creation_1h_input_tokens,
+            rate.cache_creation_1h_basis
+                .unwrap_or(PricingBasis::Estimated),
+        ),
+    ];
+    if matches!(
+        rate.basis,
+        PricingBasis::Direct | PricingBasis::Aliased | PricingBasis::FloatingAlias
+    ) && bases
+        .iter()
+        .any(|(count, basis)| *count > 0 && *basis == PricingBasis::Estimated)
+    {
+        PricingBasis::Estimated
+    } else {
+        rate.basis
+    }
 }
 fn changed_private(tx: &Transaction<'_>) -> Result<()> {
     tx.execute("INSERT INTO history_meta(key,value) VALUES('organization_revision','1') ON CONFLICT(key) DO UPDATE SET value=CAST(CAST(value AS INTEGER)+1 AS TEXT)",[])?;
@@ -457,6 +511,13 @@ fn project_run(
                 .cached_input_tokens
                 .checked_add(tokens.cache_creation_input_tokens)
                 .is_none_or(|v| v > tokens.input_tokens)
+            || tokens
+                .cache_creation_5m_input_tokens
+                .checked_add(tokens.cache_creation_1h_input_tokens)
+                .is_none_or(|classified| {
+                    classified > tokens.cache_creation_input_tokens
+                        || (classified > 0 && variant.conditions.provider != "claude_code")
+                })
             || tokens.reasoning_output_tokens > tokens.output_tokens
             || tokens.input_tokens.checked_add(tokens.output_tokens) != Some(tokens.total_tokens)
             || (variant.conditions.provider == "codex" && tokens.cache_creation_input_tokens != 0)
@@ -520,15 +581,9 @@ fn project_run(
         }
     }
     let amount = row.tokens.as_ref().and_then(|t| estimate(t, &variant.rate));
-    let basis = if row
-        .tokens
-        .as_ref()
-        .is_some_and(|t| t.cache_creation_input_tokens > 0)
-    {
-        variant.rate.cache_creation_basis
-    } else {
-        variant.rate.basis
-    };
+    let basis = row.tokens.as_ref().map_or(variant.rate.basis, |tokens| {
+        estimate_basis(tokens, &variant.rate)
+    });
     Ok(FrozenRun {
         record: row,
         output_truncated: truncated,
@@ -1114,6 +1169,8 @@ mod tests {
                 input_tokens: 1500,
                 cached_input_tokens: 500,
                 cache_creation_input_tokens: if provider == "codex" { 0 } else { 250 },
+                cache_creation_5m_input_tokens: if provider == "claude_code" { 50 } else { 0 },
+                cache_creation_1h_input_tokens: if provider == "claude_code" { 200 } else { 0 },
                 output_tokens: 700,
                 reasoning_output_tokens: 200,
                 total_tokens: 2200,
@@ -1139,11 +1196,7 @@ mod tests {
                 (None, None) => {}
                 _ => panic!("Pricing availability disagrees for {provider}/{model}/{tier}"),
             };
-            if tokens.cache_creation_input_tokens > 0 {
-                assert_eq!(frozen.cache_creation_basis, expected.basis);
-            } else {
-                assert_eq!(frozen.basis, expected.basis);
-            }
+            assert_eq!(estimate_basis(&tokens, &frozen), expected.basis);
         }
         let mut unavailable = rates.clone();
         unavailable.api_models.clear();
@@ -1163,6 +1216,52 @@ mod tests {
             later.basis,
             PricingBasis::Direct | PricingBasis::Aliased
         ));
+    }
+    #[test]
+    fn legacy_frozen_rate_reprices_unknown_duration_without_changing_manifest_shape() {
+        let rates = RateCard::load_bundled().unwrap();
+        let at = "2026-08-01T12:00:00Z".parse().unwrap();
+        let new = quote_rate(
+            &rates,
+            &variant("a", "claude_code", "claude-sonnet-4-6", "standard"),
+            at,
+        );
+        let mut old = new.clone();
+        // A legacy manifest stored the five-minute estimate in its only write rate.
+        old.cache_creation_basis = old.cache_creation_5m_basis.take().unwrap();
+        old.cache_creation_1h_basis = None;
+        old.effective_per_million
+            .as_mut()
+            .unwrap()
+            .cache_creation_1h_input = None;
+        let old_value = serde_json::to_value(old).unwrap();
+        assert!(old_value.get("cache_creation_1h_basis").is_none());
+        assert!(old_value.get("cache_creation_5m_basis").is_none());
+        assert!(old_value["effective_per_million"]
+            .get("cache_creation_1h_input")
+            .is_none());
+        let old: FrozenRate = serde_json::from_value(old_value.clone()).unwrap();
+        assert_eq!(serde_json::to_value(&old).unwrap(), old_value);
+
+        let observed_1h = TokenTotals {
+            input_tokens: 1_000_000,
+            total_tokens: 1_000_000,
+            cache_creation_input_tokens: 1_000_000,
+            cache_creation_1h_input_tokens: 1_000_000,
+            ..Default::default()
+        };
+        assert_eq!(estimate(&observed_1h, &new), Some(6.0));
+        assert_eq!(estimate(&observed_1h, &old), Some(3.75));
+        assert_eq!(estimate_basis(&observed_1h, &old), PricingBasis::Estimated);
+
+        let unclassified = TokenTotals {
+            cache_creation_1h_input_tokens: 0,
+            ..observed_1h
+        };
+        assert_eq!(estimate(&unclassified, &old), Some(3.75));
+        assert_eq!(estimate(&unclassified, &new), Some(3.75));
+        assert_eq!(estimate_basis(&unclassified, &old), PricingBasis::Direct);
+        assert_eq!(estimate_basis(&unclassified, &new), PricingBasis::Estimated);
     }
     #[test]
     fn frozen_reports_preserve_rates_inputs_missing_failed_and_independent_denominators() {
@@ -1367,7 +1466,8 @@ mod tests {
             [
                 "v15_to_v16_offline_comparisons",
                 "v16_to_v17_token_accounting",
-                "v17_to_v18_retained_token_plateaus"
+                "v17_to_v18_retained_token_plateaus",
+                "v18_to_v19_cache_write_durations",
             ]
         );
         assert_eq!(

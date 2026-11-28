@@ -162,6 +162,8 @@ pub struct ToolObservation {
     pub timestamp: DateTime<Utc>,
     pub kind: ToolKind,
     pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub namespace: Option<String>,
     /// Normalized MCP server names inferred from the tool name or an
     /// orchestration payload. Values are bounded and contain no arguments.
     #[serde(default)]
@@ -389,9 +391,28 @@ pub struct TokenTotals {
     /// before this field existed.
     #[serde(default)]
     pub cache_creation_input_tokens: u64,
+    /// Anthropic cache writes with an observed 5-minute duration.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub cache_creation_5m_input_tokens: u64,
+    /// Anthropic cache writes with an observed 1-hour duration.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub cache_creation_1h_input_tokens: u64,
     pub output_tokens: u64,
     pub reasoning_output_tokens: u64,
     pub total_tokens: u64,
+}
+
+fn is_zero(value: &u64) -> bool {
+    *value == 0
+}
+
+impl TokenTotals {
+    /// Writes with no reliable duration evidence (including older history).
+    pub fn unclassified_cache_creation_input_tokens(&self) -> u64 {
+        self.cache_creation_input_tokens
+            .saturating_sub(self.cache_creation_5m_input_tokens)
+            .saturating_sub(self.cache_creation_1h_input_tokens)
+    }
 }
 
 /// Field-wise accumulation, defined once.
@@ -406,16 +427,36 @@ impl std::ops::AddAssign<&TokenTotals> for TokenTotals {
         self.input_tokens += other.input_tokens;
         self.cached_input_tokens += other.cached_input_tokens;
         self.cache_creation_input_tokens += other.cache_creation_input_tokens;
+        self.cache_creation_5m_input_tokens += other.cache_creation_5m_input_tokens;
+        self.cache_creation_1h_input_tokens += other.cache_creation_1h_input_tokens;
         self.output_tokens += other.output_tokens;
         self.reasoning_output_tokens += other.reasoning_output_tokens;
         self.total_tokens += other.total_tokens;
     }
 }
 
+/// Digest of all complete lines consumed from an append-only Gemini source.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct GeminiSourceProof {
+    pub bytes: u64,
+    pub sha256: [u8; 32],
+    /// Preserve the pre-revision first-event fingerprint, including purge keys.
+    pub first_legacy_event: Option<TokenHistoryPoint>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct LegacyTokenDelta {
     pub model_was_missing: bool,
     pub delta: TokenTotals,
+}
+
+/// Source evidence for reconciling a Codex rollout across accounting versions.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+pub struct CodexUsageLineage {
+    /// What the checkpoint-only parser would have seen, in original order.
+    pub checkpoint_events: Vec<TokenHistoryPoint>,
+    /// Opaque response identities keyed by normalized event index.
+    pub response_ids: BTreeMap<usize, String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -434,6 +475,52 @@ pub struct TokenHistoryPoint {
     pub total_tokens: u64,
     /// Newly accounted usage at this event, including any first-observed carry-over.
     pub delta: TokenTotals,
+}
+
+#[derive(Debug, Default, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct RecordedWorktree {
+    pub branch: Option<String>,
+    pub cwd: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RecordedWorktreeRun {
+    /// First accounted token event with this context, in source order.
+    pub event_index: usize,
+    pub worktree: RecordedWorktree,
+}
+
+#[derive(Debug, Default, Clone, Serialize, Deserialize)]
+pub struct ClaudeWorktreeHistory {
+    /// Usage prefix covered by these runs. A longer ledger never borrows
+    /// labels from the last context in a shorter snapshot.
+    pub observed_events: usize,
+    /// Can be after the final usage event, when the source first records a
+    /// branch without any subsequent usage.
+    pub first_branch_at: Option<usize>,
+    pub runs: Vec<RecordedWorktreeRun>,
+}
+
+impl ClaudeWorktreeHistory {
+    pub(crate) fn record(&mut self, event_index: usize, worktree: RecordedWorktree) {
+        self.observed_events = event_index + 1;
+        if self.runs.last().map(|run| &run.worktree) == Some(&worktree)
+            || (self.runs.is_empty() && worktree == RecordedWorktree::default())
+        {
+            return;
+        }
+        self.runs.push(RecordedWorktreeRun {
+            event_index,
+            worktree,
+        });
+    }
+
+    pub(crate) fn at(&self, event_index: usize) -> Option<&RecordedWorktree> {
+        let index = self
+            .runs
+            .partition_point(|run| run.event_index <= event_index);
+        index.checked_sub(1).map(|index| &self.runs[index].worktree)
+    }
 }
 
 /// One provider-reported subscription-usage window. The value is deliberately
@@ -639,6 +726,8 @@ pub struct Session {
     pub agent_path: Option<String>,
     pub agent_nickname: Option<String>,
     pub file_path: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gemini_source: Option<GeminiSourceProof>,
     /// Filesystem availability of `file_path`; retained sessions can be
     /// missing their original source without being deleted from storage.
     #[serde(default)]
@@ -678,15 +767,26 @@ pub struct Session {
     pub tokens_total: TokenTotals,
     pub tokens_by_model: HashMap<String, TokenTotals>,
     pub tokens_history: Vec<TokenHistoryPoint>,
+    /// Recorded Claude working context. Older retained snapshots omit it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub claude_worktree_history: Option<ClaudeWorktreeHistory>,
     /// Sparse identity evidence for reconciling Codex transcripts parsed before schema 17.
     /// A missing entry uses the current event. A null entry had no legacy event.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub legacy_token_deltas: BTreeMap<usize, Option<LegacyTokenDelta>>,
+    /// Present after a Codex rollout provides response-level usage evidence.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub codex_usage_lineage: Option<CodexUsageLineage>,
     /// Provider-reported account quota snapshots. Full sessions only: list
     /// summaries intentionally omit this history.
     #[serde(default)]
     pub rate_limits_history: Vec<RateLimitSnapshotPoint>,
     pub turns: Vec<TurnInfo>,
+    #[serde(
+        default,
+        skip_serializing_if = "crate::tool_catalog::ToolCatalog::is_unreported"
+    )]
+    pub tool_catalog: crate::tool_catalog::ToolCatalog,
     #[serde(default)]
     pub tool_observations: Vec<ToolObservation>,
     #[serde(default)]
@@ -731,6 +831,9 @@ pub struct RangeTotals {
     /// Response-only derived pricing; raw aggregates and older payloads omit it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pricing: Option<crate::query::RangePricing>,
+    /// Response-only model call evidence for a period comparison.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recorded_model_calls: Option<u64>,
     /// Sum of all event deltas in range (including events with no model yet).
     pub tokens: TokenTotals,
     /// Priceable usage in range, grouped by (model, tier). Events without a
@@ -1144,6 +1247,7 @@ impl Session {
             };
             results.push(RangeTotals {
                 pricing: None,
+                recorded_model_calls: None,
                 tokens,
                 buckets,
                 tool_metrics,
@@ -1169,6 +1273,7 @@ pub(crate) mod tests {
             output_tokens: n / 2,
             reasoning_output_tokens: 0,
             total_tokens: n + n / 2,
+            ..Default::default()
         }
     }
 
@@ -1194,6 +1299,7 @@ pub(crate) mod tests {
             agent_path: None,
             agent_nickname: None,
             file_path: String::new(),
+            gemini_source: None,
             source_availability: SourceAvailability::Present,
             lifecycle: crate::model::SessionLifecycle::Present,
             archived: false,
@@ -1218,10 +1324,13 @@ pub(crate) mod tests {
             first_user_message: None,
             tokens_total: TokenTotals::default(),
             tokens_by_model: HashMap::new(),
+            claude_worktree_history: None,
             legacy_token_deltas: Default::default(),
+            codex_usage_lineage: None,
             tokens_history: history,
             rate_limits_history: Vec::new(),
             turns: Vec::new(),
+            tool_catalog: Default::default(),
             tool_observations: Vec::new(),
             tool_metrics: ToolMetrics::default(),
             tool_metrics_by_model: BTreeMap::new(),
@@ -1352,6 +1461,7 @@ pub(crate) mod tests {
                 timestamp: format!("2026-01-01T00:00:0{second}Z").parse().unwrap(),
                 kind: ToolKind::Read,
                 name: "read".into(),
+                namespace: None,
                 providers: Vec::new(),
                 effective_tools: vec!["read".into()],
                 target: Some("read:synthetic".into()),
@@ -1554,6 +1664,7 @@ pub(crate) mod tests {
                     timestamp: turn_start + chrono::Duration::seconds(call as i64 * 12),
                     kind: ToolKind::Read,
                     name: "shell".into(),
+                    namespace: None,
                     providers: vec!["core".into()],
                     effective_tools: vec!["bash".into()],
                     target: Some(format!("target-hash-{id}-{turn_index}-{call}")),
@@ -1609,6 +1720,7 @@ pub(crate) mod tests {
             agent_path: None,
             agent_nickname: None,
             file_path: format!("{id}.jsonl"),
+            gemini_source: None,
             source_availability: SourceAvailability::Present,
             lifecycle: crate::model::SessionLifecycle::Present,
             archived: false,
@@ -1636,7 +1748,9 @@ pub(crate) mod tests {
                 "gpt-5.1-codex".to_string(),
                 delta(1_800 * turn_count as u64),
             )]),
+            claude_worktree_history: None,
             legacy_token_deltas: Default::default(),
+            codex_usage_lineage: None,
             tokens_history,
             rate_limits_history: vec![RateLimitSnapshotPoint {
                 timestamp: base,
@@ -1652,6 +1766,7 @@ pub(crate) mod tests {
                 observation_count: 1,
             }],
             turns,
+            tool_catalog: Default::default(),
             tool_observations,
             tool_metrics: ToolMetrics {
                 calls: (turn_count * tools_per_turn) as u64,

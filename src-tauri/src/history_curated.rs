@@ -634,7 +634,8 @@ mod tests {
                 "v14_to_v15_curated_dataset",
                 "v15_to_v16_offline_comparisons",
                 "v16_to_v17_token_accounting",
-                "v17_to_v18_retained_token_plateaus"
+                "v17_to_v18_retained_token_plateaus",
+                "v18_to_v19_cache_write_durations",
             ]
         );
         assert_eq!(

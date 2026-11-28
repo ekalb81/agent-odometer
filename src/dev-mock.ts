@@ -5,14 +5,14 @@
 import { exportRows, projectSessions, rowsToCsv } from './lib/sessionProjection';
 import type { SessionSummaryExportRequest, PreparedSessionSummaryExport } from './lib/types';
 import { mockIPC } from '@tauri-apps/api/mocks';
-import { transcriptFixture } from './dev-mock/transcript';
+import { transcriptFixture, toolLookupFixture } from './dev-mock/transcript';
 import { mockOrganization } from './dev-mock/organization';
 import { actionPreviewFixture } from './dev-mock/action';
 import { mockCurated } from './dev-mock/curated';
 import { mockExperiments } from './dev-mock/experiments';
 import { workflowFixture } from './dev-mock/workflow';
-import { contentSearchFixture, retainedLandingFixture } from './dev-mock/contentSearch';
-import type { TranscriptSearchRequest, TranscriptSearchTarget } from './lib/types';
+import { acrossContentSearchFixture, contentSearchFixture, retainedLandingFixture } from './dev-mock/contentSearch';
+import type { AcrossTranscriptSearchRequest, TranscriptSearchRequest, TranscriptSearchTarget } from './lib/types';
 import type { TranscriptRequest } from './lib/types';
 import { integrationFixture } from './dev-mock/integration';
 import { mockRangePricing, mockSessionPricing, mockSummaryPricing, assertFixtureRates } from './dev-mock/pricing';
@@ -588,12 +588,38 @@ mockIPC((cmd, payload) => {
       return Object.fromEntries(visibleFixtures().filter(f => ids.has(summary(f).storage_id))
         .map(f => [summary(f).storage_id, { ...mockSummaryPricing(pricingKey(f)), tokens: summary(f).tokens_total, category_totals: summary(f).category_totals }]));
     }
+    case 'get_repeated_prompts': {
+      const { request } = payload as { request: import('./lib/types').RepeatedPromptsRequest };
+      const sessions = visibleFixtures().map(summary).filter(session =>
+        !session.parent_thread_id &&
+        (!request.provider || session.harness === request.provider) &&
+        (projectAssignments.get(session.storage_id) ?? session.project_key) === request.project_key,
+      );
+      const source = sessions[0];
+      const groups = source && sessions.length > 1 ? [{
+        text: 'Update the greeting in the synthetic demo.',
+        occurrences: sessions.length, sessions: sessions.length,
+        session_id: source.storage_id, record_id: 'synthetic:0',
+      }] : [];
+      return {
+        groups, repeated_groups: groups.length,
+        coverage: {
+          project_sessions: sessions.length, complete_sessions: sessions.length,
+          partial_sessions: 0, unavailable_sessions: 0, unscanned_sessions: 0,
+          scope_complete: true, limit_reached: false,
+        },
+      };
+    }
     case 'get_transcript_page': {
       const page = transcriptFixture((payload as { request: TranscriptRequest }).request);
       return visualScenario === 'content-search-retained'
         ? { ...page, availability: 'missing', source_complete: false, records: [], next_cursor: null }
         : page;
     }
+    case 'find_transcript_tool':
+      return toolLookupFixture((payload as { request: import('./lib/types').TranscriptToolLookupRequest }).request);
+    case 'find_transcript_child':
+      return { status: 'missing' };
     case 'get_execution_page': {
       const page = transcriptFixture((payload as { request: TranscriptRequest }).request);
       if (visualScenario === 'content-search-retained') return { availability: 'missing', issues: [], source_complete: false, records: [], next_cursor: null };
@@ -605,6 +631,8 @@ mockIPC((cmd, payload) => {
     }
     case 'search_session_content':
       return contentSearchFixture((payload as { request: TranscriptSearchRequest }).request, visualScenario === 'content-search-retained');
+    case 'search_across_session_content':
+      return acrossContentSearchFixture((payload as { request: AcrossTranscriptSearchRequest }).request, visualScenario === 'content-search-retained');
     case 'resolve_retained_search_target':
       return retainedLandingFixture((payload as { target: TranscriptSearchTarget }).target);
     case 'get_session_details': {
@@ -784,6 +812,11 @@ mockIPC((cmd, payload) => {
       };
       return ranges.map((r) => rangeTotals(r.from, r.to, sessionIds));
     }
+    case 'compare_model_turns':
+      return {
+        sessions: 0, examined: 0, samples: [],
+        exclusions: { incomplete: 0, no_recorded_edit: 0, missing_or_ambiguous_usage: 0, crosses_window: 0, mixed_models: 0, unknown_model: 0 },
+      };
     case 'list_tool_impact_targets':
       return [
         { kind: 'provider', key: 'alpha_server', label: 'alpha_server', turn_count: 8, call_count: 22 },

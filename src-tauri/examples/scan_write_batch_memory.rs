@@ -521,6 +521,7 @@ fn build_session(
             output_tokens: output,
             reasoning_output_tokens: reasoning,
             total_tokens: input + output + reasoning,
+            ..Default::default()
         };
         tokens_total += &delta;
 
@@ -554,6 +555,7 @@ fn build_session(
                 timestamp: cursor,
                 kind,
                 name: name.clone(),
+                namespace: None,
                 providers: Vec::new(),
                 effective_tools: vec![name],
                 target: Some(format!("hash-{:016x}", rng.next_u64())),
@@ -645,6 +647,9 @@ fn build_session(
         agent_path: None,
         agent_nickname: None,
         file_path: format!("C:/synthetic-sessions/session-{index:06}.jsonl"),
+        gemini_source: None,
+        claude_worktree_history: None,
+        tool_catalog: Default::default(),
         source_availability: SourceAvailability::Present,
         lifecycle: odometer_lib::model::SessionLifecycle::Present,
         archived: true,
@@ -670,6 +675,7 @@ fn build_session(
         tokens_total,
         tokens_by_model,
         legacy_token_deltas: Default::default(),
+        codex_usage_lineage: None,
         tokens_history,
         rate_limits_history: Vec::new(),
         turns,

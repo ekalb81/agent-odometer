@@ -40,6 +40,7 @@ fn fixture() -> (tempfile::TempDir, HistoryStore, RateCard) {
             output_tokens: 500,
             reasoning_output_tokens: 100,
             total_tokens: amount + 500,
+            ..Default::default()
         };
         session.id = id.into();
         session.storage_id.clear();

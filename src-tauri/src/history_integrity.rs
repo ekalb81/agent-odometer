@@ -330,6 +330,20 @@ impl HistoryStore {
         }
         Ok(sessions)
     }
+    pub(crate) fn accounting_model_comparison(
+        &self,
+        keys: &[String],
+        from: Option<chrono::DateTime<chrono::Utc>>,
+        to: Option<chrono::DateTime<chrono::Utc>>,
+    ) -> Result<crate::model_comparison::ModelComparison> {
+        let (conn, control) = self.accounting_reader()?;
+        // Each included turn contributes complete recorded usage.
+        self.prove_accounting_on(&conn, keys, &[(None, None)], &control)?;
+        self.prove_cumulative_on(&conn, keys, &control)?;
+        let sessions = self.accounting_sessions_on(&conn, keys, &control)?;
+        crate::model_comparison::compare(&sessions, (from, to), &control)
+    }
+
     pub(crate) fn accounting_tool_comparison(
         &self,
         keys: &[String],

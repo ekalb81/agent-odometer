@@ -672,6 +672,12 @@ fn pricing_coverage(
         cache_creation_input_tokens: tokens
             .cache_creation_input_tokens
             .saturating_sub(attributed.cache_creation_input_tokens),
+        cache_creation_5m_input_tokens: tokens
+            .cache_creation_5m_input_tokens
+            .saturating_sub(attributed.cache_creation_5m_input_tokens),
+        cache_creation_1h_input_tokens: tokens
+            .cache_creation_1h_input_tokens
+            .saturating_sub(attributed.cache_creation_1h_input_tokens),
         output_tokens: tokens
             .output_tokens
             .saturating_sub(attributed.output_tokens),

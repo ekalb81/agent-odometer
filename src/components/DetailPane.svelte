@@ -1,5 +1,6 @@
 <script lang="ts">
   import type { PricedSurface, PricingBasis, Session } from '../lib/types';
+  import { tick } from 'svelte';
   import { costIsUnmeasured, sessionName } from '../lib/sessionProjection';
   import { rates } from '../lib/stores/rates';
   import { formatCredits, harnessCurrency } from '../lib/currency';
@@ -13,6 +14,7 @@
     summarizeOptimizationFindings,
   } from '../lib/optimization';
   import Sparkline from './Sparkline.svelte';
+  import ToolCatalog from './ToolCatalog.svelte';
   import TranscriptInspector from './TranscriptInspector.svelte';
   import TranscriptExport from './TranscriptExport.svelte';
   import TranscriptHandoff from './TranscriptHandoff.svelte';
@@ -30,15 +32,17 @@
     onclose: () => void;
     /** Stable source record target for search/bookmark navigation. */
     transcriptAnchor?: string | null;
+    turnTarget?: { sessionId: string; turnId: string } | null;
   }
 
-  let { session, childCount = 0, detailState = 'empty', onretry = () => {}, onclose, transcriptAnchor = null }: Props = $props();
+  let { session, childCount = 0, detailState = 'empty', onretry = () => {}, onclose, transcriptAnchor = null, turnTarget = null }: Props = $props();
   let inspectorOpen = $state(false);
   let exportOpen = $state(false);
   let handoffOpen = $state(false);
   let contentSearchOpen = $state(false);
   let contextOpen = $state(false);
   let contextAnchor = $state<string | null>(null);
+  let pane: HTMLDivElement | undefined;
 
 
   const numFmt = new Intl.NumberFormat();
@@ -123,9 +127,13 @@
     expandedTurn = expandedTurn === id ? null : id;
   }
 
+  function turnElement(id: string) {
+    return Array.from(pane?.querySelectorAll<HTMLElement>('[data-turn-row]') ?? []).find(row => row.id === `turn-${id}`);
+  }
+
   function focusFindingTurn(id: string) {
     expandedTurn = id;
-    setTimeout(() => document.getElementById(`turn-${id}`)?.scrollIntoView({ behavior: 'smooth', block: 'start' }));
+    void tick().then(() => turnElement(id)?.scrollIntoView?.({ behavior: 'smooth', block: 'start' }));
   }
   // Collapse the expanded turn when switching sessions — but not on live
   // refreshes of the same session, which replace the object while it's busy.
@@ -145,6 +153,19 @@
   });
 
   $effect(() => { if (transcriptAnchor) { contextAnchor = null; inspectorOpen = true; } });
+
+  let lastTurnTarget: Props['turnTarget'];
+  $effect(() => {
+    const target = turnTarget;
+    if (!target || session?.storage_id !== target.sessionId || !turnIndexById.has(target.turnId) || target === lastTurnTarget) return;
+    lastTurnTarget = target;
+    expandedTurn = target.turnId;
+    void tick().then(() => {
+      const element = turnElement(target.turnId);
+      element?.querySelector('button')?.focus({ preventScroll: true });
+      element?.scrollIntoView?.({ block: 'start' });
+    });
+  });
 
   let copied = $state(false);
   function copyId() {
@@ -242,7 +263,7 @@
   );
 </script>
 
-<div class="flex flex-col h-full bg-panel overflow-hidden" aria-label="Session details">
+<div bind:this={pane} class="flex flex-col h-full bg-panel overflow-hidden" aria-label="Session details">
   {#if !session}
     <div class="flex-1 flex flex-col items-center justify-center gap-2 text-ink-faint text-xs p-6 text-center relative">
       <button type="button" class="absolute right-3 top-3 p-1 text-ink-muted hover:text-ink" aria-label="Close session details" title="Close details" onclick={onclose}>Close</button>
@@ -346,7 +367,7 @@
         <div class="font-mono font-semibold mt-0.5 text-accent-cost">{heroSurface && !costIsUnmeasured(heroSurface.unpriced_models, heroSurface.total) ? (session.harness === 'codex' && sessionApiCost ? formatCredits(heroSurface.total, 'USD') : fmtCredit(heroSurface.total)) : 'Unavailable'}</div>
         <p class="mt-1 text-xs text-ink-muted">{session.harness === 'codex' && !sessionApiCost ? 'Legacy credit reference; not a billed charge.' : 'API-rate estimate; not an invoice.'}{#if priceQualifications}{' '}{priceQualifications}.{/if}</p>
         {#if session.tokens_by_model['claude-haiku-5-5']}
-          <p class="mt-2 text-[13px] text-ink-muted">Haiku 5.5 base reference: up to 100k request tokens and 5-minute cache writes. Larger requests cost 5×. See More details for request-size pricing.</p>
+          <p class="mt-2 text-[13px] text-ink-muted">Haiku 5.5 base reference covers requests up to 100k tokens. Larger requests cost 5×. See More details for request-size pricing.</p>
         {/if}
       </div>
       <div class="bg-panel px-5 py-2.5">
@@ -407,6 +428,14 @@
             <span>#{turnCosts[0].index} · {fmtMoney(turnCosts[0].cost)}</span>
             <span>#{turnCosts[turnCosts.length - 1].index} · {fmtMoney(turnCosts[turnCosts.length - 1].cost)}</span>
           </div>
+        </div>
+      {/if}
+
+      {#if session.tool_catalog || session.tool_observations?.length}
+        <div class="px-5 py-3 border-b border-edge">
+          {#key session.storage_id}
+            <ToolCatalog catalog={session.tool_catalog} observations={session.tool_observations ?? []} />
+          {/key}
         </div>
       {/if}
 
@@ -483,7 +512,7 @@
             {#each turnsDesc as turn (turn.turn_id)}
               {@const credit = turnCost(turn.turn_id)}
               {@const isOpen = expandedTurn === turn.turn_id}
-              <div id={`turn-${turn.turn_id}`} class="bg-card border border-edge rounded-lg overflow-hidden scroll-mt-3">
+              <div id={`turn-${turn.turn_id}`} data-turn-row class="bg-card border border-edge rounded-lg overflow-hidden scroll-mt-3">
                 <button
                   type="button"
                   class="w-full text-left px-3 py-2 hover:bg-(--row-hover) transition-colors"
@@ -597,6 +626,25 @@
           <span class="inline-block transition-transform group-open:rotate-90">▸</span> More details
         </summary>
         <div class="mt-3 space-y-4 text-xs">
+          {#if session.harness === 'claude_code' && session.tokens_total.cache_creation_input_tokens > 0}
+            {@const fiveMinutes = session.tokens_total.cache_creation_5m_input_tokens ?? 0}
+            {@const oneHour = session.tokens_total.cache_creation_1h_input_tokens ?? 0}
+            {@const unclassified = session.tokens_total.cache_creation_input_tokens - fiveMinutes - oneHour}
+            <div>
+              <div class="section-label mb-2">Prompt cache writes</div>
+              <dl class="grid grid-cols-2 gap-x-3 gap-y-1 text-xs">
+                <dt>5-minute writes</dt><dd class="font-mono text-right">{fmt(fiveMinutes)}</dd>
+                <dt>1-hour writes</dt><dd class="font-mono text-right">{fmt(oneHour)}</dd>
+                {#if unclassified > 0}
+                  <dt>Duration unclassified</dt><dd class="font-mono text-right">{fmt(unclassified)}</dd>
+                {/if}
+              </dl>
+              {#if unclassified > 0}
+                <p class="mt-1 text-xs text-ink-muted">Writes without duration evidence use the 5-minute rate for the estimate.</p>
+              {/if}
+            </div>
+          {/if}
+
           <!-- Tokens by model -->
           <div>
             <div class="section-label mb-2">Tokens by model</div>

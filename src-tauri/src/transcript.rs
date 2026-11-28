@@ -9,8 +9,8 @@ use std::{
 };
 
 const MAX_PAGE_BYTES: usize = 256 * 1024;
-const MAX_RECORD_BYTES: usize = 64 * 1024;
-const MAX_SCAN_BYTES: usize = 1024 * 1024;
+pub(crate) const MAX_RECORD_BYTES: usize = 64 * 1024;
+pub(crate) const MAX_SCAN_BYTES: usize = 1024 * 1024;
 const MAX_RECORDS: usize = 100;
 
 pub(crate) struct TranscriptSource {
@@ -45,6 +45,13 @@ pub struct TranscriptCursor {
     pub partial: bool,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct TranscriptStamp {
+    pub source_id: String,
+    pub generation: String,
+}
+
 #[derive(Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct TranscriptRequest {
@@ -53,6 +60,7 @@ pub struct TranscriptRequest {
     pub max_records: Option<usize>,
     pub max_bytes: Option<usize>,
     pub record_id: Option<String>,
+    pub expected_source: Option<TranscriptStamp>,
 }
 
 #[derive(Debug, Clone, Copy, Serialize, PartialEq, Eq)]
@@ -87,6 +95,7 @@ pub struct TranscriptPage {
     pub availability: TranscriptAvailability,
     pub issues: Vec<String>,
     pub records: Vec<TranscriptRecord>,
+    pub source: Option<TranscriptStamp>,
     pub next_cursor: Option<TranscriptCursor>,
     /// True only when this page reached the source end without omitted records.
     pub source_complete: bool,
@@ -98,6 +107,7 @@ fn empty(availability: TranscriptAvailability, issue: &str) -> TranscriptPage {
         availability,
         issues: vec![issue.into()],
         records: vec![],
+        source: None,
         next_cursor: None,
         source_complete: false,
     }
@@ -145,15 +155,52 @@ pub fn edit_record_bookmark(
 /// Accept IDs, never caller-provided paths. Durable locations prevent a displaced
 /// transcript from being read through an older session's retained file_path.
 pub fn read_for_session(state: &AppState, request: TranscriptRequest) -> TranscriptPage {
-    if request.session_id.len() > 256 {
-        return empty(TranscriptAvailability::UnknownSession, "invalid_session_id");
+    let source_id = request
+        .expected_source
+        .as_ref()
+        .map(|source| source.source_id.as_str())
+        .or_else(|| {
+            request
+                .cursor
+                .as_ref()
+                .map(|cursor| cursor.source_id.as_str())
+        });
+    let result = with_verified_source(
+        state,
+        &request.session_id,
+        source_id,
+        |file, id, observed, provider, limited| {
+            let mut page = read_page(file, id, &request, Some(observed));
+            page.provider = Some(provider.to_owned());
+            if limited {
+                page.issues.push("source_location_limit".into());
+                page.availability = TranscriptAvailability::Partial;
+                page.source_complete = false;
+                if let Some(cursor) = &mut page.next_cursor {
+                    cursor.partial = true;
+                }
+            }
+            page
+        },
+    );
+    result.unwrap_or_else(|(availability, issue)| empty(availability, issue))
+}
+
+pub(crate) fn with_verified_source<T>(
+    state: &AppState,
+    session_id: &str,
+    pinned_source_id: Option<&str>,
+    read: impl FnOnce(File, &str, &str, &str, bool) -> T,
+) -> Result<T, (TranscriptAvailability, &'static str)> {
+    if session_id.len() > 256 {
+        return Err((TranscriptAvailability::UnknownSession, "invalid_session_id"));
     }
     let sources = if let Some(history) = state.history_ready() {
-        match history.transcript_sources(&request.session_id) {
+        match history.transcript_sources(session_id) {
             Ok(sources) => sources
                 .or_else(|| {
                     state
-                        .registered_transcript_source(&request.session_id)
+                        .registered_transcript_source(session_id)
                         .map(|source| TranscriptSources {
                             locations: vec![source],
                             limited: false,
@@ -163,22 +210,22 @@ pub fn read_for_session(state: &AppState, request: TranscriptRequest) -> Transcr
                 .or_else(|| {
                     state
                         .sessions
-                        .contains_key(&request.session_id)
+                        .contains_key(session_id)
                         .then(|| TranscriptSources {
                             locations: vec![],
                             limited: false,
                             ambiguous: false,
                         })
                 }),
-            Err(_) => return empty(TranscriptAvailability::Unreadable, "source_lookup_failed"),
+            Err(_) => return Err((TranscriptAvailability::Unreadable, "source_lookup_failed")),
         }
-    } else if let Some(source) = state.registered_transcript_source(&request.session_id) {
+    } else if let Some(source) = state.registered_transcript_source(session_id) {
         Some(TranscriptSources {
             locations: vec![source],
             limited: false,
             ambiguous: false,
         })
-    } else if state.sessions.contains_key(&request.session_id) {
+    } else if state.sessions.contains_key(session_id) {
         Some(TranscriptSources {
             locations: vec![],
             limited: false,
@@ -188,28 +235,28 @@ pub fn read_for_session(state: &AppState, request: TranscriptRequest) -> Transcr
         None
     };
     let Some(sources) = sources else {
-        return empty(TranscriptAvailability::UnknownSession, "unknown_session");
+        return Err((TranscriptAvailability::UnknownSession, "unknown_session"));
     };
     if sources.ambiguous {
-        return empty(
+        return Err((
             TranscriptAvailability::CursorInvalid,
             "ambiguous_source_identity",
-        );
+        ));
     }
     let config = match Config::load_read_only().and_then(|config| config.provider_sources()) {
         Ok(config) => config,
-        Err(_) => return empty(TranscriptAvailability::Unreadable, "roots_unavailable"),
+        Err(_) => return Err((TranscriptAvailability::Unreadable, "roots_unavailable")),
     };
-    let mut failure = empty(TranscriptAvailability::Missing, "source_missing");
+    let mut failure = (TranscriptAvailability::Missing, "source_missing");
     let expected_start = state
         .sessions
-        .get(&request.session_id)
+        .get(session_id)
         .map(|session| session.summary.started_at);
     if expected_start.is_none() {
-        return empty(
+        return Err((
             TranscriptAvailability::CursorInvalid,
             "source_identity_unverified",
-        );
+        ));
     }
     for TranscriptSource {
         path,
@@ -217,23 +264,16 @@ pub fn read_for_session(state: &AppState, request: TranscriptRequest) -> Transcr
         identity,
     } in sources.locations
     {
-        if request
-            .cursor
-            .as_ref()
-            .is_some_and(|cursor| cursor.source_id != source_id)
-        {
+        if pinned_source_id.is_some_and(|pinned| pinned != source_id) {
             continue;
         }
         let path = Path::new(&path);
         let Some(source) = config.resolve(path) else {
-            failure = empty(TranscriptAvailability::Unsupported, "source_outside_roots");
+            failure = (TranscriptAvailability::Unsupported, "source_outside_roots");
             continue;
         };
-        if !request
-            .session_id
-            .starts_with(&format!("{}:", source.provider_id()))
-        {
-            failure = empty(
+        if !session_id.starts_with(&format!("{}:", source.provider_id())) {
+            failure = (
                 TranscriptAvailability::Unsupported,
                 "provider_ownership_changed",
             );
@@ -244,19 +284,21 @@ pub fn read_for_session(state: &AppState, request: TranscriptRequest) -> Transcr
             "codex" | "claude_code" | "gemini_cli"
         ) || path.extension().and_then(|ext| ext.to_str()) != Some("jsonl")
         {
-            failure = empty(TranscriptAvailability::Unsupported, "unsupported_format");
+            failure = (TranscriptAvailability::Unsupported, "unsupported_format");
             continue;
         }
         match open_source(path, source.root()) {
             Ok(mut file) => {
-                let observed = state.transcript_observation(&request.session_id, path);
-                if observed.is_none() || generation(&file).ok() != observed {
-                    failure = empty(
+                let observed = state.transcript_observation(session_id, path);
+                let Some(observed) =
+                    observed.filter(|observed| generation(&file).ok().as_ref() == Some(observed))
+                else {
+                    failure = (
                         TranscriptAvailability::CursorInvalid,
                         "source_changed_or_unobserved",
                     );
                     continue;
-                }
+                };
                 if !matches_source_identity(
                     &mut file,
                     path,
@@ -264,40 +306,36 @@ pub fn read_for_session(state: &AppState, request: TranscriptRequest) -> Transcr
                     &identity,
                     expected_start,
                 ) {
-                    failure = empty(
+                    failure = (
                         TranscriptAvailability::CursorInvalid,
                         "source_identity_changed_or_unverified",
                     );
                     continue;
                 }
-                let mut page = read_page(file, &source_id, &request, observed.as_deref());
-                page.provider = Some(source.provider_id().to_string());
-                if sources.limited {
-                    page.issues.push("source_location_limit".into());
-                    page.availability = TranscriptAvailability::Partial;
-                    page.source_complete = false;
-                    if let Some(cursor) = &mut page.next_cursor {
-                        cursor.partial = true;
-                    }
-                }
-                return page;
+                return Ok(read(
+                    file,
+                    &source_id,
+                    &observed,
+                    source.provider_id().as_str(),
+                    sources.limited,
+                ));
             }
             Err(error) => {
                 failure = if error.kind() == std::io::ErrorKind::NotFound {
-                    empty(TranscriptAvailability::Missing, "source_missing")
+                    (TranscriptAvailability::Missing, "source_missing")
                 } else {
-                    empty(TranscriptAvailability::Unreadable, "source_not_readable")
+                    (TranscriptAvailability::Unreadable, "source_not_readable")
                 }
             }
         }
     }
-    if sources.limited {
-        empty(TranscriptAvailability::Partial, "source_location_limit")
-    } else if request.cursor.is_some() {
-        empty(TranscriptAvailability::CursorInvalid, "source_changed")
+    Err(if sources.limited {
+        (TranscriptAvailability::Partial, "source_location_limit")
+    } else if pinned_source_id.is_some() {
+        (TranscriptAvailability::CursorInvalid, "source_changed")
     } else {
         failure
-    }
+    })
 }
 
 fn denied() -> std::io::Error {
@@ -476,7 +514,7 @@ fn file_identity(file: &File) -> std::io::Result<String> {
     ))
 }
 
-fn generation(file: &File) -> std::io::Result<String> {
+pub(crate) fn generation(file: &File) -> std::io::Result<String> {
     let metadata = file.metadata()?;
     let modified = metadata
         .modified()?
@@ -509,7 +547,11 @@ fn read_page_inner(
     expected_generation: Option<&str>,
 ) -> std::io::Result<TranscriptPage> {
     let source_generation = generation(file)?;
-    if expected_generation.is_some_and(|expected| expected != source_generation) {
+    if expected_generation.is_some_and(|expected| expected != source_generation)
+        || request.expected_source.as_ref().is_some_and(|expected| {
+            expected.source_id != source_id || expected.generation != source_generation
+        })
+    {
         return Ok(empty(
             TranscriptAvailability::CursorInvalid,
             "source_changed_during_verification",
@@ -579,6 +621,10 @@ fn read_page_inner(
         availability: TranscriptAvailability::Available,
         issues: vec![],
         records: vec![],
+        source: Some(TranscriptStamp {
+            source_id: source_id.into(),
+            generation: source_generation.clone(),
+        }),
         next_cursor: None,
         source_complete: false,
     };
@@ -607,6 +653,7 @@ fn read_page_inner(
         .map(String::from)
         .to_vec(),
         records: vec![],
+        source: page.source.clone(),
         source_complete: false,
         next_cursor: Some(TranscriptCursor {
             session_id: request.session_id.clone(),
@@ -624,6 +671,7 @@ fn read_page_inner(
             "page_budget_too_small",
         ));
     }
+    let claude_source = request.session_id.starts_with("claude_code:");
     let mut raw = Vec::new();
     let mut oversized = offset > start;
     while scanned < MAX_SCAN_BYTES && page.records.len() < max_records {
@@ -690,7 +738,9 @@ fn read_page_inner(
                 .or_else(|| field("/id")),
             issue,
             presentation: parsed.as_ref().map(crate::transcript_view::present),
-            context_evidence: parsed.as_ref().map(crate::context_evidence::project),
+            context_evidence: parsed
+                .as_ref()
+                .map(|value| crate::context_evidence::project(value, claude_source)),
         };
         let mut bytes = serde_json::to_vec(&record)?.len();
         if page.records.is_empty()
@@ -1236,6 +1286,109 @@ mod tests {
         );
     }
 
+    #[cfg(windows)]
+    #[test]
+    fn windows_durable_transcript_location_resolves_to_the_original_file() {
+        use crate::provider::{
+            codex_provider_id, ProviderSource, ProviderSourceKind, ProviderSourceSet,
+        };
+        use std::fs;
+
+        let fixture = tempfile::tempdir().unwrap();
+        let root = fixture.path().join("MixedCaseRoot");
+        let outside = fixture.path().join("MixedCaseRoot-other");
+        fs::create_dir(&root).unwrap();
+        fs::create_dir(&outside).unwrap();
+        let actual = root.join("MixedCaseTranscript.jsonl");
+        let unrelated = outside.join("MixedCaseTranscript.jsonl");
+        let content = b"{\"type\":\"session_meta\",\"payload\":{\"id\":\"windows-source\",\"timestamp\":\"2026-01-01T00:00:00Z\"}}\n";
+        fs::write(&actual, content).unwrap();
+        fs::write(&unrelated, content).unwrap();
+        let session = crate::parser::parse_file(&actual, false).unwrap().unwrap();
+        let history =
+            crate::history_store::HistoryStore::open(&fixture.path().join("history.sqlite"))
+                .unwrap();
+        let observed = history.observe(&actual, &session, 1).unwrap();
+        let locations = history.transcript_sources(&observed.key).unwrap().unwrap();
+        assert!(!locations.ambiguous);
+        let stored = Path::new(&locations.locations[0].path);
+        assert_ne!(stored, actual);
+
+        let sources = ProviderSourceSet::try_new([ProviderSource::new(
+            codex_provider_id(),
+            root.clone(),
+            ProviderSourceKind::Live,
+        )])
+        .unwrap();
+        let selected = sources
+            .resolve(stored)
+            .expect("durable Windows path must still resolve to its configured root");
+        let opened = open_source(stored, selected.root()).unwrap();
+        assert_eq!(
+            file_identity(&opened).unwrap(),
+            file_identity(&open_regular(&actual).unwrap()).unwrap()
+        );
+        assert!(sources.resolve(&unrelated).is_none());
+        assert!(open_source(&unrelated, selected.root()).is_err());
+
+        // A child junction is lexically in the root, yet refers to an
+        // outside file with the same name and content. Canonical containment
+        // must reject the referent before transcript identity checks.
+        let link = root.join("LinkedOutside");
+        let status = std::process::Command::new("powershell")
+            .args([
+                "-NoProfile",
+                "-NonInteractive",
+                "-Command",
+                "$ErrorActionPreference = 'Stop'; New-Item -ItemType Junction -Path $env:ODOMETER_TEST_JUNCTION -Value $env:ODOMETER_TEST_DESTINATION | Out-Null",
+            ])
+            .env("ODOMETER_TEST_JUNCTION", &link)
+            .env("ODOMETER_TEST_DESTINATION", &outside)
+            .status()
+            .unwrap();
+        assert!(
+            status.success(),
+            "could not create synthetic Windows junction"
+        );
+        let redirected = link.join("MixedCaseTranscript.jsonl");
+        assert!(sources.resolve(&redirected).is_some());
+        assert_eq!(
+            open_source(&redirected, selected.root())
+                .unwrap_err()
+                .kind(),
+            std::io::ErrorKind::PermissionDenied
+        );
+        fs::remove_dir(&link).unwrap();
+        assert_eq!(fs::read(&unrelated).unwrap(), content);
+    }
+
+    #[test]
+    fn navigation_anchor_is_pinned_to_the_lookup_generation() {
+        let mut source = fixture(b"{\"type\":\"test\"}\n");
+        let first = page(&source, &request());
+        let expected_source = first.source.unwrap();
+        let record_id = first.records[0].id.clone();
+        source.write_all(b"{\"type\":\"appended\"}\n").unwrap();
+        let locked = page(
+            &source,
+            &TranscriptRequest {
+                record_id: Some(record_id.clone()),
+                expected_source: Some(expected_source),
+                ..request()
+            },
+        );
+        assert_eq!(locked.availability, TranscriptAvailability::CursorInvalid);
+        assert!(locked.records.is_empty());
+        let unlocked = page(
+            &source,
+            &TranscriptRequest {
+                record_id: Some(record_id.clone()),
+                ..request()
+            },
+        );
+        assert_eq!(unlocked.records[0].id, record_id);
+    }
+
     fn request() -> TranscriptRequest {
         TranscriptRequest {
             session_id: "codex:thread:synthetic".into(),
@@ -1281,6 +1434,49 @@ mod tests {
         assert_ne!(
             page(&replacement, &request).records[0].id,
             first.records[0].id
+        );
+    }
+
+    #[test]
+    fn exposes_only_recorded_claude_cache_miss_diagnostics() {
+        let file = fixture(concat!(
+            r#"{"type":"assistant","message":{"id":"a1","diagnostics":{"cache_miss_reason":{"type":"tools_changed","cache_missed_input_tokens":321,"ignored":"synthetic detail"}}}}"#, "\n",
+            r#"{"type":"assistant","message":{"id":"a2","diagnostics":{"cache_miss_reason":{"type":"unavailable"}}}}"#, "\n",
+            r#"{"type":"assistant","message":{"id":"a3","diagnostics":{"cache_miss_reason":{"type":"synthetic_unknown","cache_missed_input_tokens":-1}}}}"#, "\n",
+            r#"{"type":"assistant","message":{"id":"a4","usage":{"cache_read_input_tokens":0}}}"#, "\n",
+            r#"{"type":"user","message":{"diagnostics":{"cache_miss_reason":{"type":"tools_changed"}}}}"#, "\n",
+            r#"{"type":"assistant","message":{"id":"a5","diagnostics":{"cache_miss_reason":{"type":"model_changed"}}}}"#,
+        ).as_bytes());
+        let mut request = request();
+        let codex = page(&file, &request);
+        assert!(codex
+            .records
+            .iter()
+            .all(|record| serde_json::to_value(&record.context_evidence)
+                .unwrap()
+                .get("claude_cache_miss")
+                .is_none()));
+
+        request.session_id = "claude_code:session:synthetic".into();
+        let claude = page(&file, &request);
+        assert_eq!(claude.records.len(), 5);
+        assert!(!claude.source_complete);
+        let diagnostics: Vec<_> = claude
+            .records
+            .iter()
+            .map(|record| {
+                serde_json::to_value(&record.context_evidence).unwrap()["claude_cache_miss"].clone()
+            })
+            .collect();
+        assert_eq!(
+            diagnostics,
+            [
+                serde_json::json!({"reason":"tools_changed","missed_input_tokens":321}),
+                serde_json::json!({"reason":"unavailable","missed_input_tokens":null}),
+                serde_json::json!({"reason":"unrecognized","missed_input_tokens":null}),
+                serde_json::Value::Null,
+                serde_json::Value::Null,
+            ]
         );
     }
 

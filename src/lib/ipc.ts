@@ -5,8 +5,8 @@ import { invoke } from '@tauri-apps/api/core';
 import type { AnnotationIdentity, AnnotationEdit, OrganizationSummary, SessionAnnotation, SavedSearch, SavedSearchDefinition, RecordBookmark, RecordBookmarkList } from './types';
 import { listen, type UnlistenFn } from '@tauri-apps/api/event';
 import type { SummaryPricing } from './types';
-import type { TranscriptPage, TranscriptRequest, ExecutionPage } from './types';
-import type { TranscriptSearchRequest, TranscriptSearchPage, TranscriptSearchTarget, RetainedSearchLanding } from './types';
+import type { TranscriptPage, TranscriptRequest, ExecutionPage, TranscriptToolLookupRequest, TranscriptToolLookup, TranscriptChildLookupRequest, TranscriptChildLookup } from './types';
+import type { AcrossTranscriptSearchRequest, AcrossTranscriptSearchPage, TranscriptSearchRequest, TranscriptSearchPage, TranscriptSearchTarget, RetainedSearchLanding } from './types';
 import type { IntegrationClient, IntegrationScope, IntegrationChange, IntegrationCenterReport, IntegrationPreview, IntegrationApplyResult, IntegrationVerifyReport } from './types';
 import type { SpeedQuery, SpeedReport } from './types';
 import type { WorkflowReport, WorkflowRequest, FindingSuppressionEdit, ControlledActionDraft, ControlledActionPreview } from './types';
@@ -72,6 +72,14 @@ export function getSpeedReport(query: SpeedQuery): Promise<SpeedReport> {
   return invoke<SpeedReport>('get_speed_report', { query });
 }
 
+export function getProjectWorktreeSpend(
+  sessionIds: string[],
+  range: { from: string | null; to: string | null },
+  grouping: import('./types').WorktreeSpendGrouping,
+): Promise<import('./types').ProjectWorktreeSpend> {
+  return invoke('get_project_worktree_spend', { sessionIds, range, grouping });
+}
+
 /** Cumulative totals and category pricing proved in one durable snapshot for the full aggregate scope. */
 export function getSessionPricing(sessionIds: string[], aggregateSessionIds?: string[]): Promise<Record<string, SummaryPricing>> {
   return invoke<Record<string, SummaryPricing>>('get_session_pricing', { sessionIds, aggregateSessionIds: aggregateSessionIds ?? sessionIds });
@@ -105,6 +113,19 @@ export function getSessionDetails(sessionId: string): Promise<Session | null> {
 export function getTranscriptPage(request: TranscriptRequest): Promise<TranscriptPage> {
   return invoke<TranscriptPage>('get_transcript_page', { request });
 }
+/** Explicit desktop-only report for one project. Prompt examples remain ephemeral. */
+export function getRepeatedPrompts(request: import('./types').RepeatedPromptsRequest): Promise<import('./types').RepeatedPromptsReport> {
+  return invoke('get_repeated_prompts', { request });
+}
+
+export function findTranscriptTool(request: TranscriptToolLookupRequest): Promise<TranscriptToolLookup> {
+  return invoke('find_transcript_tool', { request });
+}
+
+export function findTranscriptChild(request: TranscriptChildLookupRequest): Promise<TranscriptChildLookup> {
+  return invoke('find_transcript_child', { request });
+}
+
 /** Explicit bounded execution metadata; source bodies remain in Rust. */
 export function getExecutionPage(request: TranscriptRequest): Promise<ExecutionPage> {
   return invoke<ExecutionPage>('get_execution_page', { request });
@@ -116,6 +137,10 @@ export function searchSessionContent(request: TranscriptSearchRequest): Promise<
 }
 
 /** Resolve a retained field by its lineage and snapshot, never a nearby turn. */
+export function searchAcrossSessionContent(request: AcrossTranscriptSearchRequest): Promise<AcrossTranscriptSearchPage> {
+  return invoke<AcrossTranscriptSearchPage>('search_across_session_content', { request });
+}
+
 export function resolveRetainedSearchTarget(target: TranscriptSearchTarget): Promise<RetainedSearchLanding> {
   return invoke<RetainedSearchLanding>('resolve_retained_search_target', { target });
 }
@@ -135,10 +160,25 @@ export function sessionsInRanges(
   });
 }
 
+export function compareUsagePeriods(
+  ranges: { from: string; to: string }[],
+  sessionIds: string[],
+): Promise<Record<string, RangeTotals>[]> {
+  return invoke<Record<string, RangeTotals>[]>('sessions_in_ranges', { ranges, sessionIds, includeRecordedModelCalls: true });
+}
+
 /** Most-recent provider-reported subscription-usage snapshot per harness.
  *  Omits harnesses with no rate-limit history (Claude Code transcripts, today). */
 export function getSubscriptionUsage(): Promise<SubscriptionUsageEntry[]> {
   return invoke<SubscriptionUsageEntry[]>('get_subscription_usage');
+}
+
+export function compareModelTurns(
+  from: string | null | undefined,
+  to: string | null | undefined,
+  sessionIds: string[],
+): Promise<import('./types').ModelComparison> {
+  return invoke('compare_model_turns', { query: { from, to, session_ids: sessionIds } });
 }
 
 export function listToolImpactTargets(

@@ -32,6 +32,7 @@ pub mod mcp_integration;
 pub mod mcp_server;
 pub mod memory;
 pub mod model;
+pub mod model_comparison;
 pub mod parser;
 pub mod paths;
 pub mod performance;
@@ -48,6 +49,7 @@ pub mod quota_accounts;
 pub mod quota_live;
 pub mod quota_store;
 pub mod rates;
+mod repeated_prompts;
 pub mod report_cli;
 mod report_output;
 pub mod scan_cache;
@@ -57,8 +59,10 @@ pub mod speed;
 mod stable_hash;
 pub mod store;
 pub mod telemetry;
+pub mod tool_catalog;
 pub mod tool_impact;
 pub mod transcript;
+mod transcript_navigation;
 pub mod transcript_search;
 mod transcript_view;
 pub mod tray;
@@ -71,12 +75,13 @@ pub mod workflow;
 use commands::{
     add_defender_exclusions, apply_integration_change, approve_quota_account,
     cancel_history_rebuild, cancel_instruction_scan, change_organization_tag, change_quota_account,
-    check_quota_alerts, check_quota_budgets, clear_session_project_override, compare_tool_impact,
-    correlate_events, delete_saved_search, edit_record_bookmark, edit_session_annotation,
-    export_performance_data, get_bundled_rates, get_config, get_history_rebuild_status,
-    get_history_recovery_status, get_history_status, get_integration_status, get_live_quota_status,
-    get_organization_recovery_state, get_organization_summaries, get_performance_live_status,
-    get_performance_status, get_provider_diagnostics, get_quota_config, get_quota_snapshots,
+    check_quota_alerts, check_quota_budgets, clear_session_project_override, compare_model_turns,
+    compare_tool_impact, correlate_events, delete_saved_search, edit_record_bookmark,
+    edit_session_annotation, export_performance_data, get_bundled_rates, get_config,
+    get_history_rebuild_status, get_history_recovery_status, get_history_status,
+    get_integration_status, get_live_quota_status, get_organization_recovery_state,
+    get_organization_summaries, get_performance_live_status, get_performance_status,
+    get_project_worktree_spend, get_provider_diagnostics, get_quota_config, get_quota_snapshots,
     get_rates, get_record_bookmarks, get_retention_status, get_scan_status, get_session_annotation,
     get_session_details, get_session_pricing, get_speed_report, get_subscription_usage,
     get_transcript_page, get_turn_receipt_status, get_widget_settings, get_widget_snapshot,
@@ -90,9 +95,10 @@ use commands::{
     record_frontend_performance, record_workflow_measurement, recover_history,
     repair_turn_receipt_integrations, resolve_projects, resolve_retained_search_target,
     resolve_working_directories, retry_history_open, reveal_in_file_manager, save_search,
-    scan_git_outcomes, search_session_content, sessions_in_ranges, set_config, set_project_alias,
-    set_quota_config, set_rates, set_retention_policy, set_tray_totals, set_widget_settings,
-    set_workflow_finding_suppression, test_integration_client, unmerge_project, write_export,
+    scan_git_outcomes, search_across_session_content, search_session_content, sessions_in_ranges,
+    set_config, set_project_alias, set_quota_config, set_rates, set_retention_policy,
+    set_tray_totals, set_widget_settings, set_workflow_finding_suppression,
+    test_integration_client, unmerge_project, write_export,
 };
 use config::Config;
 use std::sync::Arc;
@@ -165,14 +171,20 @@ pub fn run() {
             get_widget_snapshot,
             get_session_details,
             get_transcript_page,
+            commands::get_repeated_prompts,
+            commands::find_transcript_tool,
+            commands::find_transcript_child,
             commands::get_execution_page,
             search_session_content,
+            search_across_session_content,
             resolve_retained_search_target,
             get_session_pricing,
             get_subscription_usage,
             sessions_in_ranges,
+            get_project_worktree_spend,
             list_tool_impact_targets,
             compare_tool_impact,
+            compare_model_turns,
             get_scan_status,
             get_speed_report,
             get_config,

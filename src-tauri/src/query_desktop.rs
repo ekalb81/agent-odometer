@@ -218,6 +218,14 @@ pub fn price_turn(
                 now,
             ) {
                 result.cost = token_cost(tokens, rate, multiplier);
+                if harness == crate::provider::claude_code_provider_id().as_str() {
+                    result.basis = crate::query::cache_creation_pricing_basis(
+                        resolution.basis,
+                        harness,
+                        rate,
+                        tokens,
+                    );
+                }
             } else {
                 result.basis = PricingBasis::Unavailable;
                 result.unpriced = true;
@@ -228,10 +236,16 @@ pub fn price_turn(
 }
 
 pub fn price_session_details(
-    session: Session,
+    mut session: Session,
     rates: &RateCard,
     now: DateTime<Utc>,
 ) -> SessionDetails {
+    // Source proofs and event-to-worktree mappings are consumed in the archive.
+    session.gemini_source = None;
+    session.claude_worktree_history = None;
+    if session.codex_usage_lineage.take().is_some() {
+        session.legacy_token_deltas.clear();
+    }
     let harness = session.harness.as_str();
     let history: Vec<_> = session
         .tokens_history
@@ -504,6 +518,7 @@ pub fn time_aware_surface(
         rate.input *= input;
         rate.cached_input *= input;
         rate.cache_creation_input = Some(period.rate.cache_creation_rate() * input);
+        rate.cache_creation_1h_input = Some(period.rate.cache_creation_1h_rate() * input);
         rate.output *= output;
         rate.reasoning *= output;
         let cost = token_cost(
@@ -521,13 +536,12 @@ pub fn time_aware_surface(
             },
         );
         result.pricing.total += cost;
-        let basis = if period.rate.cache_creation_rate_is_fallback()
-            && event.delta.cache_creation_input_tokens > 0
-        {
-            PricingBasis::Estimated
-        } else {
-            PricingBasis::Direct
-        };
+        let basis = crate::query::cache_creation_pricing_basis(
+            PricingBasis::Direct,
+            session.harness.as_str(),
+            &period.rate,
+            &event.delta,
+        );
         if let Some(existing) = result
             .pricing
             .by_model
