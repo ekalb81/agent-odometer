@@ -1762,6 +1762,7 @@ pub(crate) mod tests {
                 observation_count: 1,
             }],
             turns,
+            tool_catalog: Default::default(),
             tool_observations,
             tool_metrics: ToolMetrics {
                 calls: (turn_count * tools_per_turn) as u64,

@@ -527,6 +527,7 @@ mod tests {
                 model: Some("gpt-5.5".into()),
                 timestamp,
                 kind: ToolKind::Search,
+                namespace: None,
                 name: if alpha_provider {
                     "mcp__alpha__code_search".into()
                 } else {
