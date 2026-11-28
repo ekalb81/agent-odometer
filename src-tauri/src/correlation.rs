@@ -540,6 +540,7 @@ mod tests {
             tokens_history: history,
             rate_limits_history: Vec::new(),
             turns: Vec::new(),
+            tool_catalog: Default::default(),
             tool_observations: Vec::new(),
             tool_metrics: ToolMetrics::default(),
             tool_metrics_by_model: BTreeMap::new(),

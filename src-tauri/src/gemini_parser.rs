@@ -222,6 +222,7 @@ impl GeminiSessionParser {
             tokens_history: Vec::new(),
             rate_limits_history: Vec::new(),
             turns: Vec::new(),
+            tool_catalog: Default::default(),
             tool_observations: Vec::new(),
             tool_metrics: Default::default(),
             tool_metrics_by_model: Default::default(),
@@ -311,6 +312,7 @@ impl GeminiSessionParser {
                         model: model.clone(),
                         timestamp: ts,
                         name,
+                        namespace: None,
                         arguments: &args,
                     },
                 );

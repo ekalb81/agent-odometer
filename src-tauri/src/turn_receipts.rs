@@ -703,6 +703,7 @@ mod tests {
                 },
             ],
             turns: vec![turn],
+            tool_catalog: Default::default(),
             tool_observations: Vec::new(),
             tool_metrics: Default::default(),
             tool_metrics_by_model: BTreeMap::new(),

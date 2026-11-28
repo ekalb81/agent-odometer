@@ -198,6 +198,14 @@ Subagent transcripts (`.../<session>/subagents/agent-<id>.jsonl`) carry the pare
 
 Anthropic usage reports `input_tokens` excluding cache traffic, while the viewer's `TokenTotals` treats cached input and cache creation as two disjoint subsets of input. The mapping is `input = input + cache_read + cache_creation`, `cached = cache_read`, `cache_creation = cache_creation`, `reasoning = 0` (thinking is billed as ordinary output). `cache_creation_input_tokens` is its own field, distinct from `cached_input_tokens`, so credit calculation can price the cache-write premium at its own rate instead of folding it into the plain input rate (see Pricing-catalog contract below). There is no cumulative counter in the file; totals accumulate from per-message deltas, and sidechain usage counts toward the enclosing turn.
 
+## Session tool catalog
+
+The detail pane compares distinct reported tool identifiers with observed named calls using an exact name and namespace match. These are session-wide observations. Each call represents a recorded attempt and can include failures. A partial catalog cannot establish a session-wide utilization rate. A session with calls but no catalog records shows unknown coverage.
+
+Codex catalog evidence comes from dynamic-tool metadata, additional tool declarations, and completed tool-search results. Claude Code evidence comes from initialization lists when present, recorded API request shapes, and deferred-tool records or deltas. Availability observed anywhere in the transcript contributes to the session union. A tool can have both eager and deferred evidence across the transcript, and initialization lists alone leave loading mode unknown. Gemini CLI shows the named calls available from its transcript.
+
+Only bounded identifiers, source kinds, and loading modes are retained for catalog evidence. Tool descriptions, definitions, and request contents are discarded. The catalog lives in the full local session snapshot and is omitted from list summaries and accounting exports.
+
 ## Pricing-catalog contract
 
 The rate card has two intentionally separate pricing layers:

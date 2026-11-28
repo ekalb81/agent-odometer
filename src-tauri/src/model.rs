@@ -162,6 +162,8 @@ pub struct ToolObservation {
     pub timestamp: DateTime<Utc>,
     pub kind: ToolKind,
     pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub namespace: Option<String>,
     /// Normalized MCP server names inferred from the tool name or an
     /// orchestration payload. Values are bounded and contain no arguments.
     #[serde(default)]
@@ -687,6 +689,11 @@ pub struct Session {
     #[serde(default)]
     pub rate_limits_history: Vec<RateLimitSnapshotPoint>,
     pub turns: Vec<TurnInfo>,
+    #[serde(
+        default,
+        skip_serializing_if = "crate::tool_catalog::ToolCatalog::is_unreported"
+    )]
+    pub tool_catalog: crate::tool_catalog::ToolCatalog,
     #[serde(default)]
     pub tool_observations: Vec<ToolObservation>,
     #[serde(default)]
@@ -1222,6 +1229,7 @@ pub(crate) mod tests {
             tokens_history: history,
             rate_limits_history: Vec::new(),
             turns: Vec::new(),
+            tool_catalog: Default::default(),
             tool_observations: Vec::new(),
             tool_metrics: ToolMetrics::default(),
             tool_metrics_by_model: BTreeMap::new(),
@@ -1352,6 +1360,7 @@ pub(crate) mod tests {
                 timestamp: format!("2026-01-01T00:00:0{second}Z").parse().unwrap(),
                 kind: ToolKind::Read,
                 name: "read".into(),
+                namespace: None,
                 providers: Vec::new(),
                 effective_tools: vec!["read".into()],
                 target: Some("read:synthetic".into()),
@@ -1554,6 +1563,7 @@ pub(crate) mod tests {
                     timestamp: turn_start + chrono::Duration::seconds(call as i64 * 12),
                     kind: ToolKind::Read,
                     name: "shell".into(),
+                    namespace: None,
                     providers: vec!["core".into()],
                     effective_tools: vec!["bash".into()],
                     target: Some(format!("target-hash-{id}-{turn_index}-{call}")),
