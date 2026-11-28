@@ -58,6 +58,7 @@ export interface ToolObservation {
   timestamp: string;
   kind: ToolKind;
   name: string;
+  namespace?: string;
   providers: string[];
   effective_tools: string[];
   target: string | null;
@@ -66,6 +67,18 @@ export interface ToolObservation {
   outcome: ToolOutcome;
   duration_ms: number | null;
   output_bytes: number;
+}
+
+export type CatalogSource =
+  | 'codex_dynamic_tools' | 'codex_additional_tools' | 'codex_tool_search'
+  | 'claude_init' | 'claude_request_shape' | 'claude_deferred_tools';
+
+export type ToolLoading = 'unknown' | 'eager' | 'deferred' | 'mixed';
+
+export interface ToolCatalog {
+  sources: CatalogSource[];
+  offers: Record<string, ToolLoading>;
+  limited: boolean;
 }
 
 export interface TurnClassification {
@@ -212,6 +225,8 @@ export interface Session {
   legacy_token_deltas?: Record<string, { model_was_missing: boolean; delta: TokenTotals } | null>;
   rate_limits_history: RateLimitSnapshotPoint[];
   turns: TurnInfo[];
+  /** Partial availability evidence omitted when the transcript supplied no catalog. */
+  tool_catalog?: ToolCatalog;
   tool_observations: ToolObservation[];
   tool_metrics: ToolMetrics;
   tool_metrics_by_model: Record<string, ToolMetrics>;

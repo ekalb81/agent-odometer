@@ -216,6 +216,7 @@ fn tool(at: i64, id: &str) -> ToolObservation {
         timestamp: instant() + Duration::minutes(at),
         kind: ToolKind::Read,
         name: "read".into(),
+        namespace: None,
         providers: vec!["synthetic_mcp".into()],
         effective_tools: Vec::new(),
         target: None,

@@ -473,6 +473,7 @@ mod tests {
             agent_path: None,
             agent_nickname: None,
             file_path: format!("{id}.jsonl"),
+            gemini_source: None,
             source_availability: Default::default(),
             lifecycle: crate::model::SessionLifecycle::Present,
             archived: false,
@@ -498,6 +499,7 @@ mod tests {
             tokens_total: totals(tokens),
             tokens_by_model: HashMap::new(),
             legacy_token_deltas: Default::default(),
+            codex_usage_lineage: None,
             tokens_history: Vec::new(),
             rate_limits_history: Vec::new(),
             turns: vec![TurnInfo {
@@ -516,6 +518,7 @@ mod tests {
                 },
                 ..Default::default()
             }],
+            tool_catalog: Default::default(),
             tool_observations: vec![ToolObservation {
                 call_id: format!("call-{id}"),
                 turn_id: Some(turn_id),

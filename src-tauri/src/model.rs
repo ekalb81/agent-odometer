@@ -162,6 +162,8 @@ pub struct ToolObservation {
     pub timestamp: DateTime<Utc>,
     pub kind: ToolKind,
     pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub namespace: Option<String>,
     /// Normalized MCP server names inferred from the tool name or an
     /// orchestration payload. Values are bounded and contain no arguments.
     #[serde(default)]
@@ -412,10 +414,28 @@ impl std::ops::AddAssign<&TokenTotals> for TokenTotals {
     }
 }
 
+/// Digest of all complete lines consumed from an append-only Gemini source.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct GeminiSourceProof {
+    pub bytes: u64,
+    pub sha256: [u8; 32],
+    /// Preserve the pre-revision first-event fingerprint, including purge keys.
+    pub first_legacy_event: Option<TokenHistoryPoint>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct LegacyTokenDelta {
     pub model_was_missing: bool,
     pub delta: TokenTotals,
+}
+
+/// Source evidence for reconciling a Codex rollout across accounting versions.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+pub struct CodexUsageLineage {
+    /// What the checkpoint-only parser would have seen, in original order.
+    pub checkpoint_events: Vec<TokenHistoryPoint>,
+    /// Opaque response identities keyed by normalized event index.
+    pub response_ids: BTreeMap<usize, String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -639,6 +659,8 @@ pub struct Session {
     pub agent_path: Option<String>,
     pub agent_nickname: Option<String>,
     pub file_path: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gemini_source: Option<GeminiSourceProof>,
     /// Filesystem availability of `file_path`; retained sessions can be
     /// missing their original source without being deleted from storage.
     #[serde(default)]
@@ -682,11 +704,19 @@ pub struct Session {
     /// A missing entry uses the current event. A null entry had no legacy event.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub legacy_token_deltas: BTreeMap<usize, Option<LegacyTokenDelta>>,
+    /// Present after a Codex rollout provides response-level usage evidence.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub codex_usage_lineage: Option<CodexUsageLineage>,
     /// Provider-reported account quota snapshots. Full sessions only: list
     /// summaries intentionally omit this history.
     #[serde(default)]
     pub rate_limits_history: Vec<RateLimitSnapshotPoint>,
     pub turns: Vec<TurnInfo>,
+    #[serde(
+        default,
+        skip_serializing_if = "crate::tool_catalog::ToolCatalog::is_unreported"
+    )]
+    pub tool_catalog: crate::tool_catalog::ToolCatalog,
     #[serde(default)]
     pub tool_observations: Vec<ToolObservation>,
     #[serde(default)]
@@ -1198,6 +1228,7 @@ pub(crate) mod tests {
             agent_path: None,
             agent_nickname: None,
             file_path: String::new(),
+            gemini_source: None,
             source_availability: SourceAvailability::Present,
             lifecycle: crate::model::SessionLifecycle::Present,
             archived: false,
@@ -1223,9 +1254,11 @@ pub(crate) mod tests {
             tokens_total: TokenTotals::default(),
             tokens_by_model: HashMap::new(),
             legacy_token_deltas: Default::default(),
+            codex_usage_lineage: None,
             tokens_history: history,
             rate_limits_history: Vec::new(),
             turns: Vec::new(),
+            tool_catalog: Default::default(),
             tool_observations: Vec::new(),
             tool_metrics: ToolMetrics::default(),
             tool_metrics_by_model: BTreeMap::new(),
@@ -1356,6 +1389,7 @@ pub(crate) mod tests {
                 timestamp: format!("2026-01-01T00:00:0{second}Z").parse().unwrap(),
                 kind: ToolKind::Read,
                 name: "read".into(),
+                namespace: None,
                 providers: Vec::new(),
                 effective_tools: vec!["read".into()],
                 target: Some("read:synthetic".into()),
@@ -1558,6 +1592,7 @@ pub(crate) mod tests {
                     timestamp: turn_start + chrono::Duration::seconds(call as i64 * 12),
                     kind: ToolKind::Read,
                     name: "shell".into(),
+                    namespace: None,
                     providers: vec!["core".into()],
                     effective_tools: vec!["bash".into()],
                     target: Some(format!("target-hash-{id}-{turn_index}-{call}")),
@@ -1613,6 +1648,7 @@ pub(crate) mod tests {
             agent_path: None,
             agent_nickname: None,
             file_path: format!("{id}.jsonl"),
+            gemini_source: None,
             source_availability: SourceAvailability::Present,
             lifecycle: crate::model::SessionLifecycle::Present,
             archived: false,
@@ -1641,6 +1677,7 @@ pub(crate) mod tests {
                 delta(1_800 * turn_count as u64),
             )]),
             legacy_token_deltas: Default::default(),
+            codex_usage_lineage: None,
             tokens_history,
             rate_limits_history: vec![RateLimitSnapshotPoint {
                 timestamp: base,

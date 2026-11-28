@@ -636,6 +636,7 @@ mod tests {
             agent_path: None,
             agent_nickname: None,
             file_path: String::new(),
+            gemini_source: None,
             source_availability: Default::default(),
             lifecycle: crate::model::SessionLifecycle::Present,
             archived: false,
@@ -661,9 +662,11 @@ mod tests {
             tokens_total: TokenTotals::default(),
             tokens_by_model: StdHashMap::new(),
             legacy_token_deltas: Default::default(),
+            codex_usage_lineage: None,
             tokens_history: Vec::new(),
             rate_limits_history: Vec::new(),
             turns: Vec::new(),
+            tool_catalog: Default::default(),
             tool_observations: Vec::new(),
             tool_metrics: Default::default(),
             tool_metrics_by_model: Default::default(),
@@ -960,6 +963,7 @@ mod tests {
                         ToolKind::Read
                     },
                     name: "tool".into(),
+                    namespace: None,
                     providers: Vec::new(),
                     effective_tools: Vec::new(),
                     target: Some("target".into()),
@@ -1142,6 +1146,9 @@ tokens_total.input_tokens
 tokens_total.output_tokens
 tokens_total.reasoning_output_tokens
 tokens_total.total_tokens
+tool_catalog.limited
+tool_catalog.offers.fixture/read
+tool_catalog.sources.[]
 tool_metrics.calls
 tool_metrics.commands
 tool_metrics.core_origin_calls
@@ -1186,6 +1193,7 @@ tool_observations.[].kind
 tool_observations.[].language
 tool_observations.[].model
 tool_observations.[].name
+tool_observations.[].namespace
 tool_observations.[].origin
 tool_observations.[].outcome
 tool_observations.[].output_bytes
@@ -1312,6 +1320,7 @@ working_directory"#;
             agent_path: Some("a".into()),
             agent_nickname: Some("n".into()),
             file_path: "s.jsonl".into(),
+            gemini_source: None,
             source_availability: SourceAvailability::Present,
             lifecycle: crate::model::SessionLifecycle::Present,
             archived: false,
@@ -1336,6 +1345,7 @@ working_directory"#;
             first_user_message: Some("hi".into()),
             tokens_total: totals.clone(),
             tokens_by_model: std::collections::HashMap::from([("m".to_string(), totals.clone())]),
+            codex_usage_lineage: None,
             legacy_token_deltas: std::collections::BTreeMap::from([(
                 0,
                 Some(crate::model::LegacyTokenDelta {
@@ -1383,6 +1393,15 @@ working_directory"#;
                 tool_metrics: tool_metrics.clone(),
                 classification: TurnClassification::default(),
             }],
+            tool_catalog: crate::tool_catalog::ToolCatalog {
+                sources: [crate::tool_catalog::CatalogSource::CodexAdditionalTools].into(),
+                offers: [(
+                    "fixture/read".into(),
+                    crate::tool_catalog::ToolLoading::Eager,
+                )]
+                .into(),
+                limited: false,
+            },
             tool_observations: vec![ToolObservation {
                 call_id: "c".into(),
                 turn_id: Some("t1".into()),
@@ -1391,6 +1410,7 @@ working_directory"#;
                 timestamp: now,
                 kind: ToolKind::Read,
                 name: "read".into(),
+                namespace: Some("fixture".into()),
                 providers: vec!["mcp".into()],
                 effective_tools: vec!["read".into()],
                 target: Some("h".into()),

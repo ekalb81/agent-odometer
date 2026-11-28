@@ -1539,6 +1539,7 @@ fn tool_only_sessions_contribute_to_workflow_failure_denominators() {
                 model: Some("real-model".into()),
                 timestamp: when,
                 name: "read_file".into(),
+                namespace: None,
                 arguments: &serde_json::json!({"path":"synthetic.txt"}),
             },
         );

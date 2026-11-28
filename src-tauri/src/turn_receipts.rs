@@ -656,6 +656,7 @@ mod tests {
             agent_path: None,
             agent_nickname: None,
             file_path: "fixture.jsonl".into(),
+            gemini_source: None,
             source_availability: Default::default(),
             lifecycle: crate::model::SessionLifecycle::Present,
             archived: false,
@@ -681,6 +682,7 @@ mod tests {
             tokens_total: tokens.clone(),
             tokens_by_model: HashMap::from([("gpt-test".into(), tokens)]),
             legacy_token_deltas: Default::default(),
+            codex_usage_lineage: None,
             tokens_history: Vec::new(),
             rate_limits_history: vec![
                 RateLimitSnapshotPoint {
@@ -703,6 +705,7 @@ mod tests {
                 },
             ],
             turns: vec![turn],
+            tool_catalog: Default::default(),
             tool_observations: Vec::new(),
             tool_metrics: Default::default(),
             tool_metrics_by_model: BTreeMap::new(),

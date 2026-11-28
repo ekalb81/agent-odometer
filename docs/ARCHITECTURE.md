@@ -37,7 +37,7 @@ Identity and reconciliation follow these invariants:
 - Provider IDs are harness-namespaced: `codex:thread:<id>`, `claude_code:session:<id>`, and `gemini_cli:session:<id>`. Claude subagents use `claude_code:subagent:<parent-session-id>:<agent-id>`; only legacy subagents without a provider `agentId` may use a filename-stem fallback.
 - A filesystem path is an availability observation, never logical identity. Stored path keys normalize separators, remove Windows verbatim prefixes, and fold case on Windows so scanner and watcher events address the same location.
 - Provider identity, the first-event fingerprint, and an append-compatible token-event lineage reconcile copies and moves. Equal histories and prefix histories with matching fingerprints are one lineage. New collision IDs include both the fingerprint and a lineage hash, so sessions with identical token events can still have separate storage IDs. Existing IDs are preserved.
-- A source observation can advance the materialized snapshot only when it has more token-history events, or the same event count with an equal-or-newer `last_event_at`. Metadata overlays such as session-index names advance the snapshot version and may update display metadata without creating or reassigning a source location; only the current full snapshot is retained.
+- When a source projects append-only token events, an observation can advance the materialized snapshot only when it has more token-history events, or the same event count with an equal-or-newer `last_event_at`. Metadata overlays such as session-index names advance the snapshot version and may update display metadata without creating or reassigning a source location; only the current full snapshot is retained.
 - Token events are keyed deterministically within a durable session. Each inserted fact contributes to its hourly rollup once. A replay may enrich direct request-input evidence without adding usage.
 
 Availability publication is generation-safe. A completed scan marks unseen paths missing only when it is still the newest durable generation and the scan had zero parse failures; an incomplete scan retains the previous availability rather than inventing deletions. Per-path tombstones and the settings-transition lock prevent an older bulk-scan callback from resurrecting a watcher-removed or reconfigured source. If the history database cannot be opened or written, Odometer logs a warning and keeps live parsing available, but it makes no durability, move-reconciliation, or collision-preservation claim for that failed operation.
@@ -47,6 +47,8 @@ The durable archive provides normalized session facts and hourly rollups for dat
 Schema 17 rebuilds the hourly token rollups directly from the retained SQLite facts. It marks legacy Codex sessions with inconsistent totals for repair. A reparse that covers the retained evidence can repair their facts while keeping the session ID and honoring any purge. When the source is gone, missing usage cannot be reconstructed, and accounting that depends on a flagged session stays unavailable.
 
 Schema 18 can repair a retained Codex session from the ledger when the old parser charged usage without a change in the cumulative counter. Before clearing the flag, it verifies the remaining events against all six cumulative counters and confirms that the archived snapshot and each turn agree with the original facts. It then corrects events, turn and model totals, categories, and hourly rollups in one transaction, keeping legacy identity evidence for a source that returns. A session with conflicting or missing evidence stays flagged.
+
+Gemini CLI may append revised usage for the same assistant message. Odometer accounts the latest reported usage once at the message's original turn and timestamp. A verified source append can replace that session's token facts and hourly rollups while retaining its durable identity. A rescan can also repair older first-observation accounting when the available transcript covers the retained facts. If the transcript is unavailable, older retained totals reflect the usage previously recorded and may omit a message revision.
 
 ## Opt-in turn-receipt flow
 
@@ -174,12 +176,13 @@ Rollouts are append-only JSONL envelopes. Aggregate parsing currently cares abou
 - `session_meta`: identity, timestamps, working directory, originator/source, CLI/provider metadata, forks, and subagent lineage.
 - `turn_context`: active model, reasoning effort, collaboration mode, and turn identity.
 - `event_msg`: first user message, task lifecycle (including abort/rollback), thread settings/service tier, token counts, context window, plan, and credit balance.
+- `token_usage_record`: provider-measured usage of one response, identified by response and owning thread.
 
 Irrelevant `response_item` records are deliberately skipped because they dominate rollout size. Legacy `function_call` and current `custom_tool_call` records selectively fall through to full parsing for normalized telemetry; only call identity, tool name/kind, bounded MCP provider tags, bounded effective tool names, hashed target identity, outcome, duration, and output byte count survive. Provider and effective-tool tags are inferred from direct names and executed orchestration payloads, but the payload itself is discarded. The structural fast path still skips every other `response_item`/`compacted` line while advancing `last_event_at`.
 
 `SessionParser.byte_offset` advances only after a newline-terminated record. This is essential: the watcher may observe a file while its final JSON record is still being written.
 
-Each cumulative `total_token_usage` record contributes the usage above the amount already counted. A last-only `last_token_usage` record contributes immediately, and subsequent cumulative records reconcile with that amount. The same newly counted usage goes to the session totals, event history, model bucket, and active turn. Usage reported before the model is known retains its timestamp and is attributed to `unknown`, eligible for the configured fallback rate.
+Response-level usage retains the response timestamp and recorded turn and model. A later matching checkpoint confirms the response once, and an aligned cumulative checkpoint can confirm a contiguous sequence of older responses it includes. Older files still contribute usage from their cumulative and last-only token counts. Usage recorded without a model remains `unknown` and uses the configured fallback rate. The ledger retains the old checkpoint sequence as identity evidence for replacing an earlier parser’s facts only when the transcript covers their indexed history.
 
 Cached input and cache-creation input are disjoint subsets of input; reasoning output is included within output. The shared Rust pricing service subtracts the subsets before applying the ordinary input/output rates, then prices each subset at its own rate.
 
@@ -197,6 +200,14 @@ Claude Code sessions (`~/.claude/projects/<project>/<uuid>.jsonl`) have no `sess
 Subagent transcripts (`.../<session>/subagents/agent-<id>.jsonl`) carry the parent session's `sessionId` on every record and mark everything `isSidechain`. They parse as their own sessions — identified by file stem, linked via `parent_thread_id`, tagged `source: subagent` — otherwise they would collide with and clobber the parent in the session map. Inside them the sidechain filter is waived so the subagent's task prompt forms its turn. Parent files in the current format do not duplicate this usage inline, so no double counting occurs.
 
 Anthropic usage reports `input_tokens` excluding cache traffic, while the viewer's `TokenTotals` treats cached input and cache creation as two disjoint subsets of input. The mapping is `input = input + cache_read + cache_creation`, `cached = cache_read`, `cache_creation = cache_creation`, `reasoning = 0` (thinking is billed as ordinary output). `cache_creation_input_tokens` is its own field, distinct from `cached_input_tokens`, so credit calculation can price the cache-write premium at its own rate instead of folding it into the plain input rate (see Pricing-catalog contract below). There is no cumulative counter in the file; totals accumulate from per-message deltas, and sidechain usage counts toward the enclosing turn.
+
+## Session tool catalog
+
+The detail pane compares distinct reported tool identifiers with observed named calls using an exact name and namespace match. These are session-wide observations. Each call represents a recorded attempt and can include failures. A partial catalog cannot establish a session-wide utilization rate. A session with calls but no catalog records shows unknown coverage.
+
+Codex catalog evidence comes from dynamic-tool metadata, additional tool declarations, and completed tool-search results. Claude Code evidence comes from initialization lists when present, recorded API request shapes, and deferred-tool records or deltas. Availability observed anywhere in the transcript contributes to the session union. A tool can have both eager and deferred evidence across the transcript, and initialization lists alone leave loading mode unknown. Gemini CLI shows the named calls available from its transcript.
+
+Only bounded identifiers, source kinds, and loading modes are retained for catalog evidence. Tool descriptions, definitions, and request contents are discarded. The catalog lives in the full local session snapshot and is omitted from list summaries and accounting exports.
 
 ## Pricing-catalog contract
 

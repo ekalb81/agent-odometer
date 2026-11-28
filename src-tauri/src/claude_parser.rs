@@ -57,6 +57,7 @@ pub struct ClaudeSessionParser {
     current_turn_id: Option<String>,
     /// Thread name seen before the session object existed.
     pending_thread_name: Option<String>,
+    pending_tool_catalog: crate::tool_catalog::ToolCatalog,
 }
 
 impl ClaudeSessionParser {
@@ -75,6 +76,7 @@ impl ClaudeSessionParser {
             seen_tool_ids: HashSet::new(),
             current_turn_id: None,
             pending_thread_name: None,
+            pending_tool_catalog: Default::default(),
         }
     }
 
@@ -136,6 +138,7 @@ impl ClaudeSessionParser {
         self.seen_tool_ids.clear();
         self.current_turn_id = None;
         self.pending_thread_name = None;
+        self.pending_tool_catalog = Default::default();
     }
 
     pub fn apply_line(&mut self, line: &str) -> anyhow::Result<()> {
@@ -158,6 +161,13 @@ impl ClaudeSessionParser {
             .and_then(Value::as_str)
             .and_then(|s| s.parse().ok());
 
+        // Metadata records can precede the timestamped record that
+        // establishes identity, including the SDK's undated system init.
+        if let Some(session) = self.session.as_mut() {
+            session.tool_catalog.claude_record(record_type, &root);
+        } else {
+            self.pending_tool_catalog.claude_record(record_type, &root);
+        }
         self.ensure_session(&root, timestamp);
 
         if let (Some(s), Some(ts)) = (self.session.as_mut(), timestamp) {
@@ -278,6 +288,7 @@ impl ClaudeSessionParser {
             agent_path: None,
             agent_nickname: None,
             file_path: self.file_path.to_string_lossy().into_owned(),
+            gemini_source: None,
             source_availability: SourceAvailability::Present,
             lifecycle: crate::model::SessionLifecycle::Present,
             archived: false,
@@ -303,9 +314,11 @@ impl ClaudeSessionParser {
             tokens_total: TokenTotals::default(),
             tokens_by_model: HashMap::new(),
             legacy_token_deltas: Default::default(),
+            codex_usage_lineage: None,
             tokens_history: Vec::new(),
             rate_limits_history: Vec::new(),
             turns: Vec::new(),
+            tool_catalog: std::mem::take(&mut self.pending_tool_catalog),
             tool_observations: Vec::new(),
             tool_metrics: Default::default(),
             tool_metrics_by_model: Default::default(),
@@ -524,6 +537,7 @@ impl ClaudeSessionParser {
                         model: model.clone(),
                         timestamp: ts,
                         name,
+                        namespace: None,
                         arguments: &input,
                     },
                 );

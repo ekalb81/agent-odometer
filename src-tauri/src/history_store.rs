@@ -67,6 +67,7 @@ pub use organization::{
 
 const SCHEMA_VERSION: i64 = 18;
 const SNAPSHOT_FORMAT_VERSION: i64 = 2;
+const CODEX_RESPONSE_SNAPSHOT_FORMAT: i64 = 3;
 /// Rollup grain for the durable-ledger read path (#107): every hour bucket
 /// is `floor(timestamp_ms / HOUR_MS)`, an integer that both Rust and the
 /// migration's SQL use identically so the two never disagree on bucketing.
@@ -90,7 +91,7 @@ const TOKEN_TOTALS_BY_PROVIDER_SQL: &str = "WITH usage AS (
     model, service_tier, SUM(input_tokens), SUM(cached_input_tokens), SUM(output_tokens), SUM(reasoning_output_tokens), SUM(total_tokens), SUM(cache_creation_input_tokens)
 FROM usage GROUP BY provider, model, service_tier ORDER BY provider, model, service_tier";
 
-/// Caps how large the WAL is left *after* any checkpoint completes —
+/// Caps how large the WAL is left *after* any checkpoint completes â€”
 /// ordinary auto-checkpoints, not just [`HistoryStore::vacuum`]'s explicit
 /// one (issue #167). SQLite's default (`-1`, "never shrink") means a WAL
 /// that grows once, for any reason, stays at that peak file size
@@ -118,7 +119,7 @@ pub struct SourceLocation {
 /// whether this call deferred rollup maintenance for the session it wrote
 /// (issue #132). `rollups_deferred` is true exactly when this call changed
 /// the session's durable facts (a real snapshot change, not a no-op observe
-/// of unchanged data) without also updating `rollup_*` for it — the caller
+/// of unchanged data) without also updating `rollup_*` for it â€” the caller
 /// must treat that session's ledger-backed range aggregation as untrustworthy
 /// until [`HistoryStore::rebuild_rollups_if_stale`] runs.
 #[derive(Debug, Clone)]
@@ -141,15 +142,15 @@ pub struct HydrationStats {
 
 /// Corpus-wide evidence for issue #162's rebuild: v0.8.14 shipped #153's
 /// rate-limit point collapsing, but a field recording showed it landing on
-/// only 92 of 4,530 sessions in one run — the other 4,438 keep their
+/// only 92 of 4,530 sessions in one run â€” the other 4,438 keep their
 /// pre-#153 uncollapsed `rate_limits_history`, forever, because nothing ever
 /// re-parses an already-archived session on its own. This is the "did it
 /// actually work" measurement a rebuild reports before and after itself,
 /// rather than trusting the parser's own claim.
 ///
 /// `rate_limit_points` requires walking every session's parsed content once
-/// ([`HistoryStore::stream_sessions`]) since — unlike token/tool/finding
-/// events — `rate_limits_history` is not normalized into its own fact table,
+/// ([`HistoryStore::stream_sessions`]) since â€” unlike token/tool/finding
+/// events â€” `rate_limits_history` is not normalized into its own fact table,
 /// so there is no SQL aggregate that can answer it directly. `stream_sessions`
 /// keeps that walk at O(one-session) resident at a time, the same discipline
 /// [`crate::store::AppState::hydrate_history`] already relies on for a real
@@ -164,7 +165,7 @@ pub struct RebuildEvidence {
 
 /// Result of [`HistoryStore::rebuild_from_transcripts`]: how many of the
 /// sessions it considered were actually re-parsed versus skipped (missing
-/// transcript, unrecognized provider, or a parse failure — all three keep
+/// transcript, unrecognized provider, or a parse failure â€” all three keep
 /// the session's existing stored snapshot rather than losing it), whether it
 /// was cancelled partway, and the before/after evidence a caller reports as
 /// proof the rebuild did what it claims.
@@ -202,7 +203,7 @@ pub struct StoredSession {
 /// Usage in one hour bucket (issue #48).
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 pub struct HourlyActivity {
-    /// Milliseconds-since-epoch divided by 3,600,000 — the same bucketing
+    /// Milliseconds-since-epoch divided by 3,600,000 â€” the same bucketing
     /// the `rollup_*` tables already use.
     pub hour_bucket: i64,
     pub total_tokens: u64,
@@ -219,7 +220,7 @@ pub struct HourlyActivity {
 pub struct MirroredSessionGroup {
     /// The shared first-event fingerprint that matched them.
     pub fingerprint: String,
-    /// The distinct providers involved, sorted. Always two or more — a
+    /// The distinct providers involved, sorted. Always two or more â€” a
     /// single-provider group is the collision case, not a mirror.
     pub providers: Vec<String>,
     /// Every session key in the group.
@@ -231,7 +232,7 @@ pub struct MirroredSessionGroup {
 pub struct SessionProjectRow {
     pub session_key: String,
     /// `None` for a session with no working directory, which is a real
-    /// state — not every session belongs to a project.
+    /// state â€” not every session belongs to a project.
     pub project_key: Option<String>,
     pub label: Option<String>,
     pub provenance: Option<String>,
@@ -290,7 +291,7 @@ pub struct HistoryStore {
     /// Retained so aggregation can open dedicated read connections instead
     /// of serializing behind the writer mutex (WAL permits concurrent reads).
     path: PathBuf,
-    /// `PRAGMA cache_size`/`PRAGMA mmap_size`, captured once at open time —
+    /// `PRAGMA cache_size`/`PRAGMA mmap_size`, captured once at open time â€”
     /// this connection sets neither explicitly, so these are SQLite's
     /// compiled-in defaults (see `memory.rs`'s doc comment for why that
     /// matters to this app's memory investigation).
@@ -650,7 +651,7 @@ impl HistoryStore {
         // process that was killed after a bulk `observe_bulk` write
         // committed facts but before the scan's completion rebuilt rollups
         // leaves `rollups_stale` set durably in `history_meta`. Checking it
-        // here — before this store is ever handed to a caller — guarantees
+        // here â€” before this store is ever handed to a caller â€” guarantees
         // no read can observe a rollup row that is missing or behind its
         // facts; it is a plain full-table rebuild, not a schema migration,
         // so it deliberately is not counted in `migration_step_count`.
@@ -805,14 +806,14 @@ impl HistoryStore {
     }
 
     /// Batched variant of [`Self::observe_bulk`] (issue #132): every item
-    /// is written to the fact tables — with rollup maintenance deferred, the
-    /// same as `observe_bulk` — inside **one** shared transaction instead of
+    /// is written to the fact tables â€” with rollup maintenance deferred, the
+    /// same as `observe_bulk` â€” inside **one** shared transaction instead of
     /// one transaction per session. This is the batching direction the issue
     /// names alongside deferred rollups: an isolated measurement of this
     /// store's write path (`diagnostic_probe_commit_count_vs_row_count`)
     /// found a single-row-per-transaction pattern costs ~160x a single
     /// transaction holding the same rows, dwarfing the row-count-dependent
-    /// cost the deferred-rollup change alone reduces — WAL commit overhead,
+    /// cost the deferred-rollup change alone reduces â€” WAL commit overhead,
     /// not statement volume, is what one flush amortizes across `items.len()`
     /// sessions.
     ///
@@ -852,7 +853,7 @@ impl HistoryStore {
     /// (including a deliberately missing key) without needing to race the
     /// write half. Opens **one** reader connection and reuses it across
     /// every key, instead of a fresh `Connection` per `load_one` call
-    /// (issue #182) — up to 2x `written.len()` connection opens per batch
+    /// (issue #182) â€” up to 2x `written.len()` connection opens per batch
     /// (main key plus an optional displaced key each), each also
     /// materializing another full `Session` copy, all while this runs right
     /// after the write transaction above.
@@ -861,7 +862,7 @@ impl HistoryStore {
     /// that helper is best-effort per key (a missing row is skipped with a
     /// warning, so its output can be shorter than its input), whereas every
     /// caller of this method zips its result 1:1 against
-    /// `items`/`written` by position — a silently-shortened output would
+    /// `items`/`written` by position â€” a silently-shortened output would
     /// misalign every outcome after the missing key, not just drop the
     /// missing one. Preserving `load_one`'s "any missing/errored key fails
     /// the whole call" semantics keeps that alignment and keeps the
@@ -901,8 +902,8 @@ impl HistoryStore {
     /// Recomputes every `rollup_*` table from the fact tables it is derived
     /// from, using the same SQL `GROUP BY` shape the schema migrations use to
     /// backfill rollups (see `migrate()`'s `v3_to_v4_rollup_backfill` and
-    /// later steps). This is a full, deterministic rebuild — not an
-    /// incremental patch — so it produces bit-identical rows to what
+    /// later steps). This is a full, deterministic rebuild â€” not an
+    /// incremental patch â€” so it produces bit-identical rows to what
     /// per-session incremental upserts would have produced, regardless of
     /// how many [`Self::observe_bulk`] calls deferred rollup maintenance
     /// since the last rebuild. Clears the `rollups_stale` marker in the same
@@ -939,13 +940,13 @@ impl HistoryStore {
     /// The scan-completion path rebuilds only the sessions recorded as having
     /// deferred (issue #154). Before this, `observe_bulk` deferred and set a
     /// single whole-store marker, and since a bulk scan runs on every
-    /// startup, the marker was always set — so ~100 changed files out of
+    /// startup, the marker was always set â€” so ~100 changed files out of
     /// ~4,500 triggered a full O(entire ledger) recompute, 22.5 s in the
     /// worst recorded field run.
     ///
     /// Falls back to the whole ledger when the marker is set but no
     /// per-session rows are recorded. That is exactly a database left by an
-    /// older build, which recorded only the boolean — rebuilding nothing for
+    /// older build, which recorded only the boolean â€” rebuilding nothing for
     /// it would silently leave stale rollups serving queries.
     ///
     /// The crash-safety invariant is unchanged: the marker is cleared in the
@@ -972,7 +973,7 @@ impl HistoryStore {
     /// *current* snapshot version only (superseded versions are deleted by
     /// [`store_snapshot`] the moment a new one is written, so this is never
     /// inflated by history). A pure SQL aggregate over the stored blob
-    /// column — the content is measured, never deserialized, to compute it.
+    /// column â€” the content is measured, never deserialized, to compute it.
     fn session_json_bytes(&self) -> Result<u64> {
         let connection = self.connection()?;
         let bytes: i64 = connection.query_row(
@@ -1007,7 +1008,7 @@ impl HistoryStore {
 
     /// Re-parses every archived session from its source transcript and
     /// durably rewrites it, so a stored snapshot picks up whatever the
-    /// current parser now does differently — issue #162's opt-in escape
+    /// current parser now does differently â€” issue #162's opt-in escape
     /// hatch for #153's collapsing never reaching a session that is never
     /// re-scanned once archived. The transcripts on disk stay the source of
     /// truth throughout: nothing here invents or discards content that a
@@ -1015,21 +1016,21 @@ impl HistoryStore {
     ///
     /// Three things deliberately never lose a session's existing stored
     /// snapshot: a source path that no longer exists on disk (counted in
-    /// `sessions_missing_transcript` — the ledger is the only remaining
+    /// `sessions_missing_transcript` â€” the ledger is the only remaining
     /// record for that session, so a maintenance rebuild must not be able to
     /// erase it), a re-parse the adapter declines (`Ok(None)`), and a parse
     /// error. All three fall through to `sessions_failed`/
     /// `sessions_missing_transcript` and simply move on to the next session.
     ///
     /// Writes go through [`Self::observe_bulk_batch`]/[`Self::observe_bulk`]
-    /// — the same deferred-rollup path a bulk scan uses (issue #132) — in
+    /// â€” the same deferred-rollup path a bulk scan uses (issue #132) â€” in
     /// batches of [`SCAN_WRITE_BATCH_SIZE`], for the same ~160x-vs-per-session-
     /// commit reason `observe_bulk_batch`'s own doc comment measures. That
     /// choice is also this method's crash-safety story, not just its
     /// throughput one: every batch commits as one all-or-nothing transaction
     /// that durably marks `rollups_stale` before returning, so a process
-    /// killed at any point — mid-batch, between batches, or before the
-    /// final [`Self::rebuild_rollups_if_stale`] call below ever runs — is
+    /// killed at any point â€” mid-batch, between batches, or before the
+    /// final [`Self::rebuild_rollups_if_stale`] call below ever runs â€” is
     /// exactly the interrupted-bulk-scan scenario issue #132's crash-safety
     /// net already exists for: every already-committed batch's sessions are
     /// fully, correctly written; every not-yet-processed session is
@@ -1042,7 +1043,7 @@ impl HistoryStore {
     /// that session is parsed (nothing already committed is undone) and
     /// `RebuildOutcome::cancelled` is set. `on_progress(done, total)` is
     /// called once before the first session and once after every session
-    /// (`done` counting every outcome — reparsed, missing, or failed —
+    /// (`done` counting every outcome â€” reparsed, missing, or failed â€”
     /// alike). `on_session_rewritten` fires once per durably-written
     /// session, so a caller can publish the update to any in-memory
     /// projection the way it already does for a normal scan's writes.
@@ -1051,7 +1052,7 @@ impl HistoryStore {
     /// method rewrites the history store, but a populated scan cache still
     /// holds whatever it cached before the rebuild ran, and the very next
     /// scan trusts any row whose `(size, mtime_ms)` still matches the file
-    /// on disk without re-parsing it — replaying that stale content straight
+    /// on disk without re-parsing it â€” replaying that stale content straight
     /// back into the ledger and undoing the rebuild's entire benefit within
     /// one scan. Every session already gets re-parsed here for the history
     /// store's own sake, so folding the same freshly-collapsed `Session`
@@ -1064,7 +1065,7 @@ impl HistoryStore {
     /// key [`resolve_scan_cache_key_and_stamp`] resolves (the file's
     /// on-disk casing) is not always the key a real scan actually cached
     /// the stale row under (the *configured provider root's* casing, for
-    /// the root portion of the path) — see that function's own doc comment.
+    /// the root portion of the path) â€” see that function's own doc comment.
     /// `None` (scan cache unavailable, or the caller chooses not to touch
     /// it) skips this entirely and reproduces the pre-#174 behavior.
     pub fn rebuild_from_transcripts(
@@ -1081,7 +1082,7 @@ impl HistoryStore {
         }
 
         // One streaming pass builds the worklist and measures "before" at
-        // once, rather than a separate full-corpus pass for each — the same
+        // once, rather than a separate full-corpus pass for each â€” the same
         // O(one-session)-resident discipline `stream_sessions` documents on
         // itself. `items` itself only holds a path/provider/bool triple per
         // session (kilobytes for a real corpus), never session content.
@@ -1101,7 +1102,7 @@ impl HistoryStore {
         let total = items.len();
         let registry = ProviderRegistry::builtin();
         // A fresh generation for this pass's `source_locations.seen_generation`
-        // bookkeeping only (see `observe_one_in_transaction`) — this never
+        // bookkeeping only (see `observe_one_in_transaction`) â€” this never
         // calls `finish_scan`, so nothing about source availability is ever
         // touched or marked missing by a rebuild; only durable content is.
         let generation = self.begin_scan()?;
@@ -1112,7 +1113,7 @@ impl HistoryStore {
         let mut cancelled = false;
         let mut batch: Vec<(PathBuf, Session)> = Vec::with_capacity(SCAN_WRITE_BATCH_SIZE);
         // Issue #174: which normalized paths this pass touched in the scan
-        // cache, and the one key that now correctly represents each —
+        // cache, and the one key that now correctly represents each â€”
         // `sweep_normalized_scan_cache_duplicates` reconciles the whole
         // cache against this once, after the loop, rather than per session.
         let mut scan_cache_touched: HashMap<String, Option<String>> = HashMap::new();
@@ -1218,8 +1219,8 @@ impl HistoryStore {
 
         // Runs regardless of `cancelled`: every batch already committed its
         // facts and durably marked `rollups_stale` (deferred rollups, same
-        // as a bulk scan), so resolving it now — rather than leaving it for
-        // the next app restart's crash-safety check — makes this process's
+        // as a bulk scan), so resolving it now â€” rather than leaving it for
+        // the next app restart's crash-safety check â€” makes this process's
         // own ledger reads consistent immediately.
         self.rebuild_rollups_if_stale()?;
         let after = self.rebuild_evidence()?;
@@ -1236,9 +1237,9 @@ impl HistoryStore {
     }
 
     /// Reclaims freed pages after a rebuild (issue #162). Every write path
-    /// in this module already replaces rather than accumulates content —
+    /// in this module already replaces rather than accumulates content â€”
     /// [`store_snapshot`] deletes a session's superseded snapshot version in
-    /// the same transaction that writes its new one — so re-parsing a
+    /// the same transaction that writes its new one â€” so re-parsing a
     /// duplicate-heavy corpus does shrink what is logically stored. SQLite
     /// itself does not shrink the file for that alone: freed pages go on an
     /// internal free list for reuse by future writes, not back to the
@@ -1250,7 +1251,7 @@ impl HistoryStore {
     /// In WAL mode `VACUUM` itself writes the *entire* rebuilt database
     /// through the WAL rather than in place, so without a checkpoint
     /// afterward the WAL balloons to roughly the database's own size and
-    /// nothing folds it back — issue #167 measured this turning a 3.36 GB
+    /// nothing folds it back â€” issue #167 measured this turning a 3.36 GB
     /// ledger's rebuild into a net +1.4 GB on disk while the UI reported
     /// success. [`checkpoint_after_vacuum`] performs that checkpoint; see
     /// its doc comment for how a blocked checkpoint is handled.
@@ -1310,15 +1311,15 @@ impl HistoryStore {
     }
 
     /// Stores a revision of a materialized session driven by a
-    /// metadata-level change — a local overlay such as a `session_index`
+    /// metadata-level change â€” a local overlay such as a `session_index`
     /// thread name, applied after the transcript has already been observed.
     /// It deliberately does not create or alter source locations.
     ///
     /// **What is written is the whole `Session`, not only metadata.** The
     /// snapshot is `serde_json`-serialized in full into `session_snapshots`,
     /// which includes `first_user_message` and every turn's `user_message`
-    /// and `last_agent_message`. That is deliberate — the text backs
-    /// session-name fallback and search — but the older "metadata-only
+    /// and `last_agent_message`. That is deliberate â€” the text backs
+    /// session-name fallback and search â€” but the older "metadata-only
     /// snapshot" wording described the *trigger* and read as a claim about
     /// the *contents* (issue #38, where the maintainer amended the storage
     /// criterion rather than the behaviour, and flagged this comment as
@@ -1329,7 +1330,7 @@ impl HistoryStore {
     /// transcripts they were parsed from. Derived aggregates, exports,
     /// diagnostics, and anything leaving the device still exclude it. Any
     /// future sync must project a filtered view rather than read these
-    /// snapshots directly — see `docs/adr/0003` and #49.
+    /// snapshots directly â€” see `docs/adr/0003` and #49.
     pub fn update_snapshot(&self, session: &Session) -> Result<StoredSession> {
         let mut connection = self.connection()?;
         let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -1341,7 +1342,7 @@ impl HistoryStore {
 
     /// Batched variant of [`Self::update_snapshot`] (issue #141): every
     /// session in `sessions` is written inside **one** shared transaction
-    /// instead of one transaction per session — the same batching direction
+    /// instead of one transaction per session â€” the same batching direction
     /// [`Self::observe_bulk_batch`] took for the scan's own write path (issue
     /// #132), applied here to the session-index overlay's metadata-only
     /// write path, which #132 never touched.
@@ -1372,7 +1373,7 @@ impl HistoryStore {
         Ok(out)
     }
 
-    /// Targeted write for the session-index overlay — genuinely metadata
+    /// Targeted write for the session-index overlay â€” genuinely metadata
     /// only, unlike [`Self::update_snapshot`], since it touches two columns
     /// and never serializes session content at all (issue
     /// #141 field regression): `updates` is `(durable key, new thread_name)`
@@ -1380,30 +1381,30 @@ impl HistoryStore {
     /// summaries.
     ///
     /// Investigation: [`Self::update_snapshot`]/[`Self::update_snapshot_batch`]
-    /// are the general-purpose metadata-overlay write — they accept a full
+    /// are the general-purpose metadata-overlay write â€” they accept a full
     /// caller-supplied `Session` because a caller's in-memory copy can
     /// legitimately diverge from the ledger's own facts (a failed observe
     /// leaves the caller ahead or behind), so `update_snapshot_in_transaction`
     /// must reload the current durable snapshot a *second* time to detect
     /// that divergence and mark `ledger_dirty` accordingly. The session-index
-    /// overlay never has that problem — it only ever changes `thread_name`
-    /// — but the old call site (`commands::spawn_scan`) still had to go
+    /// overlay never has that problem â€” it only ever changes `thread_name`
+    /// â€” but the old call site (`commands::spawn_scan`) still had to go
     /// through `AppState::full_sessions` first (a ledger read of the full
-    /// content, ~367 sessions × ~1 MB in the field recording that flagged
+    /// content, ~367 sessions Ã— ~1 MB in the field recording that flagged
     /// this) purely to hand a complete `Session` back to the generic write
     /// path, which then read the same content again internally for the
     /// divergence check it does not need here.
     ///
     /// This function reads the current durable snapshot exactly once (there
     /// is no way to avoid that read at all: `session_json` is the *only*
-    /// place `thread_name` is durably stored — there is no separate metadata
+    /// place `thread_name` is durably stored â€” there is no separate metadata
     /// column, so any write, however small the change, must read-and-rewrite
     /// the full blob; that part is schema-inherent, not something this
     /// change can eliminate), patches `thread_name` on that copy, and writes
     /// it straight back. Because the content this writes back is exactly
     /// what the ledger already had except for the one field, it cannot
     /// diverge from the ledger's own fact tables the way a caller-supplied
-    /// `Session` could — so the divergence check and its `ledger_dirty`
+    /// `Session` could â€” so the divergence check and its `ledger_dirty`
     /// marking do not apply and are skipped entirely. Net effect versus the
     /// old path: one read and one write per changed session, not three reads
     /// and one write, and zero full session content ever crosses into
@@ -1570,7 +1571,7 @@ impl HistoryStore {
     /// in `apply_project_identity` could not observe (for example, a
     /// directory that became a Git repository after its sessions were first
     /// recorded). Mirrors `resolve_working_directories`' explicit
-    /// `refresh()` — this app never re-probes the filesystem automatically
+    /// `refresh()` â€” this app never re-probes the filesystem automatically
     /// on every observation, only on request. Returns the number of durable
     /// sessions re-resolved.
     pub fn refresh_project_identities(&self) -> Result<usize> {
@@ -1583,8 +1584,8 @@ impl HistoryStore {
     }
 
     /// Window-scoped rollups computed from the normalized ledger (#107).
-    /// Whole hour buckets are served from the `rollup_*` tables — a few rows
-    /// per session, not a re-materialization of every event — and only the
+    /// Whole hour buckets are served from the `rollup_*` tables â€” a few rows
+    /// per session, not a re-materialization of every event â€” and only the
     /// (at most two) sub-hour edges of each window fall back to exact event
     /// reads. The three non-additive `ToolMetrics` fields are never summed
     /// across buckets: they are always derived, via the same
@@ -1597,7 +1598,7 @@ impl HistoryStore {
     /// contract).
     /// Every durable session key, cheaply.
     ///
-    /// Keys only, never a snapshot blob — a UI-independent caller (issue
+    /// Keys only, never a snapshot blob â€” a UI-independent caller (issue
     /// #47's CLI/statusline path) needs the key list to drive
     /// [`Self::range_totals_multi`], and materializing sessions to get it
     /// would defeat the point of reading rollups in the first place.
@@ -1622,7 +1623,7 @@ impl HistoryStore {
     /// them would cost exactly what #141 and #168 spent this year removing.
     ///
     /// The axis is when Odometer last *observed* the session, not when the
-    /// work happened — a re-observed year-old transcript has a recent
+    /// work happened â€” a re-observed year-old transcript has a recent
     /// `last_seen_at_ms`. That is the right axis for quota anyway: a session
     /// Odometer has not seen in a fortnight cannot hold an observation
     /// relevant to a window measured in hours or days, and the quota code
@@ -1630,16 +1631,16 @@ impl HistoryStore {
     /// Groups of sessions that look like the same underlying run recorded by
     /// more than one tool (issue #40).
     ///
-    /// Two sessions match when they share a `first_event_fingerprint` — a
+    /// Two sessions match when they share a `first_event_fingerprint` â€” a
     /// content hash over the start time, first turn id, and the first usage
-    /// event's model and token counts — but were stored under *different*
+    /// event's model and token counts â€” but were stored under *different*
     /// providers. Within one provider a shared fingerprint is the existing
     /// collision case, already flagged by `collision` and handled by
     /// `refresh_collision_flags`; across providers it is the mirroring case,
     /// where the same work would otherwise be counted twice.
     ///
     /// Reports only. Deciding which copy is authoritative changes totals and
-    /// is a separate decision from noticing the duplication — and a wrong
+    /// is a separate decision from noticing the duplication â€” and a wrong
     /// automatic choice silently deletes usage from the accounting, which is
     /// worse than the double count it set out to fix.
     ///
@@ -1693,7 +1694,7 @@ impl HistoryStore {
     /// heatmap).
     ///
     /// A pure SQL aggregate over `rollup_token_totals`, whose `hour_bucket`
-    /// column is exactly this grouping — the rollups were already keyed by
+    /// column is exactly this grouping â€” the rollups were already keyed by
     /// hour, so a heatmap needs no new storage and no session content. One
     /// scan of a rollup table, not of the corpus.
     ///
@@ -2324,6 +2325,7 @@ impl HistoryStore {
                                     .unwrap_or_default(),
                                 kind: tool_kind_from_str(&row.get::<_, String>(2)?),
                                 name: String::new(),
+                                namespace: None,
                                 providers: Vec::new(),
                                 effective_tools: Vec::new(),
                                 target: row.get(5)?,
@@ -2465,8 +2467,8 @@ impl HistoryStore {
     /// recording found #139's fix changed what stayed *resident* after
     /// hydration but not what got *allocated* during it: the pre-#139-shape
     /// intermediate `Vec<StoredSession>` this function used to build still
-    /// peaked at O(corpus) — every session's full content, deserialized,
-    /// live at once — before a caller could drop any of it; on a 2+ GB real
+    /// peaked at O(corpus) â€” every session's full content, deserialized,
+    /// live at once â€” before a caller could drop any of it; on a 2+ GB real
     /// corpus that single peak is enough that Windows never gives the
     /// working set back). `on_session` is called once per session, in the
     /// same `last_seen_at_ms DESC, session_key` order [`Self::load_sessions`]
@@ -2481,7 +2483,7 @@ impl HistoryStore {
     /// at once does not reproduce the problem above. The snapshot walk is a
     /// single `LEFT JOIN` query ordered the same way the old two-query
     /// (keys, then snapshots-by-key) shape produced, so a `durable_sessions`
-    /// row with no matching current snapshot — an invariant violation — is
+    /// row with no matching current snapshot â€” an invariant violation â€” is
     /// still a loud per-key error instead of a silently skipped row.
     pub fn stream_sessions(
         &self,
@@ -2580,11 +2582,11 @@ impl HistoryStore {
         Ok(stats)
     }
 
-    /// Collects [`Self::stream_sessions`] into a `Vec<StoredSession>` —
+    /// Collects [`Self::stream_sessions`] into a `Vec<StoredSession>` â€”
     /// reintroducing the O(corpus) peak allocation `stream_sessions` exists
     /// to avoid. Kept only for tests that need to inspect every archived
     /// session's content at once (golden-ledger equality, structural
-    /// invariants); production code must not add a new caller of this —
+    /// invariants); production code must not add a new caller of this â€”
     /// [`AppState::hydrate_history`] uses `stream_sessions` directly for
     /// exactly this reason.
     #[cfg(test)]
@@ -2656,7 +2658,7 @@ impl HistoryStore {
 
     /// Batched variant of [`Self::load_one`] (issue #139): opens one reader
     /// connection and reuses it across every key, instead of one connection
-    /// per key — the same reasoning [`Self::range_totals_multi`] already
+    /// per key â€” the same reasoning [`Self::range_totals_multi`] already
     /// established for a multi-key read path. Best-effort per key: a key
     /// with no current row (for example a concurrent removal) is skipped
     /// with a warning rather than failing the whole batch, mirroring
@@ -2811,8 +2813,8 @@ fn sentinel_to_option(value: &str) -> Option<String> {
 /// One `[from, to]` window decomposed into a whole-hour range servable
 /// entirely from rollups, plus the (at most two) millisecond sub-ranges at
 /// its ends that still need exact per-event reads. A window that does not
-/// fully contain any hour bucket — a genuinely sub-hour query, or one that
-/// lands entirely between two hour starts — has no rollup-coverable range at
+/// fully contain any hour bucket â€” a genuinely sub-hour query, or one that
+/// lands entirely between two hour starts â€” has no rollup-coverable range at
 /// all; its whole span becomes the sole edge.
 struct WindowPlan {
     full_buckets: Option<(i64, i64)>,
@@ -2919,7 +2921,7 @@ fn interval_params(key: &str, ranges: &[(i64, i64)]) -> Vec<Box<dyn rusqlite::To
 /// the batch's complete-hour windows; `edge_tokens`/`edge_tools`
 /// hold the pooled edge events for every window in the batch, so a row that
 /// belongs to a *different* window's edge but happens to fall inside *this*
-/// window's full-bucket range is excluded — it is already counted via that
+/// window's full-bucket range is excluded â€” it is already counted via that
 /// bucket's rollup row.
 #[allow(clippy::too_many_arguments)]
 fn compute_range_totals(
@@ -3072,8 +3074,8 @@ fn compute_range_totals(
     // whole-bucket rollup rows plus sub-hour edge facts, merged with the
     // same rollup/edge split every other dimension in this function uses.
     // `ToolDimensionMetrics`'s four counters are plain per-call sums with no
-    // chain-derived field (see its doc comment), so — unlike
-    // `mutation_targets`/`one_shot_mutations`/`retry_count` above — summing
+    // chain-derived field (see its doc comment), so â€” unlike
+    // `mutation_targets`/`one_shot_mutations`/`retry_count` above â€” summing
     // rollup rows directly is always correct; there is nothing to
     // reconstruct from a merged chain map.
     let mut tool_dimensions: BTreeMap<String, BTreeMap<String, ToolDimensionMetrics>> =
@@ -3164,7 +3166,7 @@ fn table_has_column(connection: &Transaction<'_>, table: &str, column: &str) -> 
 /// One step of the migration chain reported through `open_with_progress`'s
 /// callback (#116), so a caller can drive a "preparing history" UI and
 /// per-step performance instrumentation the same way `scanner::scan_all`
-/// drives `scan-progress` — without `HistoryStore` knowing whether a
+/// drives `scan-progress` â€” without `HistoryStore` knowing whether a
 /// listener, a performance recorder, both, or neither is attached.
 ///
 /// A step reports itself twice: once with `elapsed_ms: None` right before it
@@ -3595,7 +3597,7 @@ fn migrate(
         connection.query_row("PRAGMA user_version", [], |row| row.get(0))?;
     if version_before_rollups == 3 {
         // Adds the #107 hour-bucket rollups. Populated once here directly
-        // from the existing normalized fact tables via SQL aggregation —
+        // from the existing normalized fact tables via SQL aggregation â€”
         // never by re-parsing transcripts or re-materializing full Session
         // snapshots. `timestamp_ms / HOUR_MS` matches the Rust `hour_bucket`
         // helper the write path and read path both use, and `COALESCE(...,
@@ -3678,7 +3680,7 @@ fn migrate(
         // fresh in this same call (`ROLLUP_SCHEMA_SQL` declares it), but a
         // real pre-#42 database that was already sitting at version 4 does
         // not have it on either table, and re-running `ALTER TABLE ADD
-        // COLUMN` on a column that already exists is a hard SQLite error —
+        // COLUMN` on a column that already exists is a hard SQLite error â€”
         // an inferred-from-path guard would be correct for every real
         // upgrade sequence but wrong the moment a database's tables don't
         // precisely match what that inference assumes.
@@ -3723,7 +3725,7 @@ fn migrate(
         // `durable_token_events` already held real cache-creation data that
         // an earlier, narrower backfill pass could not have copied forward
         // (that column did not exist on either table at that point in the
-        // migration sequence) — a `rollup_token_totals` row must not
+        // migration sequence) â€” a `rollup_token_totals` row must not
         // silently keep serving a stale 0 in that case.
         transaction.execute_batch(
             "UPDATE rollup_token_totals
@@ -3802,7 +3804,7 @@ fn migrate(
         // Backfill every existing session's project identity. Unlike the
         // token/tool dimension backfills above, the source data
         // (`working_directory`) exists only inside each session's snapshot
-        // JSON, not in a normalized per-event fact table — there is no SQL
+        // JSON, not in a normalized per-event fact table â€” there is no SQL
         // `GROUP BY` that could compute it. This streams one session
         // snapshot at a time (mirroring the v1->v2 tool/finding-facts
         // backfill earlier in this function), so at most one snapshot blob
@@ -3850,7 +3852,7 @@ fn migrate(
         // dimensions to land on the durable ledger: a per-call `origin`
         // (core/mcp/provider) fact column plus four plain, additive
         // `rollup_tool_metrics` counters at the *existing*
-        // `(session_key, hour_bucket, model)` grain — this backfill does not
+        // `(session_key, hour_bucket, model)` grain â€” this backfill does not
         // change rollup cardinality. Guarded by `table_has_column` rather
         // than inferred from *how* this migrate() call reached version 6,
         // for the same reason the v4->v5 cache-creation step is: a fresh
@@ -3892,8 +3894,8 @@ fn migrate(
         // Rust. `durable_tool_events.origin` is 'unknown' for every row that
         // predates this migration (the `ALTER TABLE ... DEFAULT 'unknown'`
         // above), so this backfill is a no-op that sets
-        // `unknown_origin_calls = calls` for genuinely historical data —
-        // never a fabricated 0 — while still correctly reconciling any
+        // `unknown_origin_calls = calls` for genuinely historical data â€”
+        // never a fabricated 0 â€” while still correctly reconciling any
         // `rollup_tool_metrics` row this same migrate() call already created
         // with real per-origin counts, if a fresh v3->v4 upgrade ran earlier
         // in this call and a fact row already carried a real origin.
@@ -3940,7 +3942,7 @@ fn migrate(
         // (`DIMENSION_SCHEMA_SQL`) rather than `rollup_tool_metrics`
         // columns: unlike tool-origin's closed four-value set, these label
         // sets are unbounded or open-ended (see the constant's doc
-        // comment). Both tables are brand new — `DIMENSION_SCHEMA_SQL` uses
+        // comment). Both tables are brand new â€” `DIMENSION_SCHEMA_SQL` uses
         // `CREATE TABLE IF NOT EXISTS` throughout, so this is safe whether
         // or not this same migrate() call already created them at `version
         // == 0` (impossible to reach here in that case) or at some earlier
@@ -3959,13 +3961,13 @@ fn migrate(
         // Backfill `durable_tool_dimension_events` from existing session
         // snapshots, one blob at a time (mirrors the v1->v3 fact backfill
         // and the v5->v6 project-identity backfill earlier in this
-        // function) — never materializing every session's snapshot at
+        // function) â€” never materializing every session's snapshot at
         // once. Only the `mcp_server` dimension can recover real historical
         // data this way: `providers` already existed on `ToolObservation`
         // before this migration, but `shell_family`/`language` are new
         // fields that a pre-existing snapshot's JSON simply does not carry
         // (they deserialize to `None` via serde defaults), so no
-        // shell_family/language rows are backfilled for historical data —
+        // shell_family/language rows are backfilled for historical data â€”
         // consistent with "unavailable, not a fabricated zero": those two
         // dimensions repopulate from real data the next time each session
         // is reparsed, exactly like the v6->v7 tool-origin backfill's
@@ -3995,7 +3997,7 @@ fn migrate(
             }
         }
         // Second pass: one SQL aggregate over the fact rows just written,
-        // never re-touching a Session or snapshot — the same shape the
+        // never re-touching a Session or snapshot â€” the same shape the
         // v3->v4 rollup backfill uses.
         transaction.execute_batch(
             "INSERT INTO rollup_tool_dimensions(
@@ -4031,8 +4033,8 @@ fn migrate(
         // so SQLite builds a temporary B-tree to satisfy the ORDER BY. This
         // connection never sets `PRAGMA temp_store` (unlike scan_cache.rs's
         // connection, which does), so the sorter spills to disk-backed temp
-        // pages, and — confirmed by varying `cache_size` alone, holding
-        // payload constant — peak private memory scales with spilled PMA
+        // pages, and â€” confirmed by varying `cache_size` alone, holding
+        // payload constant â€” peak private memory scales with spilled PMA
         // count, not with `session_json` bytes: 2,952 MB measured against
         // the real 3.5 GB / 4,826-session corpus this issue measured
         // against, versus 36 MB with the ORDER BY removed entirely. This
@@ -4040,7 +4042,7 @@ fn migrate(
         // index instead of a temp B-tree. Verified by
         // `stream_sessions_query_plan_has_no_temp_btree_for_order_by`, which
         // asserts this from `EXPLAIN QUERY PLAN`'s actual output rather than
-        // trusting the index's mere existence — an index that exists but is
+        // trusting the index's mere existence â€” an index that exists but is
         // not chosen by the planner is the real failure mode here, and it
         // looks identical to success from the outside. Row order is
         // unaffected: `stream_sessions_row_order_is_unchanged_by_the_index`
@@ -4048,9 +4050,9 @@ fn migrate(
         // index present or absent, including under `last_seen_at_ms` ties.
         //
         // `CREATE INDEX IF NOT EXISTS` on an existing multi-GB
-        // `durable_sessions` table is not instantaneous — see this PR's
+        // `durable_sessions` table is not instantaneous â€” see this PR's
         // description for the measured one-time cost against a
-        // realistically-sized corpus — but it runs exactly once, on the
+        // realistically-sized corpus â€” but it runs exactly once, on the
         // startup path, the same as every other migration step in this
         // function.
         //
@@ -4090,7 +4092,7 @@ fn migrate(
         //
         // The session-index overlay changes one short string per session,
         // but `thread_name` was durably stored *only* inside the snapshot
-        // blob — so applying it meant reading a whole session out of the
+        // blob â€” so applying it meant reading a whole session out of the
         // ledger, deserializing it, patching one field, re-serializing, and
         // writing a fresh snapshot row. At field scale that is roughly 400
         // sessions x ~300 KB read plus the same again written, to change 400
@@ -4099,7 +4101,7 @@ fn migrate(
         //
         // Two columns rather than one, because a nullable column alone
         // cannot distinguish "no overlay recorded" from "the overlay says
-        // this session has no name" — the session index legitimately
+        // this session has no name" â€” the session index legitimately
         // produces both, and collapsing them would silently resurrect a
         // deleted name.
         //
@@ -4364,7 +4366,7 @@ const BACKFILL_PROJECT_IDENTITY_KEYS_SQL: &str = "SELECT session_key FROM durabl
 
 /// Per-session snapshot fetch used by the same backfill's loop body below:
 /// scoped to exactly one session per query (`WHERE d.session_key = ?1`), so
-/// at most one snapshot blob is resident at a time — never every session's
+/// at most one snapshot blob is resident at a time â€” never every session's
 /// `session_json` collected into memory at once.
 const BACKFILL_PROJECT_IDENTITY_SNAPSHOT_SQL: &str = "SELECT s.session_json
                  FROM durable_sessions d JOIN session_snapshots s
@@ -4384,7 +4386,7 @@ const BACKFILL_PROJECT_IDENTITY_SNAPSHOT_SQL: &str = "SELECT s.session_json
 /// - It never materializes every session's snapshot blob at once. Only the
 ///   (short) session keys are collected up front; each iteration then fetches
 ///   *one* snapshot with a targeted single-row query. That query's cursor is
-///   fully closed by the time the following `UPDATE durable_sessions` runs —
+///   fully closed by the time the following `UPDATE durable_sessions` runs â€”
 ///   necessary because SQLite does not support writing to a table through an
 ///   open `SELECT` cursor spanning that same table on one connection, which
 ///   is exactly what running the `UPDATE` under the original all-rows cursor
@@ -4393,7 +4395,7 @@ const BACKFILL_PROJECT_IDENTITY_SNAPSHOT_SQL: &str = "SELECT s.session_json
 /// - It never probes the filesystem/Git once per session. Repository and
 ///   workspace-marker discovery (`resolve_directory`) depends only on the
 ///   working directory, so it is resolved at most once per *distinct*
-///   directory string and reused for every session sharing one — the same
+///   directory string and reused for every session sharing one â€” the same
 ///   ~30x reduction `commands::resolve_working_directories` already relies
 ///   on (124 distinct directories against 4,083 sessions on a real corpus).
 ///   A session with no working directory never reaches the cache at all.
@@ -4467,7 +4469,7 @@ fn backfill_project_identities(
 /// miss for its exact working-directory string. Split out from
 /// `backfill_project_identities` so the "at most one probe per distinct
 /// directory" guarantee is directly testable with a counting stand-in for
-/// `resolve_directory` instead of real repositories on disk — see
+/// `resolve_directory` instead of real repositories on disk â€” see
 /// `resolving_many_sessions_probes_each_distinct_directory_at_most_once`.
 fn resolve_with_directory_cache<F>(
     working_directory: Option<&str>,
@@ -4549,12 +4551,12 @@ const ROLLUP_SCHEMA_SQL: &str = "
 ";
 
 /// Issue #44 open-set dimensions (MCP server identity, shell command
-/// family, language) — a per-call fact table plus its hour-bucket rollup,
+/// family, language) â€” a per-call fact table plus its hour-bucket rollup,
 /// keyed by an open-ended `(dimension_kind, dimension_value)` pair rather
 /// than flat `rollup_tool_metrics` columns, because these label sets are
 /// unbounded (arbitrary MCP server names) or open-ended and growing (shell
 /// families, languages), unlike the closed four-value tool-origin
-/// dimension. A session that uses none of these contributes zero rows —
+/// dimension. A session that uses none of these contributes zero rows â€”
 /// this does not multiply `rollup_tool_metrics`'s grain. Shared by the
 /// fresh-database path (`version == 0`) and the v7->v8 migration step, so
 /// the two can never drift, mirroring `ROLLUP_SCHEMA_SQL` immediately above.
@@ -4595,7 +4597,7 @@ const DIMENSION_SCHEMA_SQL: &str = "
 ///
 /// The previous durable value is reused whenever `working_directory` is
 /// unchanged, so a filesystem/git probe does not run on every token-event
-/// append for an already-classified session — only on first observation and
+/// append for an already-classified session â€” only on first observation and
 /// after a genuine working-directory change (a resumed session recorded
 /// under a different `cwd`, for example).
 fn apply_project_identity(
@@ -4686,7 +4688,10 @@ fn reconcile_session(
             && incoming.tokens_history.len() >= stored.tokens_history.len()
             && provisional_metadata_matches(incoming, &stored)
             && source_histories_match(incoming, &stored, format_version);
-        if gaining_first_turn {
+        let proved_response_upgrade = incoming.codex_usage_lineage.is_some()
+            && format_version < CODEX_RESPONSE_SNAPSHOT_FORMAT
+            && checkpoint_upgrade_covers_snapshot(incoming, &stored, format_version);
+        if gaining_first_turn || proved_response_upgrade {
             transaction.execute(
                 "UPDATE durable_sessions SET first_event_fingerprint = ?2, last_seen_at_ms = ?3 WHERE session_key = ?1",
                 params![key, fingerprint, now],
@@ -4703,7 +4708,10 @@ fn reconcile_session(
         // replacement/truncation has no such binding.
         let incoming_artifact = source_artifact_key(transaction, identity, incoming, &key)?;
         let lacks_first_turn = !stored.turns.is_empty() && incoming.turns.is_empty();
-        if (lacks_first_turn || !fingerprint_is_final)
+        if (lacks_first_turn
+            || !fingerprint_is_final
+            || (format_version == CODEX_RESPONSE_SNAPSHOT_FORMAT
+                && incoming.codex_usage_lineage.is_none()))
             && !stored.tokens_history.is_empty()
             && !incoming.tokens_history.is_empty()
             && incoming.tokens_history.len() <= stored.tokens_history.len()
@@ -4803,10 +4811,10 @@ fn reconcile_session(
                 let stored: Session = serde_json::from_slice(&raw).with_context(|| {
                     format!("corrupt provisional durable session snapshot for {key}")
                 })?;
-                let incoming_count = if format == 1 {
-                    legacy_token_events(incoming).count()
-                } else {
-                    incoming.tokens_history.len()
+                let incoming_count = match format {
+                    1 => legacy_token_events(incoming).count(),
+                    SNAPSHOT_FORMAT_VERSION => checkpoint_token_events(incoming).len(),
+                    _ => incoming.tokens_history.len(),
                 };
                 (provisional_metadata_matches(incoming, &stored)
                     && stored.tokens_history.len() <= incoming_count
@@ -4859,11 +4867,129 @@ fn reconcile_session(
     Ok(key)
 }
 
+/// Gemini's recorder appends full revisions of a message. A change in its
+/// projected events can therefore be an append of the same source, even
+/// though it is not an append of those events.
+fn match_gemini_observation(
+    transaction: &Transaction<'_>,
+    source_path: &Path,
+    path_key: &str,
+    identity: &str,
+    fingerprint: &str,
+    incoming: &Session,
+) -> Result<Option<(String, SnapshotPolicy)>> {
+    let Some(source) = &incoming.gemini_source else {
+        return Ok(None);
+    };
+    let mut statement = transaction.prepare(
+        "SELECT d.session_key, s.session_json, d.first_event_fingerprint, l.artifact_key
+         FROM durable_sessions d
+         JOIN session_snapshots s ON s.session_key=d.session_key AND s.version=d.current_snapshot_version
+         LEFT JOIN source_locations l ON l.session_key=d.session_key AND l.path=?2
+         WHERE d.identity_key=?1
+         ORDER BY l.path IS NOT NULL DESC",
+    )?;
+    let mut rows = statement.query(params![identity, path_key])?;
+    let mut matched = None;
+    while let Some(row) = rows.next()? {
+        let key: String = row.get(0)?;
+        let raw: Vec<u8> = row.get(1)?;
+        let current_fingerprint: String = row.get(2)?;
+        let bound_artifact: Option<String> = row.get(3)?;
+        let current: Session = serde_json::from_slice(&raw)
+            .with_context(|| format!("corrupt Gemini snapshot for {key}"))?;
+        if !provisional_metadata_matches(incoming, &current) {
+            continue;
+        }
+        let compatible = histories_share_lineage(&incoming.tokens_history, &current.tokens_history);
+        // Compatible projections with the same fingerprint use ordinary
+        // reconciliation, unless the strict source ordering can change which
+        // snapshot is kept (for example, an older copy with the same time).
+        if compatible
+            && fingerprint == current_fingerprint
+            && incoming.tokens_history.len() > current.tokens_history.len()
+        {
+            continue;
+        }
+        let policy = match &current.gemini_source {
+            Some(prior) if source.bytes > prior.bytes => {
+                if compatible
+                    && fingerprint == current_fingerprint
+                    && incoming.tokens_history.len() >= current.tokens_history.len()
+                {
+                    continue;
+                }
+                if !crate::gemini_parser::proves_append(source_path, prior, source)? {
+                    continue;
+                }
+                if compatible && incoming.tokens_history.len() >= current.tokens_history.len() {
+                    SnapshotPolicy::Source
+                } else {
+                    SnapshotPolicy::GeminiRevision
+                }
+            }
+            Some(prior) if source.bytes < prior.bytes => {
+                let known_artifact = match bound_artifact.as_deref() {
+                    Some(artifact) => {
+                        source_artifact_key(transaction, identity, incoming, &key)? == artifact
+                    }
+                    None => false,
+                };
+                let proven_prefix = || {
+                    crate::gemini_parser::proves_append(
+                        Path::new(&current.file_path),
+                        source,
+                        prior,
+                    )
+                    .unwrap_or(false)
+                };
+                if !known_artifact && !proven_prefix() {
+                    continue;
+                }
+                SnapshotPolicy::GeminiStale
+            }
+            None if bound_artifact.is_some() && incoming.last_event_at >= current.last_event_at => {
+                if compatible
+                    && incoming.tokens_history.len() >= current.tokens_history.len()
+                    && fingerprint == current_fingerprint
+                {
+                    continue;
+                }
+                let Some(legacy) =
+                    crate::gemini_parser::verified_legacy_history(source_path, source)?
+                else {
+                    continue;
+                };
+                if legacy.len() < current.tokens_history.len()
+                    || !histories_share_lineage(&legacy, &current.tokens_history)
+                {
+                    continue;
+                }
+                SnapshotPolicy::GeminiRevision
+            }
+            _ => continue,
+        };
+        if bound_artifact.is_some() {
+            return Ok(Some((key, policy)));
+        }
+        if matched.is_some() {
+            // A shared prefix cannot distinguish two diverging copies.
+            return Ok(None);
+        }
+        matched = Some((key, policy));
+    }
+    Ok(matched)
+}
+
 #[derive(Clone, Copy)]
 enum SnapshotPolicy {
     /// Transcript observations must never replace a more complete/newer
     /// materialized snapshot from a different copy of the same lineage.
     Source,
+    /// A verified Gemini source append can revise existing token events.
+    GeminiRevision,
+    /// An older observation of this Gemini source updates availability only.
+    GeminiStale,
     /// Local overlays intentionally change display metadata without a source
     /// scan and must remain writable even when their token history is older.
     MetadataOverlay,
@@ -4871,24 +4997,24 @@ enum SnapshotPolicy {
 
 /// Resolves the exact `(key, size, mtime_ms)` a fresh directory scan would
 /// compute for `path` *if the configured root's own casing matches the
-/// disk's* — the common case — for [`record_scan_cache_refresh`] to key a
+/// disk's* â€” the common case â€” for [`record_scan_cache_refresh`] to key a
 /// scan-cache write with during [`HistoryStore::rebuild_from_transcripts`]
 /// (issue #174).
 ///
 /// This canonicalizes rather than using `path` as given because every path
 /// a rebuild sees came back out of this store, where it was already folded
-/// through [`source_path_key`] — lowercased on Windows, `/`-separated —
+/// through [`source_path_key`] â€” lowercased on Windows, `/`-separated â€”
 /// while `scanner::scan_all` keys the cache with the raw, case-preserved
 /// path `WalkDir` discovers. `std::fs::canonicalize` resolves a path to its
 /// on-disk stored casing (confirmed empirically: a deliberately lowercased
 /// input round-trips to the real mixed-case name), so re-deriving the key
-/// this way recovers the same string `scanner::scan_all` would have used —
+/// this way recovers the same string `scanner::scan_all` would have used â€”
 /// *provided* the configured provider root itself is already spelled the
 /// way the disk spells it. When it is not (a root typed as `C:\users\...`
 /// over a disk that reports `C:\Users\...`), `WalkDir` still keys its cache
 /// rows with the root's own casing, not the disk's, so this function's
 /// canonical answer and the *actual* stale row's key can differ in that
-/// root segment specifically — see [`sweep_normalized_scan_cache_duplicates`],
+/// root segment specifically â€” see [`sweep_normalized_scan_cache_duplicates`],
 /// which exists to catch exactly that gap; this function alone is not
 /// sufficient to guarantee the stale row is reached. Returns `None` when
 /// the path cannot be resolved on disk right now (a race with deletion) or
@@ -4900,13 +5026,13 @@ fn resolve_scan_cache_key_and_stamp(path: &Path) -> Option<(String, u64, u64)> {
     Some((canonical.to_string_lossy().into_owned(), size, mtime_ms))
 }
 
-/// Writes `session` — the collapsed snapshot this rebuild pass just
-/// produced from `path` — into the scan cache under the best key this pass
+/// Writes `session` â€” the collapsed snapshot this rebuild pass just
+/// produced from `path` â€” into the scan cache under the best key this pass
 /// can resolve for it (issue #174), and records the outcome in `touched`
 /// for [`sweep_normalized_scan_cache_duplicates`] to reconcile afterward.
 ///
 /// `touched` maps `path`'s [`source_path_key`]-normalized form (case-folded
-/// on Windows, `/`-separated — the same normalization every path already
+/// on Windows, `/`-separated â€” the same normalization every path already
 /// went through once on its way out of this store) to `Some(key)` when a
 /// fresh write actually landed under `key`, or `None` when it could not
 /// (the key/stat could not be resolved right now). Nothing is deleted here
@@ -4942,7 +5068,7 @@ fn record_scan_cache_refresh(
 /// (issue #174): nothing here is valid to write, so [`touched`] gets `None`
 /// for its normalized form, meaning [`sweep_normalized_scan_cache_duplicates`]
 /// will delete every scan-cache row for this logical path regardless of
-/// casing — there is nothing this pass produced that a later scan could
+/// casing â€” there is nothing this pass produced that a later scan could
 /// safely reuse. The history store's own stored snapshot is untouched by
 /// this, exactly as documented on [`HistoryStore::rebuild_from_transcripts`]
 /// itself; this only concerns the scan cache.
@@ -4953,33 +5079,33 @@ fn record_scan_cache_invalidation(path: &Path, touched: &mut HashMap<String, Opt
 /// After a rebuild pass writes or declines to write each session's
 /// scan-cache entry under its own best-resolved key, sweeps the *entire*
 /// cache once for any row naming the same logical path under different
-/// casing — the gap [`resolve_scan_cache_key_and_stamp`]'s own doc comment
+/// casing â€” the gap [`resolve_scan_cache_key_and_stamp`]'s own doc comment
 /// flags: `scanner::scan_all` keys new writes off `WalkDir`'s raw path,
 /// which carries the *configured provider root's* casing for the root
 /// portion, not necessarily the disk's, so a root typed differently than
 /// the disk stores it produces a stale row this pass's own canonical-keyed
 /// write never touches. Left alone, that row is exactly the staleness this
 /// rebuild exists to remove: untouched, it sits ready to be served as a
-/// stale hit by the next scan and issue #174 reproduces in full — with this
+/// stale hit by the next scan and issue #174 reproduces in full â€” with this
 /// fix present and its own test green, and nothing to show it.
 ///
 /// `touched` (built by [`record_scan_cache_refresh`]/
 /// [`record_scan_cache_invalidation`]) maps each rebuilt session's
-/// normalized path to the one key that now correctly represents it —
+/// normalized path to the one key that now correctly represents it â€”
 /// `Some(key)` when this pass wrote fresh content there, `None` when it
 /// could not (declined/failed re-parse, or an unresolvable key/stat). A
 /// cache row survives this sweep only when its own literal key equals that
-/// `Some` value; every other row sharing the normalized path is deleted —
+/// `Some` value; every other row sharing the normalized path is deleted â€”
 /// including, for a `None` entry, one that happens to already carry
 /// "correct" casing, since this pass produced nothing valid to keep for
 /// that session. A deleted row costs its one session a cold re-parse on the
 /// next scan, not the silent, full-corpus staleness a surviving duplicate
 /// would.
 ///
-/// One `SELECT path FROM sessions` plus an in-memory pass — not a query per
+/// One `SELECT path FROM sessions` plus an in-memory pass â€” not a query per
 /// session: `scan_cache.rs`'s `sessions.path` has no expression index a
 /// normalized lookup could use, and probing it per session would make this
-/// pass cost O(cache size × sessions rebuilt) instead of the O(cache size)
+/// pass cost O(cache size Ã— sessions rebuilt) instead of the O(cache size)
 /// this pays once, at the end of the whole rebuild.
 fn sweep_normalized_scan_cache_duplicates(
     cache: &ScanCache,
@@ -5001,14 +5127,14 @@ fn sweep_normalized_scan_cache_duplicates(
 
 /// Durably writes one accumulated re-parse batch for
 /// [`HistoryStore::rebuild_from_transcripts`] and clears it, via
-/// [`HistoryStore::observe_bulk_batch`] — one shared transaction per batch,
+/// [`HistoryStore::observe_bulk_batch`] â€” one shared transaction per batch,
 /// per [`SCAN_WRITE_BATCH_SIZE`]'s own rationale. On the batch transaction's
 /// own failure (as opposed to any individual session's content, already
 /// validated by a successful parse before it was queued here), falls back to
 /// [`HistoryStore::observe_bulk`] one session at a time, exactly the retry
 /// [`HistoryStore::observe_bulk_batch`]'s doc comment prescribes and
 /// `store::AppState::reconcile_scanned_batch_if_current` already performs
-/// for a normal scan's batches — so one session this pass cannot persist
+/// for a normal scan's batches â€” so one session this pass cannot persist
 /// does not cost the whole batch.
 fn flush_rebuild_batch(
     store: &HistoryStore,
@@ -5059,7 +5185,7 @@ fn flush_rebuild_batch(
 
 /// Core per-session write, extracted so both [`HistoryStore::observe_internal`]
 /// (one session, its own transaction) and [`HistoryStore::observe_bulk_batch`]
-/// (many sessions, one shared transaction) run identical logic — the only
+/// (many sessions, one shared transaction) run identical logic â€” the only
 /// difference between a session written singly and one written as part of a
 /// batch is where the surrounding `BEGIN`/`COMMIT` falls. Returns
 /// `(key, displaced_key, rollups_deferred)`; `displaced_key` is already
@@ -5076,7 +5202,10 @@ fn observe_one_in_transaction(
     let path = source_path_key(source_path);
     let identity = provider_identity(session)?;
     let fingerprint = first_event_fingerprint(session);
-    let fingerprint_is_final = legacy_token_events(session).next().is_some();
+    let fingerprint_is_final = match &session.gemini_source {
+        Some(source) => source.first_legacy_event.is_some() || !session.tokens_history.is_empty(),
+        None => legacy_token_events(session).next().is_some(),
+    };
     let now = now_ms();
     if lifecycle::is_excluded(transaction, session)? {
         return Err(PurgedSource.into());
@@ -5089,15 +5218,46 @@ fn observe_one_in_transaction(
             |row| row.get(0),
         )
         .optional()?;
-    let key = reconcile_session(
+    let (key, snapshot_policy) = match match_gemini_observation(
         transaction,
+        source_path,
         &path,
         &identity,
         &fingerprint,
-        fingerprint_is_final,
         session,
-        now,
-    )?;
+    )? {
+        Some((key, policy)) => {
+            if matches!(policy, SnapshotPolicy::GeminiStale) {
+                transaction.execute(
+                    "UPDATE durable_sessions SET last_seen_at_ms=?2 WHERE session_key=?1",
+                    params![key, now],
+                )?;
+            } else {
+                transaction.execute(
+                    "UPDATE durable_sessions SET last_seen_at_ms=?2, first_event_fingerprint=?3,
+                        fingerprint_is_final=?4 WHERE session_key=?1",
+                    params![key, now, fingerprint, fingerprint_is_final as i64],
+                )?;
+                transaction.execute(
+                    "UPDATE source_artifacts SET first_event_fingerprint=?2 WHERE session_key=?1",
+                    params![key, fingerprint],
+                )?;
+            }
+            (key, policy)
+        }
+        None => (
+            reconcile_session(
+                transaction,
+                &path,
+                &identity,
+                &fingerprint,
+                fingerprint_is_final,
+                session,
+                now,
+            )?,
+            SnapshotPolicy::Source,
+        ),
+    };
     let mut archived_session = session.clone();
     archived_session.storage_id = key.clone();
     archived_session.source_availability = SourceAvailability::Present;
@@ -5147,7 +5307,7 @@ fn observe_one_in_transaction(
         &raw_snapshot,
         &snapshot_hash,
         now,
-        SnapshotPolicy::Source,
+        snapshot_policy,
     )?;
     if facts_changed {
         store_token_events(
@@ -5182,7 +5342,7 @@ fn observe_one_in_transaction(
 
 /// Core per-session write shared by [`HistoryStore::update_snapshot`] (one
 /// session, its own transaction) and [`HistoryStore::update_snapshot_batch`]
-/// (many sessions, one shared transaction) — mirrors how
+/// (many sessions, one shared transaction) â€” mirrors how
 /// [`observe_one_in_transaction`] is shared between `observe`/`observe_bulk`
 /// and `observe_bulk_batch`. Returns the durable storage key so the caller
 /// can reload it with `load_one` once the surrounding transaction has
@@ -5212,7 +5372,7 @@ fn update_snapshot_in_transaction(
     // A metadata overlay may legitimately carry history that differs from
     // the durable snapshot (its caller's in-memory copy can be ahead when
     // an observe failed, or behind by design). Fact tables are only ever
-    // written by the observe path's monotonic flow — an overlay that
+    // written by the observe path's monotonic flow â€” an overlay that
     // advances the snapshot past the facts marks the session dirty so
     // aggregation computes it from memory, durably, until the next
     // successful observe realigns everything and clears the flag.
@@ -5257,7 +5417,7 @@ fn update_snapshot_in_transaction(
 
 /// Core per-session write for [`HistoryStore::overlay_thread_names`]. Reads
 /// the current durable snapshot exactly once, patches only `thread_name` on
-/// that copy, and writes it straight back — see `overlay_thread_names`'s doc
+/// that copy, and writes it straight back â€” see `overlay_thread_names`'s doc
 /// comment for why this can skip both the second reload
 /// [`update_snapshot_in_transaction`] does for its divergence check and the
 /// `ledger_dirty` marking that check would otherwise produce: the content
@@ -5265,7 +5425,7 @@ fn update_snapshot_in_transaction(
 /// same transaction, so it cannot have diverged from the ledger's own fact
 /// tables.
 /// `history_meta` key marking whether `rollup_*` is behind the fact tables
-/// (issue #132). `history_meta` is a pre-existing generic key/value table —
+/// (issue #132). `history_meta` is a pre-existing generic key/value table â€”
 /// adding this key is not a schema change, so it does not move
 /// `SCHEMA_VERSION` or the committed schema fingerprint.
 const ROLLUPS_STALE_META_KEY: &str = "rollups_stale";
@@ -5277,7 +5437,7 @@ const ROLLUPS_STALE_META_KEY: &str = "rollups_stale";
 /// `session_json`, where the parser puts it, and in
 /// `durable_sessions.thread_name_overlay`, where the session-index overlay
 /// pass writes it without rewriting a whole snapshot. When the overlay is
-/// set it wins, including when it is set to `None` — the session index can
+/// set it wins, including when it is set to `None` â€” the session index can
 /// legitimately remove a name, and honouring only non-null overlays would
 /// silently resurrect a deleted one.
 ///
@@ -5302,7 +5462,7 @@ fn overlay_thread_name_in_transaction(
     // `Session`, patch one field, re-serialize, and `INSERT` an entirely new
     // snapshot row. For an overlay pass over ~400 changed sessions at field
     // scale that is ~120 MB read and ~120 MB written to change 400 short
-    // strings — plus the transient deserialization churn, which showed up as
+    // strings â€” plus the transient deserialization churn, which showed up as
     // ~100 MB of permanent RSS the app then held for hours (#182).
     //
     // Now `thread_name` has somewhere to live outside the blob, so this is
@@ -5318,7 +5478,7 @@ fn overlay_thread_name_in_transaction(
     if updated == 0 {
         // Either the session does not exist, or the overlay already says
         // exactly this. Only the first is an error, and the two are told
-        // apart cheaply — no snapshot blob is touched either way. The
+        // apart cheaply â€” no snapshot blob is touched either way. The
         // already-current case is a genuine no-op, as before: it must not
         // bump anything for a session the caller merely re-confirmed.
         let exists: bool = transaction
@@ -5362,8 +5522,8 @@ fn mark_rollups_stale(transaction: &Transaction<'_>, session_key: &str) -> Resul
     // Also record *which* session deferred, so the rebuild can be
     // proportional to what actually changed instead of recomputing the whole
     // ledger. The boolean above is kept alongside it, unchanged, so a
-    // database written by an older build — which set the boolean and nothing
-    // else — is still recognised as needing a rebuild (see
+    // database written by an older build â€” which set the boolean and nothing
+    // else â€” is still recognised as needing a rebuild (see
     // `rebuild_rollups_if_stale`).
     transaction.execute(
         "INSERT INTO history_meta(key, value) VALUES(?1, '1')
@@ -5407,15 +5567,15 @@ fn rollups_are_stale(connection: &Connection) -> Result<bool> {
 }
 
 /// Full, deterministic rebuild of every `rollup_*` table from the fact
-/// tables it derives from — the same SQL `GROUP BY` shape `migrate()` uses
+/// tables it derives from â€” the same SQL `GROUP BY` shape `migrate()` uses
 /// to backfill rollups (`v3_to_v4_rollup_backfill`), extended with the
 /// `cache_creation_input_tokens` column the v4->v5 step adds and the
 /// `origin`-derived columns the v6->v7 step adds, since both columns exist
 /// unconditionally on any store new enough to reach this code path. `SUM`
 /// over the complete fact set is exactly equivalent to the additive
 /// per-event upserts `store_token_events`/`store_tool_events` perform when
-/// `maintain_rollups` is true — same operation, applied once instead of
-/// incrementally — so this reproduces bit-identical rollup rows regardless
+/// `maintain_rollups` is true â€” same operation, applied once instead of
+/// incrementally â€” so this reproduces bit-identical rollup rows regardless
 /// of how many `observe_bulk` calls deferred rollup maintenance since the
 /// last rebuild. Never touches a session snapshot or re-parses a transcript.
 /// What a scan-completion rollup rebuild actually did, so the caller's
@@ -5428,7 +5588,7 @@ pub enum RollupRebuildOutcome {
     NothingDeferred,
     /// Rebuilt exactly the sessions recorded as having deferred.
     Scoped { sessions: i64 },
-    /// Rebuilt everything, because the deferred set was not recorded — a
+    /// Rebuilt everything, because the deferred set was not recorded â€” a
     /// database written by a build older than this change.
     EntireLedger,
 }
@@ -5437,13 +5597,13 @@ pub enum RollupRebuildOutcome {
 ///
 /// `observe_bulk` defers rollup maintenance and a bulk scan runs on every
 /// startup, so the "did anything defer?" question was always answered yes at
-/// whole-store granularity — turning a scan of ~100 changed files into a
+/// whole-store granularity â€” turning a scan of ~100 changed files into a
 /// full O(entire ledger) recompute, 22.5 s at the worst recorded field
 /// measurement.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum RollupScope {
     /// Every session. The crash-recovery path this rebuild was designed as,
-    /// and the fallback whenever the deferred set is not known precisely —
+    /// and the fallback whenever the deferred set is not known precisely â€”
     /// notably a database written by a build that recorded only the boolean
     /// marker.
     EntireLedger,
@@ -5528,6 +5688,38 @@ fn rebuild_rollups_in_transaction(transaction: &Transaction<'_>, scope: RollupSc
     Ok(())
 }
 
+fn replace_gemini_token_events(
+    transaction: &Transaction<'_>,
+    key: &str,
+    current: &Session,
+) -> Result<()> {
+    let keys = current.tokens_history.iter().map(token_event_key);
+    let mut statement = transaction.prepare(
+        "SELECT event_index, event_key FROM durable_token_events WHERE session_key=?1 ORDER BY event_index",
+    )?;
+    let mut rows = statement.query([key])?;
+    for (index, expected) in keys.enumerate() {
+        let row = rows
+            .next()?
+            .context("Gemini snapshot has an unretained token event")?;
+        if row.get::<_, i64>(0)? != i64::try_from(index)? || row.get::<_, String>(1)? != expected {
+            bail!("Gemini snapshot does not cover retained token facts for {key}");
+        }
+    }
+    if rows.next()?.is_some() {
+        bail!("Gemini snapshot does not cover retained token facts for {key}");
+    }
+    transaction.execute(
+        "DELETE FROM durable_token_events WHERE session_key=?1",
+        [key],
+    )?;
+    transaction.execute(
+        "DELETE FROM rollup_token_totals WHERE session_key=?1",
+        [key],
+    )?;
+    Ok(())
+}
+
 fn store_snapshot(
     transaction: &Transaction<'_>,
     key: &str,
@@ -5537,6 +5729,9 @@ fn store_snapshot(
     now: i64,
     policy: SnapshotPolicy,
 ) -> Result<bool> {
+    if matches!(policy, SnapshotPolicy::GeminiStale) {
+        return Ok(false);
+    }
     let current = transaction
         .query_row(
             "SELECT d.current_snapshot_version, d.current_snapshot_hash, s.session_json, s.format_version
@@ -5560,11 +5755,37 @@ fn store_snapshot(
         }
         return Ok(false);
     }
-    if matches!(policy, SnapshotPolicy::Source) {
+    if matches!(
+        policy,
+        SnapshotPolicy::Source | SnapshotPolicy::GeminiRevision
+    ) {
         if let Some(current_raw) = current_raw {
             let current: Session = serde_json::from_slice(&current_raw)
                 .with_context(|| format!("corrupt durable session snapshot for {key}"))?;
-            if prior_format == Some(1) && !incoming.legacy_token_deltas.is_empty() {
+            let format = prior_format.unwrap_or(SNAPSHOT_FORMAT_VERSION);
+            if matches!(policy, SnapshotPolicy::GeminiRevision) {
+                replace_gemini_token_events(transaction, key, &current)?;
+            } else if incoming.codex_usage_lineage.is_some() && format < CODEX_RESPONSE_SNAPSHOT_FORMAT {
+                if !checkpoint_upgrade_covers_snapshot(incoming, &current, format) {
+                    return Ok(false);
+                }
+                if format == 1 {
+                    verify_replaced_token_facts(transaction, key, legacy_token_events(incoming))?;
+                } else {
+                    verify_replaced_token_facts(
+                        transaction,
+                        key,
+                        checkpoint_token_events(incoming).iter().map(Cow::Borrowed),
+                    )?;
+                }
+                clear_token_events(transaction, key)?;
+            } else if format == CODEX_RESPONSE_SNAPSHOT_FORMAT
+                && incoming.codex_usage_lineage.is_none()
+            {
+                // A stale source copy cannot write checkpoint-only facts over
+                // response-attributed ones after the archive upgrades.
+                return Ok(false);
+            } else if format == 1 && !incoming.legacy_token_deltas.is_empty() {
                 // A shorter copy can have more events after a reparse adds last-only calls.
                 let legacy_keys: Vec<_> = legacy_token_events(incoming)
                     .map(|point| token_event_key(&point))
@@ -5578,29 +5799,8 @@ fn store_snapshot(
                 if !source_histories_match(incoming, &current, 1) {
                     bail!("legacy token lineage changed while updating {key}");
                 }
-                // A legacy metadata overlay can be shorter than the facts it describes.
-                // Replace only facts whose indexed identity this source actually proves.
-                let mut facts = transaction.prepare(
-                    "SELECT event_index, event_key FROM durable_token_events WHERE session_key = ?1",
-                )?;
-                let mut rows = facts.query([key])?;
-                while let Some(row) = rows.next()? {
-                    let index = usize::try_from(row.get::<_, i64>(0)?)?;
-                    let event_key: String = row.get(1)?;
-                    if legacy_keys.get(index) != Some(&event_key) {
-                        bail!("source does not cover retained token facts for {key}");
-                    }
-                }
-                drop(rows);
-                drop(facts);
-                transaction.execute(
-                    "DELETE FROM durable_token_events WHERE session_key = ?1",
-                    [key],
-                )?;
-                transaction.execute(
-                    "DELETE FROM rollup_token_totals WHERE session_key = ?1",
-                    [key],
-                )?;
+                verify_replaced_token_facts(transaction, key, legacy_token_events(incoming))?;
+                clear_token_events(transaction, key)?;
             } else if !source_snapshot_is_monotonic(incoming, &current) {
                 return Ok(false);
             }
@@ -5609,7 +5809,14 @@ fn store_snapshot(
     let next_version = version + 1;
     let format_version = match policy {
         SnapshotPolicy::MetadataOverlay => prior_format.unwrap_or(SNAPSHOT_FORMAT_VERSION),
-        SnapshotPolicy::Source => SNAPSHOT_FORMAT_VERSION,
+        SnapshotPolicy::Source if incoming.codex_usage_lineage.is_some() => {
+            CODEX_RESPONSE_SNAPSHOT_FORMAT
+        }
+
+        SnapshotPolicy::Source | SnapshotPolicy::GeminiRevision => SNAPSHOT_FORMAT_VERSION,
+        SnapshotPolicy::GeminiStale => {
+            unreachable!("stale sources return before writing a snapshot")
+        }
     };
     transaction.execute(
         "INSERT INTO session_snapshots(session_key, version, format_version, snapshot_hash, captured_at_ms, session_json)
@@ -5625,7 +5832,7 @@ fn store_snapshot(
     // This deliberately keeps the observable behaviour identical to before
     // the overlay column existed. In particular a rebuild, which re-parses
     // from the source transcript, drops an overlaid name exactly as it
-    // always did — the overlay is a storage optimization here, not a change
+    // always did â€” the overlay is a storage optimization here, not a change
     // to which value wins.
     //
     // Only reached when a snapshot is actually written: the unchanged-hash
@@ -5646,6 +5853,40 @@ fn store_snapshot(
     )?;
     lifecycle::store_summary(transaction, key, incoming)?;
     Ok(true)
+}
+
+fn verify_replaced_token_facts<'a>(
+    transaction: &Transaction<'_>,
+    key: &str,
+    projected: impl Iterator<Item = Cow<'a, TokenHistoryPoint>>,
+) -> Result<()> {
+    // A legacy display snapshot can be shorter than the facts it describes.
+    // Replacing the projection is safe only if every indexed fact is proved.
+    let keys: Vec<_> = projected.map(|point| token_event_key(&point)).collect();
+    let mut facts = transaction.prepare(
+        "SELECT event_index, event_key FROM durable_token_events WHERE session_key = ?1",
+    )?;
+    let mut rows = facts.query([key])?;
+    while let Some(row) = rows.next()? {
+        let index = usize::try_from(row.get::<_, i64>(0)?)?;
+        let event_key: String = row.get(1)?;
+        if keys.get(index) != Some(&event_key) {
+            bail!("source does not cover retained token facts for {key}");
+        }
+    }
+    Ok(())
+}
+
+fn clear_token_events(transaction: &Transaction<'_>, key: &str) -> Result<()> {
+    transaction.execute(
+        "DELETE FROM durable_token_events WHERE session_key = ?1",
+        [key],
+    )?;
+    transaction.execute(
+        "DELETE FROM rollup_token_totals WHERE session_key = ?1",
+        [key],
+    )?;
+    Ok(())
 }
 
 fn store_token_events(
@@ -5855,15 +6096,15 @@ fn tool_kind_from_str(value: &str) -> ToolKind {
 /// Replaces the `durable_tool_events` fact rows for one session, with no
 /// rollup side effects. Used by the normal write path (via
 /// [`store_tool_events`], which additionally rebuilds the rollups from the
-/// same observations) and — deliberately without rollup maintenance — by the
+/// same observations) and â€” deliberately without rollup maintenance â€” by the
 /// legacy schema-v1/v2 fact backfill, which runs *before* the rollup tables
 /// exist; the later v3->v4 migration step populates rollups for every
 /// session from whatever `durable_tool_events` holds at that point, however
 /// it got there, so backfilling rollups here would double-insert.
 ///
 /// The `origin` column (issue #44) is present on `durable_tool_events` from
-/// the moment the table exists — both the fresh-install (`version == 0`) and
-/// legacy v1/v2->v3 `CREATE TABLE` declare it — so this always writes a real
+/// the moment the table exists â€” both the fresh-install (`version == 0`) and
+/// legacy v1/v2->v3 `CREATE TABLE` declare it â€” so this always writes a real
 /// value, including a value recovered from an old session snapshot's
 /// `ToolObservation::origin` during the v1/v2 legacy backfill. A snapshot
 /// captured before this dimension existed simply deserializes that field to
@@ -5900,14 +6141,14 @@ fn store_tool_event_facts(
     Ok(())
 }
 
-/// Replaces the `durable_tool_dimension_events` fact rows for one session —
+/// Replaces the `durable_tool_dimension_events` fact rows for one session â€”
 /// the issue #44 open-set dimensions (MCP server identity, shell command
-/// family, language) — with no rollup side effects. Mirrors
+/// family, language) â€” with no rollup side effects. Mirrors
 /// `store_tool_event_facts`'s split from `store_tool_events`. One row per
 /// (observation, dimension_kind, dimension_value): an MCP call naming two
 /// servers writes two `mcp_server` rows; `shell_family`/`language`
 /// contribute at most one row each. `context_source` (the fourth issue #44
-/// dimension) has no fact rows at all — see `DIMENSION_SCHEMA_SQL`.
+/// dimension) has no fact rows at all â€” see `DIMENSION_SCHEMA_SQL`.
 fn store_tool_dimension_facts(
     transaction: &Transaction<'_>,
     key: &str,
@@ -6236,7 +6477,10 @@ fn provider_identity(session: &Session) -> Result<String> {
 
 fn first_event_fingerprint(session: &Session) -> String {
     let first_turn = session.turns.first();
-    let first = legacy_token_events(session).next();
+    let first = match &session.gemini_source {
+        Some(source) => source.first_legacy_event.as_ref().map(Cow::Borrowed),
+        None => legacy_token_events(session).next(),
+    };
     let first_event = first.as_deref();
     let value = format!(
         "v1\u{1f}{}\u{1f}{}\u{1f}{}\u{1f}{}\u{1f}{}\u{1f}{}\u{1f}{}",
@@ -6273,10 +6517,17 @@ fn is_legacy_claude_subagent(session: &Session) -> bool {
             .is_some_and(|parent| !parent.trim().is_empty())
 }
 
+fn checkpoint_token_events(session: &Session) -> &[TokenHistoryPoint] {
+    session
+        .codex_usage_lineage
+        .as_ref()
+        .map(|lineage| lineage.checkpoint_events.as_slice())
+        .unwrap_or(&session.tokens_history)
+}
+
 /// Reconstructs only the identity fields an older parser would have emitted.
 fn legacy_token_events(session: &Session) -> impl Iterator<Item = Cow<'_, TokenHistoryPoint>> {
-    session
-        .tokens_history
+    checkpoint_token_events(session)
         .iter()
         .enumerate()
         .filter_map(
@@ -6303,7 +6554,35 @@ fn source_histories_match(incoming: &Session, stored: &Session, stored_format: i
             .zip(legacy_token_events(stored))
             .all(|(left, right)| token_event_signature(&left) == token_event_signature(&right));
     }
-    histories_share_lineage(&incoming.tokens_history, &stored.tokens_history)
+    match (&incoming.codex_usage_lineage, &stored.codex_usage_lineage) {
+        (Some(left), Some(right)) => {
+            let shared = incoming
+                .tokens_history
+                .len()
+                .min(stored.tokens_history.len());
+            left.response_ids
+                .range(..shared)
+                .eq(right.response_ids.range(..shared))
+                && histories_share_lineage(&incoming.tokens_history, &stored.tokens_history)
+        }
+        _ => histories_share_lineage(
+            checkpoint_token_events(incoming),
+            checkpoint_token_events(stored),
+        ),
+    }
+}
+
+fn checkpoint_upgrade_covers_snapshot(incoming: &Session, stored: &Session, format: i64) -> bool {
+    let checkpoint_count = if format == 1 {
+        legacy_token_events(incoming).count()
+    } else {
+        checkpoint_token_events(incoming).len()
+    };
+    checkpoint_count >= stored.tokens_history.len()
+        && incoming.last_event_at >= stored.last_event_at
+        && !(incoming.turns.is_empty() && !stored.turns.is_empty())
+        && provisional_metadata_matches(incoming, stored)
+        && source_histories_match(incoming, stored, format)
 }
 
 fn histories_share_lineage(left: &[TokenHistoryPoint], right: &[TokenHistoryPoint]) -> bool {
@@ -6531,7 +6810,7 @@ fn count(connection: &Connection, query: &str) -> Result<usize> {
 
 /// Runs `PRAGMA wal_checkpoint(TRUNCATE)` after [`HistoryStore::vacuum`]'s
 /// `VACUUM` and handles the result deliberately (issue #167). The pragma
-/// does not error to report contention — it returns one row
+/// does not error to report contention â€” it returns one row
 /// `(busy, log, checkpointed)` where `busy = 1` means a concurrent
 /// connection prevented the checkpoint (or its truncation) from completing.
 /// That is a real, expected condition for this app specifically:
@@ -6556,8 +6835,8 @@ fn count(connection: &Connection, query: &str) -> Result<usize> {
 /// (issue #167 point 3) carry the honest outcome either way: if the
 /// checkpoint did not fully complete, the WAL byte count the UI reports
 /// says so directly, rather than a success message papering over it. A
-/// later passive checkpoint — or simply quitting the app, per the issue's
-/// own documented workaround — still folds the WAL in.
+/// later passive checkpoint â€” or simply quitting the app, per the issue's
+/// own documented workaround â€” still folds the WAL in.
 ///
 /// A genuine SQL/I-O error from the pragma itself (as opposed to a reported
 /// `busy`) is different: that can indicate a real problem with the
@@ -6590,7 +6869,7 @@ fn checkpoint_after_vacuum(connection: &Connection) -> Result<()> {
     tracing::warn!(
         "post-VACUUM wal_checkpoint(TRUNCATE) did not complete after {MAX_ATTEMPTS} attempts; a \
          concurrent reader kept blocking it. The WAL was not fully folded back into the main \
-         file — VACUUM's own size reduction is still durable, but disk usage will stay elevated \
+         file â€” VACUUM's own size reduction is still durable, but disk usage will stay elevated \
          until a later checkpoint or app restart reclaims it."
     );
     Ok(())
@@ -7298,6 +7577,7 @@ mod tests {
             agent_path: None,
             agent_nickname: None,
             file_path: "ignored-by-history-store.jsonl".into(),
+            gemini_source: None,
             source_availability: SourceAvailability::Present,
             lifecycle: crate::model::SessionLifecycle::Present,
             archived: false,
@@ -7323,9 +7603,11 @@ mod tests {
             tokens_total: first.delta.clone(),
             tokens_by_model: HashMap::new(),
             legacy_token_deltas: Default::default(),
+            codex_usage_lineage: None,
             tokens_history: vec![first],
             rate_limits_history: Vec::<RateLimitSnapshotPoint>::new(),
             turns: Vec::<TurnInfo>::new(),
+            tool_catalog: Default::default(),
             tool_observations: Vec::<ToolObservation>::new(),
             tool_metrics: ToolMetrics::default(),
             tool_metrics_by_model: BTreeMap::new(),
@@ -7348,7 +7630,7 @@ mod tests {
         let (directory, store) = store();
         let path = directory.path().join("source.jsonl");
         let mut original = session("summary-migration", 160);
-        original.first_user_message = Some("λ".repeat(5000));
+        original.first_user_message = Some("Î»".repeat(5000));
         original.optimization_findings = vec![OptimizationFinding {
             rule_id: "repeat".into(),
             severity: "warning".into(),
@@ -7932,8 +8214,8 @@ mod tests {
         let (directory, store) = store();
         for index in 0..256 {
             let mut original = session(&format!("bounded-{index}"), 100);
-            original.thread_name = Some("λ".repeat(4096));
-            original.first_user_message = Some("λ".repeat(8192));
+            original.thread_name = Some("Î»".repeat(4096));
+            original.first_user_message = Some("Î»".repeat(8192));
             let path = directory.path().join(format!("source-{index}.jsonl"));
             store.observe(&path, &original, 1).unwrap();
             store.mark_path_missing(&path).unwrap();
@@ -8020,6 +8302,7 @@ mod tests {
             timestamp: timestamp(at),
             kind,
             name: "tool".into(),
+            namespace: None,
             providers: providers.iter().map(|value| (*value).to_owned()).collect(),
             effective_tools: Vec::new(),
             target: target.map(Into::into),
@@ -8282,7 +8565,7 @@ mod tests {
         }
 
         // Before the rebuild, rollups are genuinely absent for these
-        // sessions — not merely stale — proving `observe_bulk` actually
+        // sessions â€” not merely stale â€” proving `observe_bulk` actually
         // skipped the upserts rather than just reporting a misleading flag,
         // while the facts themselves are already durable.
         {
@@ -8363,7 +8646,7 @@ mod tests {
     #[test]
     fn observe_bulk_batch_writes_many_sessions_in_one_transaction_matching_oracle() {
         // Issue #132: `observe_bulk_batch` is the actual write-count
-        // reduction — one COMMIT for the whole batch instead of one per
+        // reduction â€” one COMMIT for the whole batch instead of one per
         // session. Proves it produces the same materialized sessions and
         // (after rebuild) the same ledger totals as one-session-at-a-time
         // `observe_bulk`, and that the batch really did share one
@@ -8448,8 +8731,8 @@ mod tests {
         // extracted read-back helper (not a hand-written stand-in) with a
         // synthetic `written` list, and proves it is behaviorally
         // identical to a loop of the original per-key-fresh-connection
-        // `load_one` calls — for both the ordinary case and, crucially, the
-        // missing-key case — and that it did NOT quietly adopt
+        // `load_one` calls â€” for both the ordinary case and, crucially, the
+        // missing-key case â€” and that it did NOT quietly adopt
         // `load_many`'s best-effort skip-and-warn semantics (issue #139),
         // which would silently misalign every outcome after a missing key
         // rather than failing the call the way `observe_bulk_batch`'s
@@ -8478,7 +8761,7 @@ mod tests {
             keys.iter().map(|key| (key.clone(), None, true)).collect();
 
         // Old path: one fresh reader connection per key, via the
-        // public(crate) `load_one` method — exactly what
+        // public(crate) `load_one` method â€” exactly what
         // `observe_bulk_batch` did before this fix.
         let old_path: Vec<StoredSession> = keys
             .iter()
@@ -8532,14 +8815,14 @@ mod tests {
              contract"
         );
 
-        // Contrast: `load_many` — the helper issue #182 initially suggested
-        // reusing outright — has different semantics on purpose (issue
+        // Contrast: `load_many` â€” the helper issue #182 initially suggested
+        // reusing outright â€” has different semantics on purpose (issue
         // #139): it skips a missing key with a warning instead of failing,
         // so its output is shorter than its input. That is exactly the
         // divergence `observe_bulk_batch`'s read-back must not inherit,
         // because its caller (`reconcile_scanned_batch_if_current`) zips
         // this function's result 1:1 against `items`/`written` by position
-        // — a silently shortened output would misalign every outcome after
+        // â€” a silently shortened output would misalign every outcome after
         // the missing key, not just drop the missing one.
         let load_many_result = store.load_many(&keys_with_missing).unwrap();
         assert_eq!(
@@ -8554,7 +8837,7 @@ mod tests {
     /// actually deferred must produce exactly what a full-ledger rebuild
     /// would, including leaving untouched sessions' rollups alone.
     ///
-    /// The failure this guards against is subtle — a scoped rebuild that
+    /// The failure this guards against is subtle â€” a scoped rebuild that
     /// deletes globally but re-inserts only for the scoped set would wipe
     /// every other session's rollups, and every "did the changed session
     /// come out right?" assertion would still pass.
@@ -8712,7 +8995,7 @@ mod tests {
         // marker) in the same transaction, but before the scan's completion
         // ever called `rebuild_rollups`. The read path serves whole-hour
         // buckets straight from `rollup_*`, so the next `HistoryStore::open`
-        // must detect the marker and rebuild before returning — never hand
+        // must detect the marker and rebuild before returning â€” never hand
         // back a store whose rollups are missing or behind its facts.
         let directory = tempdir().unwrap();
         let path = directory.path().join("history.sqlite3");
@@ -8727,7 +9010,7 @@ mod tests {
             assert!(outcome.rollups_deferred);
             key = outcome.stored.key;
             assert!(store.rollups_are_stale().unwrap());
-            // Dropped here without ever calling `rebuild_rollups` — the
+            // Dropped here without ever calling `rebuild_rollups` â€” the
             // simulated crash. `store` (and its connection) goes out of
             // scope; nothing further is written to this database file.
         }
@@ -8762,7 +9045,7 @@ mod tests {
         // `cache_creation_input_tokens`, or a window that spans a whole-hour
         // rollup bucket plus sub-hour edges silently drops the
         // cache-creation dimension for the rollup-served bucket while still
-        // reporting it correctly for the edge-served buckets — a partial,
+        // reporting it correctly for the edge-served buckets â€” a partial,
         // silent under-count rather than an obviously wrong total.
         let (_directory, store) = store();
         let mut fixture = session("cache-creation-golden", 0);
@@ -8831,7 +9114,7 @@ mod tests {
         // Both bounds land inside a bucket (not on an hour boundary), so
         // this single call exercises a whole-bucket rollup read (bucket 1)
         // together with two partial-edge event reads (the tails of buckets
-        // 0 and 2) in one query — the exact combination the AGENTS.md
+        // 0 and 2) in one query â€” the exact combination the AGENTS.md
         // invariant calls out.
         let windows: Vec<RangeWindow> = vec![(
             Some(timestamp("2026-01-01T00:15:00Z")),
@@ -8880,6 +9163,7 @@ mod tests {
             timestamp: timestamp(at),
             kind: ToolKind::Read,
             name: "tool".into(),
+            namespace: None,
             providers: Vec::new(),
             effective_tools: Vec::new(),
             target: None,
@@ -8895,7 +9179,7 @@ mod tests {
         // by the window below; bucket 1 (01:00-02:00) is fully inside it and
         // is rollup-served. Non-zero, distinct-origin calls land in the
         // rollup-served bucket (mcp, provider) as well as both edge buckets
-        // (core in bucket 0, unknown in bucket 2) — exactly the combination
+        // (core in bucket 0, unknown in bucket 2) â€” exactly the combination
         // a fact-table-only fix cannot get right.
         fixture.tool_observations = vec![
             call("2026-01-01T00:30:00Z", "edge-core", ToolOrigin::Core),
@@ -8964,7 +9248,7 @@ mod tests {
         // window spanning both silently drops the rollup-served bucket's
         // contribution. `context_source` is exercised too, from
         // `rollup_token_totals`/`durable_token_events` via
-        // `context_source_breakdown` — proving that dimension's derivation
+        // `context_source_breakdown` â€” proving that dimension's derivation
         // is also rollup+edge correct without a table of its own.
         let (_directory, store) = store();
         let mut fixture = session("open-set-dimension-golden", 0);
@@ -8984,6 +9268,7 @@ mod tests {
                 ToolKind::Read
             },
             name: "tool".into(),
+            namespace: None,
             providers: providers.iter().map(|p| (*p).to_owned()).collect(),
             effective_tools: Vec::new(),
             target: None,
@@ -9001,7 +9286,7 @@ mod tests {
         // bucket (alpha_server, bucket 0) and the rollup bucket
         // (beta_server); a third mcp_server value (gamma_server) lands in
         // the other edge bucket; shell_family and language activity land
-        // only in the rollup bucket — the exact combination a
+        // only in the rollup bucket â€” the exact combination a
         // fact-table-only fix cannot get right for any of the three.
         fixture.tool_observations = vec![
             call(
@@ -9057,7 +9342,7 @@ mod tests {
                 },
             };
         // context_source: conversation_cache lands in the edge bucket,
-        // newly_cached_context in the rollup bucket — both derived purely
+        // newly_cached_context in the rollup bucket â€” both derived purely
         // from these already-rollup+edge-correct token totals.
         fixture.tokens_history = vec![
             token_event("2026-01-01T00:35:00Z", 40, 0, 40),
@@ -9247,7 +9532,7 @@ mod tests {
     fn update_snapshot_batch_writes_many_sessions_in_one_transaction_matching_individual_calls() {
         // Issue #141: `update_snapshot_batch` is the actual write-count
         // reduction for the session-index overlay's metadata-only write
-        // path — one COMMIT for the whole batch instead of one per session,
+        // path â€” one COMMIT for the whole batch instead of one per session,
         // mirroring what `observe_bulk_batch` already proved for the scan's
         // own write path. Proves the batched call produces the same
         // materialized snapshots (and the same dirty-marking outcome) as
@@ -9395,7 +9680,7 @@ mod tests {
 
     /// Why the overlay needs two columns rather than one nullable column.
     ///
-    /// The session index legitimately produces "this session has no name" —
+    /// The session index legitimately produces "this session has no name" â€”
     /// a name the user removed. With a single nullable column, that is
     /// indistinguishable from "no overlay recorded", and the read path would
     /// fall back to the snapshot and resurrect the deleted name.
@@ -9428,7 +9713,7 @@ mod tests {
     ///
     /// The old overlay read the whole snapshot blob, deserialized it,
     /// patched one field, re-serialized, and wrote an entirely new snapshot
-    /// row — roughly 300 KB read and 300 KB written per changed session at
+    /// row â€” roughly 300 KB read and 300 KB written per changed session at
     /// field scale, to change one short string, ~400 times per pass. If a
     /// future change reintroduces a snapshot rewrite here, this fails even
     /// though every behavioural test above would still pass.
@@ -9487,7 +9772,7 @@ mod tests {
 
     /// The overlay is a storage optimization, not a change to which value
     /// wins. A full snapshot write makes `session_json`'s own `thread_name`
-    /// authoritative again and clears the overlay — so behaviour after a
+    /// authoritative again and clears the overlay â€” so behaviour after a
     /// re-observe or a rebuild is identical to before the column existed,
     /// rather than a stale overlay shadowing freshly written content.
     #[test]
@@ -9527,7 +9812,7 @@ mod tests {
     /// it cannot drift back into claiming "metadata-only" contents.
     ///
     /// Issue #38's amended criterion is explicit that local session
-    /// snapshots *may* retain message text, and that this is deliberate —
+    /// snapshots *may* retain message text, and that this is deliberate â€”
     /// the text backs session-name fallback and search. It is also a hard
     /// blocker for #49's ledger-derived sync, which must project a filtered
     /// view rather than read these rows. Both halves depend on the actual
@@ -9569,7 +9854,7 @@ mod tests {
         // `metadata_overlay_marks_diverged_history_dirty_and_observe_clears_it`),
         // `overlay_thread_names` reads its content straight from the ledger
         // rather than accepting a caller-supplied `Session`, so it cannot
-        // introduce the divergence `ledger_dirty` exists to flag — this
+        // introduce the divergence `ledger_dirty` exists to flag â€” this
         // locks in that it never does, however many times it runs.
         let (_directory, store) = store();
         let generation = store.begin_scan().unwrap().max(1);
@@ -9645,7 +9930,7 @@ mod tests {
             .overlay_thread_names(&[(key.clone(), Some("Already Current".into()))])
             .unwrap();
 
-        // No-op means no new snapshot version was inserted at all — the
+        // No-op means no new snapshot version was inserted at all â€” the
         // strongest available proof that the write path was skipped
         // entirely rather than just producing an identical row.
         assert_eq!(
@@ -9744,7 +10029,7 @@ mod tests {
         // Issue #168: `stream_sessions`'s snapshot walk used to force SQLite
         // to build a temporary B-tree to satisfy `ORDER BY
         // d.last_seen_at_ms DESC, d.session_key` because no index supported
-        // it — that temp B-tree's spilling PMAs are what held ~2.9 GB of
+        // it â€” that temp B-tree's spilling PMAs are what held ~2.9 GB of
         // private memory against the real corpus the issue measured
         // against. Asserting the index merely *exists* would not catch the
         // actual failure mode: the planner declining to use it looks
@@ -9879,7 +10164,7 @@ mod tests {
                 .unwrap();
         }
         // Rewind to schema v2: drop the fact and rollup tables, the ledger
-        // flag, and the cache-creation column, and the version marker —
+        // flag, and the cache-creation column, and the version marker â€”
         // exactly what a store written by a release before #107 and #42
         // looks like (a genuine v2 database predates all of them).
         {
@@ -9917,7 +10202,7 @@ mod tests {
     }
 
     /// Builds a session whose only activity is the same `(turn, target)`
-    /// mutation chain firing twice, at `first_at` and `second_at` — the
+    /// mutation chain firing twice, at `first_at` and `second_at` â€” the
     /// minimal fixture for proving the rollup read path never double-counts
     /// or under-counts a chain that straddles a bucket boundary.
     fn mutation_pair_session(id: &str, first_at: &str, second_at: &str) -> Session {
@@ -10008,7 +10293,7 @@ mod tests {
                 bound("2026-01-01T01:59:59.999Z"),
             ),
             // Sub-hour window straddling the exact boundary (no full bucket
-            // at all — served entirely from an exact event read).
+            // at all â€” served entirely from an exact event read).
             (bound("2026-01-01T00:59:00Z"), bound("2026-01-01T01:01:00Z")),
         ];
         assert_ledger_matches_oracle_tool_metrics(&store, &key, &fixture, &windows);
@@ -10060,7 +10345,7 @@ mod tests {
                 .key;
         }
         // Rewind to schema v3: drop only the rollup tables, keeping the
-        // normalized fact tables the migration must rebuild them from —
+        // normalized fact tables the migration must rebuild them from â€”
         // exactly what an existing v0.8.4 store looks like.
         {
             let connection = Connection::open(&path).unwrap();
@@ -10354,8 +10639,8 @@ mod tests {
         // fails `canonicalize` immediately and falls through to the
         // `fallback_path_identity` tier without a real `gix::discover` walk.
         // This isolates and measures the cost this PR actually adds inside
-        // the migration's write transaction — per-session SQL point
-        // queries/updates plus the directory-cache bookkeeping — separate
+        // the migration's write transaction â€” per-session SQL point
+        // queries/updates plus the directory-cache bookkeeping â€” separate
         // from Git discovery cost, which is capped at one probe per distinct
         // directory and is the same cost `resolve_working_directories`
         // already pays interactively today (measured elsewhere at 124
@@ -10526,7 +10811,7 @@ mod tests {
     /// expensive `resolve_directory` tier, called through the same
     /// `resolve_with_directory_cache` the real backfill uses, must be
     /// invoked exactly once per distinct working directory no matter how
-    /// many sessions share it — and never at all for a session with none.
+    /// many sessions share it â€” and never at all for a session with none.
     #[test]
     fn resolving_many_sessions_probes_each_distinct_directory_at_most_once() {
         use std::cell::RefCell;
@@ -10599,6 +10884,186 @@ mod tests {
         session.tokens_total += &delta;
         session.last_event_at = point.timestamp;
         session.tokens_history.push(point);
+    }
+
+    #[test]
+    fn gemini_message_revisions_replace_dated_facts_and_rollups() {
+        use std::io::Write;
+
+        let (directory, store) = store();
+        let (_legacy_directory, legacy_store) = self::store();
+        let path = directory.path().join("session-gemini-revisions.jsonl");
+        let older_copy = directory.path().join("older-copy.jsonl");
+        let initial = concat!(
+            "{\"sessionId\":\"gemini-revisions\",\"startTime\":\"2026-01-01T22:15:00Z\"}\n",
+            "{\"id\":\"u1\",\"type\":\"user\",\"timestamp\":\"2026-01-01T22:16:00Z\",\"content\":\"First prompt\"}\n",
+            "{\"id\":\"g1\",\"type\":\"gemini\",\"timestamp\":\"2026-01-01T22:30:00Z\",\"tokens\":{\"input\":0,\"output\":0}}\n",
+            "{\"id\":\"u2\",\"type\":\"user\",\"timestamp\":\"2026-01-01T23:01:00Z\",\"content\":\"Second prompt\"}\n",
+            "{\"id\":\"g2\",\"type\":\"gemini\",\"timestamp\":\"2026-01-01T23:15:00Z\",\"model\":\"gemini-2.5-flash\",\"tokens\":{\"input\":13,\"output\":4}}\n",
+            "{\"id\":\"u3\",\"type\":\"user\",\"timestamp\":\"2026-01-02T00:01:00Z\",\"content\":\"Third prompt\"}\n",
+            "{\"id\":\"g3\",\"type\":\"gemini\",\"timestamp\":\"2026-01-02T00:15:00Z\",\"model\":\"gemini-2.5-flash\",\"tokens\":{\"input\":6,\"output\":1}}\n",
+            "{\"id\":\"u4\",\"type\":\"user\",\"timestamp\":\"2026-01-02T00:16:00Z\",\"content\":\"Waiting for the next reply\"}\n",
+        );
+        let first_usage = r#"{"id":"g1","type":"gemini","timestamp":"2026-01-01T22:30:00Z","model":"gemini-2.5-flash","tokens":{"input":25,"output":8,"cached":5,"thoughts":3}}"#;
+        let revised_usage = r#"{"id":"g1","type":"gemini","timestamp":"2026-01-01T22:30:00Z","model":"gemini-2.5-pro","tokens":{"input":18,"output":2,"cached":4,"thoughts":1}}"#;
+        let repeat_without_usage =
+            r#"{"id":"g1","type":"gemini","timestamp":"2026-01-01T22:30:00Z","tokens":null}"#;
+        std::fs::write(&path, initial).unwrap();
+        std::fs::write(&older_copy, initial).unwrap();
+        let generation = store.begin_scan().unwrap();
+        let legacy_generation = legacy_store.begin_scan().unwrap();
+        let mut parser = crate::gemini_parser::GeminiSessionParser::new(path.clone());
+        assert!(parser.parse_to_end().unwrap());
+        let original = parser.session.as_ref().unwrap();
+        assert_eq!(original.tokens_total.total_tokens, 24);
+        let key = store.observe(&path, original, generation).unwrap().key;
+        let mut legacy = original.clone();
+        legacy.gemini_source = None;
+        let legacy_key = legacy_store
+            .observe(&path, &legacy, legacy_generation)
+            .unwrap()
+            .key;
+        assert_eq!(legacy_key, key);
+
+        let append = |records: &[&str]| {
+            let mut file = std::fs::OpenOptions::new()
+                .append(true)
+                .open(&path)
+                .unwrap();
+            for record in records {
+                writeln!(file, "{record}").unwrap();
+            }
+        };
+        append(&[first_usage, first_usage]);
+        assert!(parser.parse_to_end().unwrap());
+        let first_update = parser.session.as_ref().unwrap();
+        assert_eq!(first_update.tokens_total.total_tokens, 60);
+        assert_eq!(first_update.turns[0].tokens.total_tokens, 36);
+        assert_eq!(first_update.tokens_history.len(), 3);
+        assert_eq!(
+            store.observe(&path, first_update, generation).unwrap().key,
+            key
+        );
+
+        append(&[revised_usage, revised_usage, repeat_without_usage]);
+        assert!(parser.parse_to_end().unwrap());
+        let corrected = parser.session.as_ref().unwrap();
+        let full = crate::gemini_parser::parse_file(&path).unwrap().unwrap();
+        assert_eq!(full.tokens_total, corrected.tokens_total);
+        assert_eq!(full.tokens_history, corrected.tokens_history);
+        assert_eq!(full.tokens_by_model, corrected.tokens_by_model);
+        assert_eq!(corrected.tokens_total.total_tokens, 45);
+        assert_eq!(corrected.tokens_total.cached_input_tokens, 4);
+        assert_eq!(corrected.tokens_total.reasoning_output_tokens, 1);
+        assert_eq!(corrected.tokens_by_model["gemini-2.5-pro"].total_tokens, 21);
+        assert_eq!(
+            corrected.tokens_by_model["gemini-2.5-flash"].total_tokens,
+            24
+        );
+        assert_eq!(corrected.turns[0].tokens.total_tokens, 21);
+        assert_eq!(corrected.turns[0].model.as_deref(), Some("gemini-2.5-pro"));
+        assert_eq!(
+            corrected.turns[3].status,
+            crate::model::TurnStatus::InProgress
+        );
+        assert_eq!(corrected.turns[3].tokens.total_tokens, 0);
+        assert_eq!(corrected.total_turns, 3);
+        assert_eq!(corrected.latest_context_tokens, Some(7));
+        assert_eq!(corrected.tokens_history[0].request_input_tokens, Some(18));
+        assert_eq!(
+            corrected.tokens_history[0].timestamp,
+            timestamp("2026-01-01T22:30:00Z")
+        );
+        assert_eq!(
+            corrected
+                .tokens_history
+                .iter()
+                .map(|event| event.total_tokens)
+                .collect::<Vec<_>>(),
+            vec![21, 38, 45]
+        );
+        let rebuilt = store.observe_bulk(&path, &full, generation).unwrap();
+        assert_eq!(rebuilt.stored.key, key);
+        assert!(rebuilt.rollups_deferred);
+        store.rebuild_rollups_if_stale().unwrap();
+        let upgraded = legacy_store
+            .observe(&path, &full, legacy_generation)
+            .unwrap();
+        assert_eq!(upgraded.key, key);
+
+        let old = crate::gemini_parser::parse_file(&older_copy)
+            .unwrap()
+            .unwrap();
+        let stale = store.observe(&older_copy, &old, generation).unwrap();
+        assert_eq!(stale.key, key);
+        assert_eq!(stale.session.tokens_total, corrected.tokens_total);
+
+        let windows = [
+            (
+                Some(timestamp("2026-01-01T22:25:00Z")),
+                Some(timestamp("2026-01-02T00:20:00Z")),
+            ),
+            (
+                Some(timestamp("2026-01-01T22:30:00Z")),
+                Some(timestamp("2026-01-01T22:30:00Z")),
+            ),
+            (Some(timestamp("2026-01-02T00:00:00Z")), None),
+            (None, None),
+        ];
+        let expected = full.range_totals_multi(&windows);
+        for store in [&store, &legacy_store] {
+            assert_eq!(store.session_keys().unwrap(), vec![key.clone()]);
+            assert_eq!(store.stats().unwrap().token_events, 3);
+            let actual = store
+                .range_totals_multi(std::slice::from_ref(&key), &windows)
+                .unwrap();
+            for (actual, expected) in actual.iter().zip(&expected) {
+                assert_eq!(actual[&key].tokens, expected.tokens);
+                assert_eq!(actual[&key].buckets, expected.buckets);
+            }
+        }
+        assert_eq!(expected[0].tokens.total_tokens, 45);
+        assert_eq!(expected[1].tokens.total_tokens, 21);
+        assert_eq!(expected[2].tokens.total_tokens, 7);
+
+        // A different session artifact can reuse the same id and turn header.
+        // Its differing raw prefix cannot authorize edits to archived facts.
+        let unrelated = directory.path().join("divergent-copy.jsonl");
+        std::fs::write(&unrelated, initial.replace("\"input\":13", "\"input\":80")).unwrap();
+        let divergent = crate::gemini_parser::parse_file(&unrelated)
+            .unwrap()
+            .unwrap();
+        let collision = store.observe(&unrelated, &divergent, generation).unwrap();
+        assert_ne!(collision.key, key);
+        assert_eq!(
+            store
+                .load_one(&key)
+                .unwrap()
+                .session
+                .tokens_total
+                .total_tokens,
+            45
+        );
+
+        // An explicit zero usage object supersedes a positive observation,
+        // removing the corresponding raw event and its model/hour rollup.
+        append(&[
+            r#"{"id":"g1","type":"gemini","timestamp":"2026-01-01T22:30:00Z","tokens":{"input":0,"output":0,"cached":0,"thoughts":0}}"#,
+        ]);
+        assert!(parser.parse_to_end().unwrap());
+        let zeroed = parser.session.as_ref().unwrap();
+        assert_eq!(zeroed.tokens_total.total_tokens, 24);
+        assert_eq!(zeroed.tokens_history.len(), 2);
+        let saved = store.observe(&path, zeroed, generation).unwrap();
+        assert_eq!(saved.key, key);
+        assert_eq!(saved.session.tokens_total, zeroed.tokens_total);
+        assert_eq!(
+            store
+                .range_totals_multi(std::slice::from_ref(&key), &windows)
+                .unwrap()[0][&key]
+                .tokens,
+            zeroed.tokens_total
+        );
     }
 
     #[test]
@@ -11744,7 +12209,7 @@ mod tests {
         // Invariant 1 (highest value): every `TokenTotals` field must have a
         // same-named column on `rollup_token_totals`, or `range_totals_multi`
         // silently returns 0 for that dimension on every whole-hour bucket
-        // while still reporting it correctly at the sub-hour edges — exactly
+        // while still reporting it correctly at the sub-hour edges â€” exactly
         // the `cache_creation_input_tokens` near-miss AGENTS.md documents.
         let (_directory, store) = store();
         let connection = store.connection().unwrap();
@@ -11769,7 +12234,7 @@ mod tests {
             fields, rollup_dimensions,
             "TokenTotals fields and rollup_token_totals's non-key columns diverged; every \
              token dimension needs a matching rollup column (AGENTS.md's ledger-rollup-\
-             dimension invariant) — extend the fact table, the rollup table, the migration \
+             dimension invariant) â€” extend the fact table, the rollup table, the migration \
              backfill, and both the rollup write and read paths together"
         );
     }
@@ -11777,16 +12242,16 @@ mod tests {
     #[test]
     fn tool_metrics_fields_match_rollup_columns_or_documented_allowlist() {
         // Invariant 1: same idea as `token_totals_fields_have_matching_rollup_columns`,
-        // but `ToolMetrics` has three fields — `mutation_targets`,
-        // `one_shot_mutations`, `retry_count` — that are *deliberately* not
+        // but `ToolMetrics` has three fields â€” `mutation_targets`,
+        // `one_shot_mutations`, `retry_count` â€” that are *deliberately* not
         // plain rollup columns. They are defined over distinct
         // `(turn_id, target)` chains (see `telemetry::mutation_chain_fields`
         // and `compute_range_totals` above); summing per-bucket values for
         // these three would double-count or miscount a chain that straddles
         // a rollup bucket boundary, so they are reconstructed at read time
         // from `rollup_mutation_chains` instead. The allowlist below exists
-        // so a 15th field forces a deliberate choice — a rollup column or an
-        // explicit, justified addition here — instead of silently
+        // so a 15th field forces a deliberate choice â€” a rollup column or an
+        // explicit, justified addition here â€” instead of silently
         // defaulting to an under-count.
         let (_directory, store) = store();
         let connection = store.connection().unwrap();
@@ -11816,7 +12281,7 @@ mod tests {
             "mutation_targets",
             // Depends on a chain's *total* count across every bucket it
             // touches (a chain is "one-shot" only if it never repeats
-            // anywhere) — not decidable from any single bucket's partial
+            // anywhere) â€” not decidable from any single bucket's partial
             // count.
             "one_shot_mutations",
             // retries = total chain length minus one; the same
@@ -11879,7 +12344,7 @@ mod tests {
                 let name: String = row.get(1)?;
                 let sql: String = row.get(2)?;
                 // Whitespace-normalize so incidental formatting (added blank
-                // lines, re-indentation) never trips the fingerprint — only
+                // lines, re-indentation) never trips the fingerprint â€” only
                 // an actual change to a table/index's shape should.
                 let normalized_sql = sql.split_whitespace().collect::<Vec<_>>().join(" ");
                 Ok(format!("{kind}:{name}:{normalized_sql}"))
@@ -11892,8 +12357,8 @@ mod tests {
     }
 
     /// Committed schema fingerprint for `SCHEMA_VERSION`. Changing this
-    /// value means the schema's actual shape changed — a new table, a
-    /// new/renamed/retyped column, or a new index — and that change must go
+    /// value means the schema's actual shape changed â€” a new table, a
+    /// new/renamed/retyped column, or a new index â€” and that change must go
     /// through a reviewed migration step (a new `if version == N` block in
     /// `migrate()`) with `SCHEMA_VERSION` bumped, never a silent edit to an
     /// existing `CREATE TABLE`/`CREATE INDEX`. Regenerate by printing
@@ -11904,7 +12369,7 @@ mod tests {
     #[test]
     fn schema_fingerprint_matches_committed_expected_value() {
         // Invariant 2: this is what actually catches two branches that both
-        // bump to the same `SCHEMA_VERSION` with different table shapes —
+        // bump to the same `SCHEMA_VERSION` with different table shapes â€”
         // `PRAGMA user_version` alone cannot tell them apart, but their DDL
         // text differs, and this fingerprints exactly that.
         let (_directory, store) = store();
@@ -11929,11 +12394,11 @@ mod tests {
     /// `CREATE TABLE` lists every column inline) and the fully-migrated
     /// path (whose legacy columns arrive via `ALTER TABLE ... ADD COLUMN`
     /// and land at the end) genuinely and harmlessly declare
-    /// `durable_token_events`'s columns in a different order — this
+    /// `durable_token_events`'s columns in a different order â€” this
     /// codebase always addresses columns by name, never positionally, so
     /// that difference is not a real shape divergence. What *would* be a
-    /// real divergence — a missing, extra, retyped, or renamed column, a
-    /// changed constraint, or a missing index — still fails this check.
+    /// real divergence â€” a missing, extra, retyped, or renamed column, a
+    /// changed constraint, or a missing index â€” still fails this check.
     fn schema_shape(connection: &Connection) -> Vec<String> {
         let mut tables: Vec<String> = {
             let mut statement = connection
@@ -12049,10 +12514,10 @@ mod tests {
     /// Matches the *original* `version == 0` shape from this file's first
     /// commit (`9e74026`, "Add durable session history and time-aware
     /// pricing") byte-for-byte in every column, foreign key, and index that
-    /// commit already had — including the `durable_sessions_identity_idx`
+    /// commit already had â€” including the `durable_sessions_identity_idx`
     /// and `durable_token_events_session_timestamp_idx` indexes and the
     /// `REFERENCES durable_sessions(session_key)` foreign keys on
-    /// `durable_token_events` and `session_snapshots` — so this genuinely
+    /// `durable_token_events` and `session_snapshots` â€” so this genuinely
     /// models a real legacy database rather than the narrower, hand-typed v1
     /// stub used elsewhere in this file for column-presence-only checks
     /// (`migrates_schema_v1_request_evidence_forward`), which was never
@@ -12119,7 +12584,7 @@ mod tests {
          PRAGMA user_version = 1;";
 
     /// Rewinds a freshly-created (head-schema) database down to exactly
-    /// `target_version` by undoing each migration step above it in reverse —
+    /// `target_version` by undoing each migration step above it in reverse â€”
     /// the literal inverse of the real `migrate()` SQL, so the resulting
     /// stub tracks the actual legacy shapes instead of a hand-maintained
     /// parallel fixture that could silently drift from them.
@@ -12231,7 +12696,7 @@ mod tests {
             assert_eq!(
                 schema_version_rows, 1,
                 "migrating from v{target_version} left {schema_version_rows} 'schema_version' \
-                 rows in history_meta (expected exactly 1 — a duplicated migration step)"
+                 rows in history_meta (expected exactly 1 â€” a duplicated migration step)"
             );
             let recorded_version: String = connection
                 .query_row(
@@ -12306,7 +12771,7 @@ mod tests {
         // kill: rewind a fully-migrated database to v3, then unwind out of
         // `open_with_progress` immediately after its first step's
         // transaction has committed (simulating the app dying at that exact
-        // instant — nothing about SQLite's durability depends on the Rust
+        // instant â€” nothing about SQLite's durability depends on the Rust
         // call stack unwinding cleanly afterward), and confirm a fresh open
         // (as a relaunched app would perform) resumes at v4 and reaches
         // `SCHEMA_VERSION` with the same data an uninterrupted migration
@@ -12343,7 +12808,7 @@ mod tests {
         );
 
         // The committed v3->v4 step must have survived the interruption on
-        // its own — nothing runs after the panic to persist it.
+        // its own â€” nothing runs after the panic to persist it.
         {
             let connection = Connection::open(&path).unwrap();
             let version: i64 = connection
@@ -12580,7 +13045,7 @@ mod tests {
     #[ignore = "performance probe; run with --release --ignored --nocapture"]
     fn probe_bulk_scan_write_serialization_before_and_after() {
         // Issue #132: the field regression (55s -> 142s warm scan, all of it
-        // in `processing_ms`) is not in parsing — the recording shows that
+        // in `processing_ms`) is not in parsing â€” the recording shows that
         // fell to 385ms. It is that `scanner::scan_all` reads and parses in
         // parallel but every session's durable write serialized on one
         // connection mutex, one transaction (and WAL commit) per session.
@@ -12590,23 +13055,23 @@ mod tests {
         // `scan_all`'s parallel-workers shape, against a corpus at the scale
         // the issue's acceptance criterion names (~4,000 sessions). Three
         // scenarios:
-        //   - "before": today's shape — `observe`, one transaction per
+        //   - "before": today's shape â€” `observe`, one transaction per
         //     session, immediate per-session rollup maintenance.
         //   - "deferred rollups only": `observe_bulk`, still one transaction
         //     per session, but rollup maintenance deferred to one rebuild at
         //     the end. `diagnostic_probe_commit_count_vs_row_count` (this
-        //     module) found this alone barely moves the needle — WAL commit
+        //     module) found this alone barely moves the needle â€” WAL commit
         //     overhead, not row/statement volume, dominates a
         //     one-transaction-per-session pattern.
         //   - "after": `observe_bulk_batch` in `scanner::SCAN_WRITE_BATCH_SIZE`
         //     chunks (the shape `scanner::scan_all` + `AppState::
         //     reconcile_scanned_batch_if_current` actually run), plus one
-        //     rebuild — the real fix, combining both directions the issue
+        //     rebuild â€” the real fix, combining both directions the issue
         //     names.
         use crate::model::ToolKind;
 
         // A uniform light corpus (20 token / 30 tool events per session)
-        // measured only a 1.73x speedup — real corpora are not uniform.
+        // measured only a 1.73x speedup â€” real corpora are not uniform.
         // `performance_v3_to_v6_chained_migration_large_ledger` (this
         // module) models the same shape for a different migration: a
         // minority of "hot" sessions carrying most of a corpus's total
@@ -12614,7 +13079,7 @@ mod tests {
         // recording's arithmetic supports that shape here too: (142.4s -
         // 55.0s) / ~4,094 sessions is ~21ms/session of average growth
         // attributable to rollup maintenance, far more than a uniform
-        // 20/30-event session's own measured 0.16ms/session rollup delta —
+        // 20/30-event session's own measured 0.16ms/session rollup delta â€”
         // consistent with that growth concentrating in a subset of
         // long-running, high-activity sessions rather than spreading evenly.
         const SESSIONS: usize = 4_000;
@@ -12652,6 +13117,7 @@ mod tests {
                         ToolKind::Read
                     },
                     name: "tool".into(),
+                    namespace: None,
                     providers: Vec::new(),
                     effective_tools: Vec::new(),
                     target: Some("target".into()),
@@ -12770,7 +13236,7 @@ mod tests {
         // `HistoryStore::load_one` under the hood) and
         // `AppState::persist_session_metadata` (its own durable-write
         // transaction, `HistoryStore::update_snapshot`) once per changed
-        // session — the same one-transaction-per-session anti-pattern #132
+        // session â€” the same one-transaction-per-session anti-pattern #132
         // fixed for the scan's own write path, but on a path #132 never
         // touched. Issue #139 then rerouted the persist step through the
         // on-demand full-session loaders, adding a per-session ledger *read*
@@ -12782,7 +13248,7 @@ mod tests {
         // at the scale a real field recording measured: ~4,400 archived
         // sessions, 370 of which the session index changed. "before" is
         // `load_one` + `update_snapshot` per changed session; "after" is one
-        // `load_many` plus one `update_snapshot_batch` for the whole pass —
+        // `load_many` plus one `update_snapshot_batch` for the whole pass â€”
         // exactly what `AppState::full_sessions`/`persist_session_metadata_batch`
         // do over a resident `HistoryStore` with no live-parse fallback
         // (the common post-scan case this pass actually runs in).
@@ -12824,6 +13290,7 @@ mod tests {
                         ToolKind::Read
                     },
                     name: "tool".into(),
+                    namespace: None,
                     providers: Vec::new(),
                     effective_tools: Vec::new(),
                     target: Some("target".into()),
@@ -12962,7 +13429,7 @@ mod tests {
         // process-wide `HashMap` before deserializing any of them, then
         // deserialize while draining that map) as `old_style_load_sessions`
         // below, and compares its peak heap-byte delta against
-        // `HistoryStore::stream_sessions`'s — at realistic per-session size,
+        // `HistoryStore::stream_sessions`'s â€” at realistic per-session size,
         // where #139's own ~31 KB-session probe could not have shown the
         // gap this change targets: peak allocation, not steady-state
         // residency.
@@ -13184,7 +13651,7 @@ mod tests {
 
         // Physically remove the v8->v9 index to reproduce exactly what an
         // existing pre-#168 install looks like the moment before its next
-        // launch runs this migration — everything else about the schema and
+        // launch runs this migration â€” everything else about the schema and
         // every row of data stays untouched.
         rewind_database_to_version(&path, 8);
 
@@ -13220,11 +13687,11 @@ mod tests {
         // at realistic per-session size instead of that probe's ~31 KB
         // `synthetic_session`/`rich_session` shape (#141 measured well
         // against that shape and did essentially nothing in the v0.8.10
-        // field recording). Compares the shipped #141 shape — one ledger
+        // field recording). Compares the shipped #141 shape â€” one ledger
         // read of the whole changed-session content (`load_many`) plus the
         // general metadata-overlay write, which itself reloads the current
         // snapshot a second time for its divergence check
-        // (`update_snapshot_batch`) — against `overlay_thread_names`, which
+        // (`update_snapshot_batch`) â€” against `overlay_thread_names`, which
         // reads the current snapshot exactly once and never accepts (or
         // needs) the full `Session` from the caller at all.
         const SESSIONS: usize = 300;
@@ -13371,6 +13838,7 @@ mod tests {
                         ToolKind::Read
                     },
                     name: "tool".into(),
+                    namespace: None,
                     providers: Vec::new(),
                     effective_tools: Vec::new(),
                     target: Some("target".into()),
@@ -13422,7 +13890,7 @@ mod tests {
         store.rebuild_rollups_if_stale().unwrap();
         assert_eq!(store.stats().unwrap().sessions, SESSIONS);
 
-        // Phase 1a: startup hydration shape and cost — mirrors
+        // Phase 1a: startup hydration shape and cost â€” mirrors
         // `AppState::hydrate_history`'s call to `load_sessions_with_stats`.
         let started = Instant::now();
         let (loaded, stats) = store.load_sessions_with_stats().unwrap();
@@ -13493,7 +13961,7 @@ mod tests {
     #[test]
     #[ignore = "diagnostic probe; run with --release --ignored --nocapture"]
     fn diagnostic_probe_commit_count_vs_row_count() {
-        // Not a golden test — a throwaway diagnostic to isolate whether the
+        // Not a golden test â€” a throwaway diagnostic to isolate whether the
         // #132 write cost is dominated by per-COMMIT overhead (WAL fsync) or
         // by row/statement volume. Compares N single-row transactions
         // against 1 transaction holding all N rows, on the same connection
@@ -13551,8 +14019,8 @@ mod tests {
     }
 
     /// Builds a `Session` whose every `TokenTotals` field and every
-    /// `ToolMetrics` counter — including the issue #44 origin-dimension
-    /// counters — is non-zero and pairwise distinct within its struct,
+    /// `ToolMetrics` counter â€” including the issue #44 origin-dimension
+    /// counters â€” is non-zero and pairwise distinct within its struct,
     /// spread across three consecutive hour buckets on 2026-01-01 (00:xx,
     /// 01:xx, 02:xx).
     fn every_dimension_session(id: &str) -> Session {
@@ -13599,16 +14067,16 @@ mod tests {
         // Kind counts: reads=12, searches=14, mutations=20, commands=25,
         // other=29 (calls=100). The 20 mutations form 7 distinct
         // (turn, target) chains: 4 one-shot chains plus 3 repeat chains of
-        // length 8, 5, and 3 — giving mutation_targets=7,
+        // length 8, 5, and 3 â€” giving mutation_targets=7,
         // one_shot_mutations=4, retry_count=20-7=13. Outcome counts:
         // successes=31, failures=33, unknown=36. Origin counts (issue #44):
-        // core=15, mcp=17, provider=23, unknown_origin=45 — `unknown` models
+        // core=15, mcp=17, provider=23, unknown_origin=45 â€” `unknown` models
         // ledger facts recorded before the origin dimension existed, mixed
         // in alongside fresh core/mcp/provider calls. duration_ms and
         // output_bytes are concentrated on one call so their totals (555,
         // 9999) stay distinct from every other counter. Every one of these
-        // 18 values — 100, 12, 14, 20, 25, 29, 31, 33, 36, 7, 4, 13, 15, 17,
-        // 23, 45, 555, 9999 — is pairwise distinct, matching ToolMetrics's
+        // 18 values â€” 100, 12, 14, 20, 25, 29, 31, 33, 36, 7, 4, 13, 15, 17,
+        // 23, 45, 555, 9999 â€” is pairwise distinct, matching ToolMetrics's
         // 18 fields. Both mutation chains and plain calls are round-robined
         // across all three hour buckets (with minutes kept inside the
         // window used below) so bucket 1's rollup-served path and buckets
@@ -13713,6 +14181,7 @@ mod tests {
                 timestamp: timestamp(&call.at),
                 kind: call.kind,
                 name: "tool".into(),
+                namespace: None,
                 providers: Vec::new(),
                 effective_tools: Vec::new(),
                 target: call.target.map(Into::into),
@@ -13731,7 +14200,7 @@ mod tests {
     }
 
     /// Every field of the serialized value must be a non-negative integer
-    /// that is both non-zero and pairwise distinct from every other field —
+    /// that is both non-zero and pairwise distinct from every other field â€”
     /// reflection-based (`serde_json`), not a hand-maintained field list, so
     /// a newly added dimension is included automatically without anyone
     /// remembering to update this test.
@@ -13840,7 +14309,7 @@ mod tests {
     /// `tokens_history` is non-empty and this session is never treated as
     /// "provisional" by `observe_one_in_transaction`'s fingerprint logic),
     /// then `duplicate_count` more `token_count` events in the same turn
-    /// reporting byte-identical `rate_limits` — issue #153's collapse
+    /// reporting byte-identical `rate_limits` â€” issue #153's collapse
     /// target. A fresh parse of this file collapses the whole run (the
     /// initial event plus every duplicate) into exactly one
     /// `RateLimitSnapshotPoint` with `observation_count == duplicate_count + 1`.
@@ -13874,7 +14343,7 @@ mod tests {
     }
 
     /// The inverse of collapsing: expands one (possibly-collapsed) point back
-    /// into `observation_count` individual, uncollapsed points — simulating
+    /// into `observation_count` individual, uncollapsed points â€” simulating
     /// what a session's stored `rate_limits_history` looked like before
     /// #153 shipped (every point a run of exactly one). Timestamps are not
     /// reconstructed faithfully; only the point *count* matters to these
@@ -13899,7 +14368,7 @@ mod tests {
         // ledger with a pre-#153-shaped (uncollapsed) snapshot, then asks
         // rebuild_from_transcripts to re-parse the real transcript through
         // the real (post-#153) parser and durably rewrite it. This is the
-        // "did it actually work" check the field recording exists for —
+        // "did it actually work" check the field recording exists for â€”
         // asserting on the parser's own collapsing logic elsewhere is not
         // enough; this proves the rebuild path reaches it.
         let (_directory, store) = store();
@@ -14033,7 +14502,7 @@ mod tests {
     fn rebuild_cancellation_leaves_already_written_sessions_intact_and_unprocessed_ones_unchanged()
     {
         // Requirement: cancelling mid-rebuild must not lose or corrupt
-        // anything — everything already durably rewritten stays rewritten,
+        // anything â€” everything already durably rewritten stays rewritten,
         // and everything not yet reached is untouched.
         let (_directory, store) = store();
         let transcripts = tempdir().unwrap();
@@ -14072,7 +14541,7 @@ mod tests {
 
         // Cancel after exactly one session is durably rewritten. Which of
         // the two `stream_sessions` reaches first is not asserted on (it
-        // depends on wall-clock `last_seen_at_ms`, not test-controlled) —
+        // depends on wall-clock `last_seen_at_ms`, not test-controlled) â€”
         // only that cancellation stops *after* one and *before* the other,
         // regardless of which is which.
         let cancel_after = std::sync::atomic::AtomicUsize::new(0);
@@ -14134,7 +14603,7 @@ mod tests {
         );
 
         // A cancelled rebuild must still leave *this* process's ledger
-        // reads consistent immediately — it does not defer that to the next
+        // reads consistent immediately â€” it does not defer that to the next
         // restart's crash-safety check.
         assert!(!store.rollups_are_stale().unwrap());
     }
@@ -14145,10 +14614,10 @@ mod tests {
         // `rollups_stale` marker) protects any caller of `observe_bulk`/
         // `observe_bulk_batch`, not just a normal bulk scan. This test
         // bypasses `rebuild_from_transcripts` entirely and calls
-        // `observe_bulk` directly — simulating a rebuild killed so abruptly
+        // `observe_bulk` directly â€” simulating a rebuild killed so abruptly
         // (process kill, power loss) that not even its own graceful
         // cancellation cleanup (which `rebuild_from_transcripts` always runs,
-        // see the cancellation test above) ever executes — to prove the
+        // see the cancellation test above) ever executes â€” to prove the
         // store's own reopen-time check is what actually saves it, not
         // anything rebuild-specific.
         let directory = tempdir().unwrap();
@@ -14166,7 +14635,7 @@ mod tests {
                 .key;
             // Only this one goes through the deferred-rollup bulk path, the
             // same one `flush_rebuild_batch` uses, and only this one gets
-            // "rewritten" — mirroring a rebuild interrupted partway through
+            // "rewritten" â€” mirroring a rebuild interrupted partway through
             // its worklist.
             let outcome = store
                 .observe_bulk(Path::new("rewritten.jsonl"), &rewritten_fixture, generation)
@@ -14174,7 +14643,7 @@ mod tests {
             rewritten_key = outcome.stored.key;
             assert!(outcome.rollups_deferred);
             assert!(store.rollups_are_stale().unwrap());
-            // Dropped here without ever calling rebuild_rollups_if_stale —
+            // Dropped here without ever calling rebuild_rollups_if_stale â€”
             // the simulated hard kill. Nothing further is written to this
             // database file.
         }
@@ -14218,7 +14687,7 @@ mod tests {
         // shrink." This is the file-size half of that claim, exercised
         // end-to-end: write enough duplicate-heavy content that collapsing
         // it materially shrinks `session_json`, rebuild, VACUUM, and assert
-        // the on-disk file actually got smaller — not just its logical
+        // the on-disk file actually got smaller â€” not just its logical
         // content.
         let directory = tempdir().unwrap();
         let path = directory.path().join("history.sqlite3");
@@ -14247,7 +14716,7 @@ mod tests {
         // main file. A raw `PRAGMA wal_checkpoint` from a second connection
         // (WAL mode supports concurrent connections) folds everything
         // committed so far into the main file before the *before*
-        // measurement only — this is a fair, deterministic baseline (the
+        // measurement only â€” this is a fair, deterministic baseline (the
         // 60-session write loop above may or may not have tripped SQLite's
         // own opportunistic auto-checkpoint yet, and forcing one here just
         // removes that timing flakiness; it does not hide anything, since
@@ -14255,7 +14724,7 @@ mod tests {
         //
         // Issue #167: there is deliberately no matching checkpoint before
         // the *after* measurement. Production (`spawn_history_rebuild`)
-        // never checkpoints externally either — it calls `store.vacuum()`
+        // never checkpoints externally either â€” it calls `store.vacuum()`
         // and then reads `database_footprint()` directly, so this test must
         // do exactly that to measure what a user actually experiences. An
         // earlier version of this test *did* checkpoint here, which papered
@@ -14263,7 +14732,7 @@ mod tests {
         // entire database *through* the WAL, so without `vacuum()`
         // checkpointing itself, "after" lands in a freshly-regrown WAL and
         // can look larger than "before" even though the main file shrank
-        // exactly as claimed — which is precisely what shipped in v0.8.15.
+        // exactly as claimed â€” which is precisely what shipped in v0.8.15.
         let checkpoint = |path: &Path| {
             let connection = Connection::open(path).unwrap();
             connection
@@ -14289,7 +14758,7 @@ mod tests {
         assert!(
             total_after < total_before,
             "VACUUM must shrink the on-disk footprint after a rebuild shrinks its content, \
-             including checkpointing its own WAL growth back down — not just the main file: \
+             including checkpointing its own WAL growth back down â€” not just the main file: \
              before={total_before} after={total_after}"
         );
     }
@@ -14301,7 +14770,7 @@ mod tests {
         // cache. A populated cache still held whatever it cached before the
         // rebuild ran, and the very next scan trusts any row whose
         // `(size, mtime_ms)` still matches the file on disk without
-        // re-parsing it — so it replayed that stale, uncollapsed content
+        // re-parsing it â€” so it replayed that stale, uncollapsed content
         // straight back into the ledger through `observe_bulk_batch`, the
         // same write path `store::AppState::reconcile_scanned_batch_if_current`
         // uses for a real bulk scan's batches, undoing the rebuild's entire
@@ -14311,7 +14780,7 @@ mod tests {
         // duplicate-heavy transcripts, rebuilds, then runs a scan the same
         // way startup does (`scanner::scan_all` reconciled through
         // `observe_bulk_batch`), and asserts the stored `session_json`
-        // bytes are still reduced afterward — not just at the moment the
+        // bytes are still reduced afterward â€” not just at the moment the
         // rebuild finished.
         use crate::provider::{ProviderSource, ProviderSourceSet};
 
@@ -14351,7 +14820,7 @@ mod tests {
                 .unwrap();
 
             // Seed the scan cache with the SAME uncollapsed shape, keyed by
-            // this file's real, current (size, mtime) — exactly what a
+            // this file's real, current (size, mtime) â€” exactly what a
             // pre-rebuild scan would have cached, and what the very next
             // scan still finds unchanged on disk (the rebuild never writes
             // to the transcript files themselves).
@@ -14377,7 +14846,7 @@ mod tests {
         );
 
         // The scan that runs on the very next startup: same roots, same
-        // scan-cache file, no user action in between — exactly the field
+        // scan-cache file, no user action in between â€” exactly the field
         // recording's "4 minutes later" run. Reconciled through
         // `observe_bulk_batch` directly, the same durable-write call a real
         // bulk scan's batches go through.
@@ -14403,7 +14872,7 @@ mod tests {
             |_, _| {},
         );
         assert_eq!(report.files, SESSION_COUNT);
-        // Not just "bytes stayed low" — specifically because the scan hit
+        // Not just "bytes stayed low" â€” specifically because the scan hit
         // the cache row this rebuild refreshed, not because a key mismatch
         // silently forced every file through a cold re-parse instead (which
         // would also happen to produce correct output through today's
@@ -14432,7 +14901,7 @@ mod tests {
         // as `C:\users\...` over a disk that reports `C:\Users\...`).
         // `scanner::scan_all` always keys a cache row off `WalkDir`'s raw
         // path, which carries the *root's own* casing for the root
-        // portion — not necessarily the disk's — so a stale row cached
+        // portion â€” not necessarily the disk's â€” so a stale row cached
         // under a misconfigured root can differ, in exactly that segment,
         // from the canonical (disk-accurate) key
         // `resolve_scan_cache_key_and_stamp` resolves for the very same
@@ -14440,7 +14909,7 @@ mod tests {
         // second row and leave the real stale row completely untouched:
         // the next scan (against the same still-misconfigured root) would
         // hit it and replay pre-rebuild content straight back into the
-        // ledger — issue #174 reproducing in full, with this fix's own
+        // ledger â€” issue #174 reproducing in full, with this fix's own
         // `cache_hits` assertion above still green, because that test's
         // `tempdir()`-sourced root trivially already matches disk casing
         // and is blind to this.
@@ -14452,10 +14921,10 @@ mod tests {
         // stale row under a key no real disk casing would ever produce.
         //
         // `#[cfg(windows)]` is load-bearing, not incidental: on a
-        // case-sensitive filesystem (CI's `ubuntu-22.04` runner included —
+        // case-sensitive filesystem (CI's `ubuntu-22.04` runner included â€”
         // see `.github/workflows/ci.yml`), `misconfigured_root` would name
-        // a directory that genuinely does not exist, and — independent of
-        // that — `source_path_key`/`normalized_path_key` only fold case
+        // a directory that genuinely does not exist, and â€” independent of
+        // that â€” `source_path_key`/`normalized_path_key` only fold case
         // `cfg!(windows)`-conditionally, so two differently-cased strings
         // are not "the same normalized path" anywhere else. The bug this
         // pins is Windows-only by construction; there is no cross-platform
@@ -14533,7 +15002,7 @@ mod tests {
              after_rebuild={after_rebuild_bytes}"
         );
 
-        // The stale, wrongly-cased rows must be gone — not left beside a
+        // The stale, wrongly-cased rows must be gone â€” not left beside a
         // second, correctly-cased row the sweep wrote instead.
         let remaining_keys = cache.keys();
         for path in &misconfigured_paths {
@@ -14544,7 +15013,7 @@ mod tests {
             );
         }
 
-        // The scan that runs on the very next startup — crucially, against
+        // The scan that runs on the very next startup â€” crucially, against
         // the SAME misconfigured root: nothing about the user's config
         // changed just because a rebuild ran.
         let sources = ProviderSourceSet::try_new([ProviderSource::new(
@@ -14571,7 +15040,7 @@ mod tests {
         assert_eq!(report.files, SESSION_COUNT);
         // The deleted stale row can no longer be hit under the
         // misconfigured root's own key: every file must cold-reparse
-        // exactly once — the cost the sweep spends in exchange for never
+        // exactly once â€” the cost the sweep spends in exchange for never
         // leaving a stale row that would silently re-inflate the ledger.
         assert_eq!(
             report.cache_hits, 0,
@@ -14595,8 +15064,8 @@ mod tests {
         // 4,530 files, plus reading roughly 15 GB of source transcripts
         // against the cache's 2 GB") is explicitly flagged as something to
         // measure, not trust. This probe cannot reproduce a real 15 GB /
-        // 4,530-file corpus locally — no such corpus exists in this
-        // environment, and running against a real ledger is disallowed —
+        // 4,530-file corpus locally â€” no such corpus exists in this
+        // environment, and running against a real ledger is disallowed â€”
         // but it runs the same real parser and the same
         // `rebuild_from_transcripts` write path this feature actually ships,
         // at a per-file size representative of a real session, so the
