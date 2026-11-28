@@ -369,6 +369,7 @@ impl SessionParser {
             agent_path,
             agent_nickname,
             file_path: self.file_path.to_string_lossy().into_owned(),
+            gemini_source: None,
             source_availability: SourceAvailability::Present,
             lifecycle: crate::model::SessionLifecycle::Present,
             archived: self.archived,

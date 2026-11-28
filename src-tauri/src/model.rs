@@ -414,6 +414,15 @@ impl std::ops::AddAssign<&TokenTotals> for TokenTotals {
     }
 }
 
+/// Digest of all complete lines consumed from an append-only Gemini source.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct GeminiSourceProof {
+    pub bytes: u64,
+    pub sha256: [u8; 32],
+    /// Preserve the pre-revision first-event fingerprint, including purge keys.
+    pub first_legacy_event: Option<TokenHistoryPoint>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct LegacyTokenDelta {
     pub model_was_missing: bool,
@@ -641,6 +650,8 @@ pub struct Session {
     pub agent_path: Option<String>,
     pub agent_nickname: Option<String>,
     pub file_path: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gemini_source: Option<GeminiSourceProof>,
     /// Filesystem availability of `file_path`; retained sessions can be
     /// missing their original source without being deleted from storage.
     #[serde(default)]
@@ -1201,6 +1212,7 @@ pub(crate) mod tests {
             agent_path: None,
             agent_nickname: None,
             file_path: String::new(),
+            gemini_source: None,
             source_availability: SourceAvailability::Present,
             lifecycle: crate::model::SessionLifecycle::Present,
             archived: false,
@@ -1619,6 +1631,7 @@ pub(crate) mod tests {
             agent_path: None,
             agent_nickname: None,
             file_path: format!("{id}.jsonl"),
+            gemini_source: None,
             source_availability: SourceAvailability::Present,
             lifecycle: crate::model::SessionLifecycle::Present,
             archived: false,

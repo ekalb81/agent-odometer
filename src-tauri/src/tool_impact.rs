@@ -473,6 +473,7 @@ mod tests {
             agent_path: None,
             agent_nickname: None,
             file_path: format!("{id}.jsonl"),
+            gemini_source: None,
             source_availability: Default::default(),
             lifecycle: crate::model::SessionLifecycle::Present,
             archived: false,

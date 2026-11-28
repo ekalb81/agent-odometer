@@ -48,6 +48,8 @@ Schema 17 rebuilds the hourly token rollups directly from the retained SQLite fa
 
 Schema 18 can repair a retained Codex session from the ledger when the old parser charged usage without a change in the cumulative counter. Before clearing the flag, it verifies the remaining events against all six cumulative counters and confirms that the archived snapshot and each turn agree with the original facts. It then corrects events, turn and model totals, categories, and hourly rollups in one transaction, keeping legacy identity evidence for a source that returns. A session with conflicting or missing evidence stays flagged.
 
+Gemini CLI may append revised usage for the same assistant message. Odometer accounts the latest reported usage once at the message's original turn and timestamp. A verified source append can replace that session's token facts and hourly rollups while retaining its durable identity. A rescan can also repair older first-observation accounting when the available transcript covers the retained facts. If the transcript is unavailable, older retained totals reflect the usage previously recorded and may omit a message revision.
+
 ## Opt-in turn-receipt flow
 
 Turn receipts are a separate, default-off freshness path; they do not replace the watcher:
