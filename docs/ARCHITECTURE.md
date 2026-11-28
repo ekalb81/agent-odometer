@@ -174,12 +174,13 @@ Rollouts are append-only JSONL envelopes. Aggregate parsing currently cares abou
 - `session_meta`: identity, timestamps, working directory, originator/source, CLI/provider metadata, forks, and subagent lineage.
 - `turn_context`: active model, reasoning effort, collaboration mode, and turn identity.
 - `event_msg`: first user message, task lifecycle (including abort/rollback), thread settings/service tier, token counts, context window, plan, and credit balance.
+- `token_usage_record`: provider-measured usage of one response, identified by response and owning thread.
 
 Irrelevant `response_item` records are deliberately skipped because they dominate rollout size. Legacy `function_call` and current `custom_tool_call` records selectively fall through to full parsing for normalized telemetry; only call identity, tool name/kind, bounded MCP provider tags, bounded effective tool names, hashed target identity, outcome, duration, and output byte count survive. Provider and effective-tool tags are inferred from direct names and executed orchestration payloads, but the payload itself is discarded. The structural fast path still skips every other `response_item`/`compacted` line while advancing `last_event_at`.
 
 `SessionParser.byte_offset` advances only after a newline-terminated record. This is essential: the watcher may observe a file while its final JSON record is still being written.
 
-Each cumulative `total_token_usage` record contributes the usage above the amount already counted. A last-only `last_token_usage` record contributes immediately, and subsequent cumulative records reconcile with that amount. The same newly counted usage goes to the session totals, event history, model bucket, and active turn. Usage reported before the model is known retains its timestamp and is attributed to `unknown`, eligible for the configured fallback rate.
+Response-level usage retains the response timestamp and recorded turn and model. A later matching checkpoint confirms the response once, and an aligned cumulative checkpoint can confirm a contiguous sequence of older responses it includes. Older files still contribute usage from their cumulative and last-only token counts. Usage recorded without a model remains `unknown` and uses the configured fallback rate. The ledger retains the old checkpoint sequence as identity evidence for replacing an earlier parser’s facts only when the transcript covers their indexed history.
 
 Cached input and cache-creation input are disjoint subsets of input; reasoning output is included within output. The shared Rust pricing service subtracts the subsets before applying the ordinary input/output rates, then prices each subset at its own rate.
 

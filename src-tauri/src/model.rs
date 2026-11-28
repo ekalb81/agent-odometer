@@ -418,6 +418,15 @@ pub struct LegacyTokenDelta {
     pub delta: TokenTotals,
 }
 
+/// Source evidence for reconciling a Codex rollout across accounting versions.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+pub struct CodexUsageLineage {
+    /// What the checkpoint-only parser would have seen, in original order.
+    pub checkpoint_events: Vec<TokenHistoryPoint>,
+    /// Opaque response identities keyed by normalized event index.
+    pub response_ids: BTreeMap<usize, String>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct TokenHistoryPoint {
     pub timestamp: chrono::DateTime<chrono::Utc>,
@@ -682,6 +691,9 @@ pub struct Session {
     /// A missing entry uses the current event. A null entry had no legacy event.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub legacy_token_deltas: BTreeMap<usize, Option<LegacyTokenDelta>>,
+    /// Present after a Codex rollout provides response-level usage evidence.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub codex_usage_lineage: Option<CodexUsageLineage>,
     /// Provider-reported account quota snapshots. Full sessions only: list
     /// summaries intentionally omit this history.
     #[serde(default)]
@@ -1219,6 +1231,7 @@ pub(crate) mod tests {
             tokens_total: TokenTotals::default(),
             tokens_by_model: HashMap::new(),
             legacy_token_deltas: Default::default(),
+            codex_usage_lineage: None,
             tokens_history: history,
             rate_limits_history: Vec::new(),
             turns: Vec::new(),
@@ -1637,6 +1650,7 @@ pub(crate) mod tests {
                 delta(1_800 * turn_count as u64),
             )]),
             legacy_token_deltas: Default::default(),
+            codex_usage_lineage: None,
             tokens_history,
             rate_limits_history: vec![RateLimitSnapshotPoint {
                 timestamp: base,

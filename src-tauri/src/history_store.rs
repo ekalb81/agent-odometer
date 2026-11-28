@@ -67,6 +67,7 @@ pub use organization::{
 
 const SCHEMA_VERSION: i64 = 18;
 const SNAPSHOT_FORMAT_VERSION: i64 = 2;
+const CODEX_RESPONSE_SNAPSHOT_FORMAT: i64 = 3;
 /// Rollup grain for the durable-ledger read path (#107): every hour bucket
 /// is `floor(timestamp_ms / HOUR_MS)`, an integer that both Rust and the
 /// migration's SQL use identically so the two never disagree on bucketing.
@@ -4583,7 +4584,10 @@ fn reconcile_session(
             && incoming.tokens_history.len() >= stored.tokens_history.len()
             && provisional_metadata_matches(incoming, &stored)
             && source_histories_match(incoming, &stored, format_version);
-        if gaining_first_turn {
+        let proved_response_upgrade = incoming.codex_usage_lineage.is_some()
+            && format_version < CODEX_RESPONSE_SNAPSHOT_FORMAT
+            && checkpoint_upgrade_covers_snapshot(incoming, &stored, format_version);
+        if gaining_first_turn || proved_response_upgrade {
             transaction.execute(
                 "UPDATE durable_sessions SET first_event_fingerprint = ?2, last_seen_at_ms = ?3 WHERE session_key = ?1",
                 params![key, fingerprint, now],
@@ -4600,7 +4604,10 @@ fn reconcile_session(
         // replacement/truncation has no such binding.
         let incoming_artifact = source_artifact_key(transaction, identity, incoming, &key)?;
         let lacks_first_turn = !stored.turns.is_empty() && incoming.turns.is_empty();
-        if (lacks_first_turn || !fingerprint_is_final)
+        if (lacks_first_turn
+            || !fingerprint_is_final
+            || (format_version == CODEX_RESPONSE_SNAPSHOT_FORMAT
+                && incoming.codex_usage_lineage.is_none()))
             && !stored.tokens_history.is_empty()
             && !incoming.tokens_history.is_empty()
             && incoming.tokens_history.len() <= stored.tokens_history.len()
@@ -4700,10 +4707,10 @@ fn reconcile_session(
                 let stored: Session = serde_json::from_slice(&raw).with_context(|| {
                     format!("corrupt provisional durable session snapshot for {key}")
                 })?;
-                let incoming_count = if format == 1 {
-                    legacy_token_events(incoming).count()
-                } else {
-                    incoming.tokens_history.len()
+                let incoming_count = match format {
+                    1 => legacy_token_events(incoming).count(),
+                    SNAPSHOT_FORMAT_VERSION => checkpoint_token_events(incoming).len(),
+                    _ => incoming.tokens_history.len(),
                 };
                 (provisional_metadata_matches(incoming, &stored)
                     && stored.tokens_history.len() <= incoming_count
@@ -5461,7 +5468,28 @@ fn store_snapshot(
         if let Some(current_raw) = current_raw {
             let current: Session = serde_json::from_slice(&current_raw)
                 .with_context(|| format!("corrupt durable session snapshot for {key}"))?;
-            if prior_format == Some(1) && !incoming.legacy_token_deltas.is_empty() {
+            let format = prior_format.unwrap_or(SNAPSHOT_FORMAT_VERSION);
+            if incoming.codex_usage_lineage.is_some() && format < CODEX_RESPONSE_SNAPSHOT_FORMAT {
+                if !checkpoint_upgrade_covers_snapshot(incoming, &current, format) {
+                    return Ok(false);
+                }
+                if format == 1 {
+                    verify_replaced_token_facts(transaction, key, legacy_token_events(incoming))?;
+                } else {
+                    verify_replaced_token_facts(
+                        transaction,
+                        key,
+                        checkpoint_token_events(incoming).iter().map(Cow::Borrowed),
+                    )?;
+                }
+                clear_token_events(transaction, key)?;
+            } else if format == CODEX_RESPONSE_SNAPSHOT_FORMAT
+                && incoming.codex_usage_lineage.is_none()
+            {
+                // A stale source copy cannot write checkpoint-only facts over
+                // response-attributed ones after the archive upgrades.
+                return Ok(false);
+            } else if format == 1 && !incoming.legacy_token_deltas.is_empty() {
                 // A shorter copy can have more events after a reparse adds last-only calls.
                 let legacy_keys: Vec<_> = legacy_token_events(incoming)
                     .map(|point| token_event_key(&point))
@@ -5475,29 +5503,8 @@ fn store_snapshot(
                 if !source_histories_match(incoming, &current, 1) {
                     bail!("legacy token lineage changed while updating {key}");
                 }
-                // A legacy metadata overlay can be shorter than the facts it describes.
-                // Replace only facts whose indexed identity this source actually proves.
-                let mut facts = transaction.prepare(
-                    "SELECT event_index, event_key FROM durable_token_events WHERE session_key = ?1",
-                )?;
-                let mut rows = facts.query([key])?;
-                while let Some(row) = rows.next()? {
-                    let index = usize::try_from(row.get::<_, i64>(0)?)?;
-                    let event_key: String = row.get(1)?;
-                    if legacy_keys.get(index) != Some(&event_key) {
-                        bail!("source does not cover retained token facts for {key}");
-                    }
-                }
-                drop(rows);
-                drop(facts);
-                transaction.execute(
-                    "DELETE FROM durable_token_events WHERE session_key = ?1",
-                    [key],
-                )?;
-                transaction.execute(
-                    "DELETE FROM rollup_token_totals WHERE session_key = ?1",
-                    [key],
-                )?;
+                verify_replaced_token_facts(transaction, key, legacy_token_events(incoming))?;
+                clear_token_events(transaction, key)?;
             } else if !source_snapshot_is_monotonic(incoming, &current) {
                 return Ok(false);
             }
@@ -5506,6 +5513,9 @@ fn store_snapshot(
     let next_version = version + 1;
     let format_version = match policy {
         SnapshotPolicy::MetadataOverlay => prior_format.unwrap_or(SNAPSHOT_FORMAT_VERSION),
+        SnapshotPolicy::Source if incoming.codex_usage_lineage.is_some() => {
+            CODEX_RESPONSE_SNAPSHOT_FORMAT
+        }
         SnapshotPolicy::Source => SNAPSHOT_FORMAT_VERSION,
     };
     transaction.execute(
@@ -5543,6 +5553,40 @@ fn store_snapshot(
     )?;
     lifecycle::store_summary(transaction, key, incoming)?;
     Ok(true)
+}
+
+fn verify_replaced_token_facts<'a>(
+    transaction: &Transaction<'_>,
+    key: &str,
+    projected: impl Iterator<Item = Cow<'a, TokenHistoryPoint>>,
+) -> Result<()> {
+    // A legacy display snapshot can be shorter than the facts it describes.
+    // Replacing the projection is safe only if every indexed fact is proved.
+    let keys: Vec<_> = projected.map(|point| token_event_key(&point)).collect();
+    let mut facts = transaction.prepare(
+        "SELECT event_index, event_key FROM durable_token_events WHERE session_key = ?1",
+    )?;
+    let mut rows = facts.query([key])?;
+    while let Some(row) = rows.next()? {
+        let index = usize::try_from(row.get::<_, i64>(0)?)?;
+        let event_key: String = row.get(1)?;
+        if keys.get(index) != Some(&event_key) {
+            bail!("source does not cover retained token facts for {key}");
+        }
+    }
+    Ok(())
+}
+
+fn clear_token_events(transaction: &Transaction<'_>, key: &str) -> Result<()> {
+    transaction.execute(
+        "DELETE FROM durable_token_events WHERE session_key = ?1",
+        [key],
+    )?;
+    transaction.execute(
+        "DELETE FROM rollup_token_totals WHERE session_key = ?1",
+        [key],
+    )?;
+    Ok(())
 }
 
 fn store_token_events(
@@ -6170,10 +6214,17 @@ fn is_legacy_claude_subagent(session: &Session) -> bool {
             .is_some_and(|parent| !parent.trim().is_empty())
 }
 
+fn checkpoint_token_events(session: &Session) -> &[TokenHistoryPoint] {
+    session
+        .codex_usage_lineage
+        .as_ref()
+        .map(|lineage| lineage.checkpoint_events.as_slice())
+        .unwrap_or(&session.tokens_history)
+}
+
 /// Reconstructs only the identity fields an older parser would have emitted.
 fn legacy_token_events(session: &Session) -> impl Iterator<Item = Cow<'_, TokenHistoryPoint>> {
-    session
-        .tokens_history
+    checkpoint_token_events(session)
         .iter()
         .enumerate()
         .filter_map(
@@ -6200,7 +6251,35 @@ fn source_histories_match(incoming: &Session, stored: &Session, stored_format: i
             .zip(legacy_token_events(stored))
             .all(|(left, right)| token_event_signature(&left) == token_event_signature(&right));
     }
-    histories_share_lineage(&incoming.tokens_history, &stored.tokens_history)
+    match (&incoming.codex_usage_lineage, &stored.codex_usage_lineage) {
+        (Some(left), Some(right)) => {
+            let shared = incoming
+                .tokens_history
+                .len()
+                .min(stored.tokens_history.len());
+            left.response_ids
+                .range(..shared)
+                .eq(right.response_ids.range(..shared))
+                && histories_share_lineage(&incoming.tokens_history, &stored.tokens_history)
+        }
+        _ => histories_share_lineage(
+            checkpoint_token_events(incoming),
+            checkpoint_token_events(stored),
+        ),
+    }
+}
+
+fn checkpoint_upgrade_covers_snapshot(incoming: &Session, stored: &Session, format: i64) -> bool {
+    let checkpoint_count = if format == 1 {
+        legacy_token_events(incoming).count()
+    } else {
+        checkpoint_token_events(incoming).len()
+    };
+    checkpoint_count >= stored.tokens_history.len()
+        && incoming.last_event_at >= stored.last_event_at
+        && !(incoming.turns.is_empty() && !stored.turns.is_empty())
+        && provisional_metadata_matches(incoming, stored)
+        && source_histories_match(incoming, stored, format)
 }
 
 fn histories_share_lineage(left: &[TokenHistoryPoint], right: &[TokenHistoryPoint]) -> bool {
@@ -7220,6 +7299,7 @@ mod tests {
             tokens_total: first.delta.clone(),
             tokens_by_model: HashMap::new(),
             legacy_token_deltas: Default::default(),
+            codex_usage_lineage: None,
             tokens_history: vec![first],
             rate_limits_history: Vec::<RateLimitSnapshotPoint>::new(),
             turns: Vec::<TurnInfo>::new(),
