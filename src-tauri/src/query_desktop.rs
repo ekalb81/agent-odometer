@@ -228,10 +228,16 @@ pub fn price_turn(
 }
 
 pub fn price_session_details(
-    session: Session,
+    mut session: Session,
     rates: &RateCard,
     now: DateTime<Utc>,
 ) -> SessionDetails {
+    // Source proofs and event-to-worktree mappings are consumed in the archive.
+    session.gemini_source = None;
+    session.claude_worktree_history = None;
+    if session.codex_usage_lineage.take().is_some() {
+        session.legacy_token_deltas.clear();
+    }
     let harness = session.harness.as_str();
     let history: Vec<_> = session
         .tokens_history
@@ -365,9 +371,6 @@ pub fn price_session_details(
     let dated_included_allowance = is_codex
         .then(|| time_aware_surface(&session, rates, PricingSurface::CodexIncludedAllowance))
         .flatten();
-    // Keep the raw-source digest in the local archive and scan cache.
-    let mut session = session;
-    session.gemini_source = None;
     SessionDetails {
         session,
         pricing: SessionPricing {
