@@ -381,6 +381,56 @@ mod tests {
     }
 
     #[test]
+    fn project_report_honors_merges_and_provider_scope_without_counting_retained_text() {
+        use crate::{history_store::HistoryStore, model::ResidentSession};
+        use std::sync::Arc;
+
+        let temp = tempfile::tempdir().unwrap();
+        let history = Arc::new(HistoryStore::open(&temp.path().join("history.sqlite")).unwrap());
+        history.merge_project("repo:old", "repo:current").unwrap();
+        let state = AppState::new();
+        state.set_history_ready(Some(history));
+        state.scanned.store(true, Ordering::Release);
+
+        for (id, provider, project, parent) in [
+            ("live", "codex", "repo:current", None),
+            ("merged", "codex", "repo:old", None),
+            ("other-provider", "claude_code", "repo:current", None),
+            ("subagent", "codex", "repo:old", Some("live")),
+            ("other-project", "codex", "repo:unrelated", None),
+        ] {
+            let mut summary = session(id, provider);
+            summary.project_key = Some(project.into());
+            summary.parent_thread_id = parent.map(str::to_owned);
+            state.sessions.insert(
+                summary.storage_id.clone(),
+                Arc::new(ResidentSession {
+                    summary,
+                    newest_rate_limit_point: None,
+                    rate_limits_history_len: 0,
+                }),
+            );
+        }
+
+        let result = report(
+            &state,
+            RepeatedPromptsRequest {
+                project_key: "repo:current".into(),
+                provider: Some("codex".into()),
+            },
+        )
+        .unwrap();
+        assert!(
+            result.groups.is_empty(),
+            "retained previews are not exact prompt evidence"
+        );
+        assert_eq!(result.coverage.project_sessions, 2);
+        assert_eq!(result.coverage.unavailable_sessions, 2);
+        assert_eq!(result.coverage.unscanned_sessions, 0);
+        assert!(!result.coverage.limit_reached);
+    }
+
+    #[test]
     fn counts_exact_complete_text_and_distinct_sessions_only() {
         let codex_session = session("first", "codex");
         let claude = session("second", "claude_code");
