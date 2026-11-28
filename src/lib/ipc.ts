@@ -105,6 +105,11 @@ export function getSessionDetails(sessionId: string): Promise<Session | null> {
 export function getTranscriptPage(request: TranscriptRequest): Promise<TranscriptPage> {
   return invoke<TranscriptPage>('get_transcript_page', { request });
 }
+/** Explicit desktop-only report for one project. Prompt examples remain ephemeral. */
+export function getRepeatedPrompts(request: import('./types').RepeatedPromptsRequest): Promise<import('./types').RepeatedPromptsReport> {
+  return invoke('get_repeated_prompts', { request });
+}
+
 /** Explicit bounded execution metadata; source bodies remain in Rust. */
 export function getExecutionPage(request: TranscriptRequest): Promise<ExecutionPage> {
   return invoke<ExecutionPage>('get_execution_page', { request });

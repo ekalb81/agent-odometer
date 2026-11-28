@@ -48,6 +48,7 @@ pub mod quota_accounts;
 pub mod quota_live;
 pub mod quota_store;
 pub mod rates;
+mod repeated_prompts;
 pub mod report_cli;
 mod report_output;
 pub mod scan_cache;
@@ -166,6 +167,7 @@ pub fn run() {
             get_widget_snapshot,
             get_session_details,
             get_transcript_page,
+            commands::get_repeated_prompts,
             commands::get_execution_page,
             search_session_content,
             search_across_session_content,

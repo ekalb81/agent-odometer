@@ -614,7 +614,7 @@ fn serialized_len(value: &Value) -> u64 {
 /// not a tool result, not meta/caveat noise, not subagent (sidechain)
 /// traffic, and not local slash-command echo. Inside a subagent transcript
 /// every record is sidechain, so the filter is waived there.
-fn extract_user_prompt(root: &Value, allow_sidechain: bool) -> Option<String> {
+pub(crate) fn extract_user_prompt(root: &Value, allow_sidechain: bool) -> Option<String> {
     if !allow_sidechain && root.get("isSidechain").and_then(Value::as_bool) == Some(true) {
         return None;
     }

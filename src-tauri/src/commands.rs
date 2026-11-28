@@ -860,6 +860,18 @@ pub async fn get_transcript_page(
     .map_err(|_| "transcript_reader_unavailable".to_owned())
 }
 
+/// Reads prompt text only for an explicitly selected project. The response is ephemeral.
+#[tauri::command]
+pub async fn get_repeated_prompts(
+    state: State<'_, Arc<AppState>>,
+    request: crate::repeated_prompts::RepeatedPromptsRequest,
+) -> Result<crate::repeated_prompts::RepeatedPromptsReport, String> {
+    let state = state.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || crate::repeated_prompts::report(&state, request))
+        .await
+        .map_err(|_| "Repeated prompts are unavailable.".to_owned())?
+}
+
 /// Board metadata only; bounded source bodies are discarded before IPC serialization.
 #[tauri::command]
 pub async fn get_execution_page(
@@ -4769,7 +4781,7 @@ pub(crate) struct ProjectBudgetScope {
 }
 
 impl ProjectBudgetScope {
-    fn includes(&self, session: &SessionSummary, project_key: &str) -> bool {
+    pub(crate) fn includes(&self, session: &SessionSummary, project_key: &str) -> bool {
         let effective = self
             .sessions
             .get(&session.storage_id)

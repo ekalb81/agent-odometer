@@ -41,6 +41,7 @@
   import HumanOutcomes from './HumanOutcomes.svelte';
   import ToolImpact from './ToolImpact.svelte';
   import WorkflowIntelligence from './WorkflowIntelligence.svelte';
+  import RepeatedPrompts from './RepeatedPrompts.svelte';
   import SpeedMonitor from './SpeedMonitor.svelte';
   import CalendarActivity from './CalendarActivity.svelte';
   import PeriodComparison from './PeriodComparison.svelte';
@@ -348,6 +349,20 @@
     }
     return [...groups.values()].sort((a, b) => a.label.localeCompare(b.label));
   })());
+
+  const promptProjects = $derived.by(() => {
+    if (!changesVisible) return [];
+    const projects = new Map<string, { key: string; label: string }>();
+    for (const session of allSessions) {
+      if (session.parent_thread_id) continue;
+      const resolved = projectStore.forSession(session);
+      const key = resolved?.project_key ?? session.project_key;
+      if (key && !projects.has(key)) {
+        projects.set(key, { key, label: resolved?.label ?? session.project_label ?? key });
+      }
+    }
+    return [...projects.values()].sort((a, b) => a.label.localeCompare(b.label) || a.key.localeCompare(b.key));
+  });
 
   // True when the user has narrowed by date — drives whether per-session
   // tokens and costs are "all-time" or scoped to the visible window.
@@ -2370,6 +2385,15 @@
       {/if}
       {#if visitedAnalytics.has('changes')}
         <div hidden={analyticsGroup !== 'changes'} class="analytics-content flex-1 min-h-0 overflow-y-auto p-4 space-y-3" data-analytics-group="changes">
+      {#if changesVisible}
+        <RepeatedPrompts
+          projects={promptProjects}
+          projectLoaded={projectStore.loaded}
+          projectError={projectStore.error}
+          projectRevision={projectStore.revision}
+          provider={harness === 'all' ? null : harness}
+        />
+      {/if}
       <WorkflowIntelligence active={changesVisible} sessionIds={analyticsSessionIds} onReview={reviewFindingSession} />
 
       <details class="bg-card border border-edge rounded-lg px-3 py-2">

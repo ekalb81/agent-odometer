@@ -588,6 +588,28 @@ mockIPC((cmd, payload) => {
       return Object.fromEntries(visibleFixtures().filter(f => ids.has(summary(f).storage_id))
         .map(f => [summary(f).storage_id, { ...mockSummaryPricing(pricingKey(f)), tokens: summary(f).tokens_total, category_totals: summary(f).category_totals }]));
     }
+    case 'get_repeated_prompts': {
+      const { request } = payload as { request: import('./lib/types').RepeatedPromptsRequest };
+      const sessions = visibleFixtures().map(summary).filter(session =>
+        !session.parent_thread_id &&
+        (!request.provider || session.harness === request.provider) &&
+        (projectAssignments.get(session.storage_id) ?? session.project_key) === request.project_key,
+      );
+      const source = sessions[0];
+      const groups = source && sessions.length > 1 ? [{
+        text: 'Update the greeting in the synthetic demo.',
+        occurrences: sessions.length, sessions: sessions.length,
+        session_id: source.storage_id, record_id: 'synthetic:0',
+      }] : [];
+      return {
+        groups, repeated_groups: groups.length,
+        coverage: {
+          project_sessions: sessions.length, complete_sessions: sessions.length,
+          partial_sessions: 0, unavailable_sessions: 0, unscanned_sessions: 0,
+          scope_complete: true, limit_reached: false,
+        },
+      };
+    }
     case 'get_transcript_page': {
       const page = transcriptFixture((payload as { request: TranscriptRequest }).request);
       return visualScenario === 'content-search-retained'

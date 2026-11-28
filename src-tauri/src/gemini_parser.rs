@@ -379,7 +379,7 @@ impl GeminiSessionParser {
 
 /// Extracts the plain-text prompt from a `user` record's `content`, which is
 /// either a bare string or an array of `{"text": "..."}` parts.
-fn user_message_text(root: &Value) -> Option<String> {
+pub(crate) fn user_message_text(root: &Value) -> Option<String> {
     match root.get("content")? {
         Value::String(s) if !s.trim().is_empty() => Some(s.clone()),
         Value::Array(parts) => {

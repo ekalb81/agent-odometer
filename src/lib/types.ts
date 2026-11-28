@@ -1464,6 +1464,33 @@ export interface TranscriptContentScope {
   tool_results: boolean;
 }
 
+export interface RepeatedPromptsRequest {
+  project_key: string;
+  provider: string | null;
+}
+
+export interface RepeatedPrompt {
+  text: string;
+  occurrences: number;
+  sessions: number;
+  session_id: string;
+  record_id: string;
+}
+
+export interface RepeatedPromptsReport {
+  groups: RepeatedPrompt[];
+  repeated_groups: number;
+  coverage: {
+    project_sessions: number;
+    complete_sessions: number;
+    partial_sessions: number;
+    unavailable_sessions: number;
+    unscanned_sessions: number;
+    scope_complete: boolean;
+    limit_reached: boolean;
+  };
+}
+
 export type TranscriptSearchTarget =
   | { kind: 'source_record'; session_id: string; record_id: string; block_index: number }
   | { kind: 'retained_turn'; session_id: string; session_identity: string; snapshot_revision: string; turn_id: string; field: 'user_message' | 'last_agent_message' };
