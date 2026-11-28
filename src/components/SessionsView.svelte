@@ -43,6 +43,7 @@
   import WorkflowIntelligence from './WorkflowIntelligence.svelte';
   import SpeedMonitor from './SpeedMonitor.svelte';
   import CalendarActivity from './CalendarActivity.svelte';
+  import PeriodComparison from './PeriodComparison.svelte';
   import { calendarFilterValue, type ActivityDay } from '../lib/calendarActivity';
   import { measureAsync, measureNextPaint } from '../lib/performance';
   import { clearRenderedSessionRows, publishRenderedSessionRows } from '../lib/paintContext';
@@ -2274,6 +2275,8 @@
         projectError={projectStore.error}
         onbucket={selectCalendarDay}
       />
+      <PeriodComparison active={usageVisible} sessionIds={analyticsSessionIds} sessions={filteredNoDate}
+        projects={calendarProjects} projectLoaded={projectStore.loaded} projectError={projectStore.error} onReview={reviewFindingSession} />
       <SubscriptionUsage
         active={usageVisible}
         {harness}

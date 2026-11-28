@@ -139,6 +139,13 @@ export function sessionsInRanges(
   });
 }
 
+export function compareUsagePeriods(
+  ranges: { from: string; to: string }[],
+  sessionIds: string[],
+): Promise<Record<string, RangeTotals>[]> {
+  return invoke<Record<string, RangeTotals>[]>('sessions_in_ranges', { ranges, sessionIds, includeRecordedModelCalls: true });
+}
+
 /** Most-recent provider-reported subscription-usage snapshot per harness.
  *  Omits harnesses with no rate-limit history (Claude Code transcripts, today). */
 export function getSubscriptionUsage(): Promise<SubscriptionUsageEntry[]> {

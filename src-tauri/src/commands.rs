@@ -1080,6 +1080,7 @@ pub async fn sessions_in_ranges(
     ranges: Vec<RangeBounds>,
     session_ids: Option<Vec<String>>,
     aggregate_session_ids: Option<Vec<String>>,
+    include_recorded_model_calls: Option<bool>,
 ) -> Result<Vec<HashMap<String, RangeTotals>>, String> {
     let started = Instant::now();
     if ranges.len() > 64 {
@@ -1094,6 +1095,16 @@ pub async fn sessions_in_ranges(
         .iter()
         .map(|r| Ok((parse(&r.from)?, parse(&r.to)?)))
         .collect::<Result<Vec<_>, String>>()?;
+    let include_recorded_model_calls = include_recorded_model_calls.unwrap_or(false);
+    if include_recorded_model_calls
+        && (bounds.len() != 2
+            || bounds.iter().any(|(from, to)| match (from, to) {
+                (Some(from), Some(to)) => from > to,
+                _ => true,
+            }))
+    {
+        return Err("period comparison requires two bounded windows".into());
+    }
     let app_state = state.inner().clone();
     let keys: Vec<String> = match session_ids {
         Some(ids) => ids,
@@ -1132,6 +1143,7 @@ pub async fn sessions_in_ranges(
             &bounds,
             &get_rates(),
             Utc::now(),
+            include_recorded_model_calls,
         )
     })
     .await
@@ -1165,6 +1177,7 @@ pub(crate) fn range_totals_for_sessions(
     bounds: &[crate::model::RangeWindow],
     rates: &RateCard,
     now: DateTime<Utc>,
+    include_recorded_model_calls: bool,
 ) -> Result<(PricedRangeMaps, &'static str), String> {
     if matches!(state.history_readiness(), HistoryReadinessKind::Pending) {
         return Err("durable history is still preparing; retry shortly".into());
@@ -1176,9 +1189,12 @@ pub(crate) fn range_totals_for_sessions(
         return Err(unverified());
     }
     let history = state.history_ready().ok_or_else(unverified)?;
-    let mut out = history
-        .range_totals_multi_for_scope(&keys, &aggregate_keys, bounds)
-        .map_err(|error| error.to_string())?;
+    let mut out = if include_recorded_model_calls {
+        history.range_totals_with_recorded_model_calls(&keys, &aggregate_keys, bounds)
+    } else {
+        history.range_totals_multi_for_scope(&keys, &aggregate_keys, bounds)
+    }
+    .map_err(|error| error.to_string())?;
     if aggregate_keys.iter().any(|key| state.ledger_is_stale(key)) {
         return Err(unverified());
     }
@@ -3761,6 +3777,7 @@ mod tests {
     fn range_filter_keeps_tool_only_observations() {
         let range = RangeTotals {
             pricing: None,
+            recorded_model_calls: None,
             tokens: TokenTotals::default(),
             buckets: Vec::new(),
             tool_metrics: ToolMetrics {

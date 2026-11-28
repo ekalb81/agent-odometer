@@ -387,6 +387,8 @@ export interface RangeTotals {
   /** Authoritative server estimate for this event window.
    * Absent in raw aggregates, older payloads, or when provider identity is unknown. */
   pricing?: RangePricing;
+  /** Usage-bearing model requests with per-request evidence. Included only for a supported period comparison. */
+  recorded_model_calls?: number;
   tokens: TokenTotals;
   buckets: TierBucket[];
   tool_metrics: ToolMetrics;

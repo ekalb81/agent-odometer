@@ -600,6 +600,7 @@ impl HistoryStore {
             };
             let range = out.entry(provider).or_insert_with(|| RangeTotals {
                 pricing: None,
+                recorded_model_calls: None,
                 tokens: TokenTotals::default(),
                 buckets: Vec::new(),
                 tool_metrics: ToolMetrics::default(),
@@ -1930,9 +1931,16 @@ impl HistoryStore {
         aggregate_keys: &[String],
         windows: &[RangeWindow],
     ) -> Result<Vec<HashMap<String, RangeTotals>>> {
-        self.range_totals_multi_for_scope_impl(session_keys, aggregate_keys, windows, None, || {
-            Ok(())
-        })
+        self.range_totals_multi_for_scope_impl(session_keys, aggregate_keys, windows, None, false)
+    }
+
+    pub(crate) fn range_totals_with_recorded_model_calls(
+        &self,
+        session_keys: &[String],
+        aggregate_keys: &[String],
+        windows: &[RangeWindow],
+    ) -> Result<Vec<HashMap<String, RangeTotals>>> {
+        self.range_totals_multi_for_scope_impl(session_keys, aggregate_keys, windows, None, true)
     }
 
     pub(crate) fn range_totals_multi_with_control(
@@ -1941,7 +1949,7 @@ impl HistoryStore {
         windows: &[RangeWindow],
         control: &QueryControl,
     ) -> Result<Vec<HashMap<String, RangeTotals>>> {
-        self.range_totals_multi_for_scope_impl(keys, keys, windows, Some(control), || Ok(()))
+        self.range_totals_multi_for_scope_impl(keys, keys, windows, Some(control), false)
     }
 
     fn range_totals_multi_for_scope_impl(
@@ -1950,11 +1958,10 @@ impl HistoryStore {
         aggregate_keys: &[String],
         windows: &[RangeWindow],
         provided: Option<&QueryControl>,
-        after_proof: impl FnOnce() -> Result<()>,
+        include_recorded_model_calls: bool,
     ) -> Result<Vec<HashMap<String, RangeTotals>>> {
         let (connection, control) = self.accounting_reader_with_control(provided)?;
         self.prove_accounting_on(&connection, aggregate_keys, windows, &control)?;
-        after_proof()?;
         let scope: std::collections::HashSet<_> = aggregate_keys.iter().collect();
         let fetched: std::collections::HashSet<_> = session_keys.iter().collect();
         if fetched.len() != session_keys.len()
@@ -1962,8 +1969,74 @@ impl HistoryStore {
         {
             return Err(AccountingIntegrityError::Unverified.into());
         }
-        self.range_totals_multi_on(&connection, &control, session_keys, windows)
-            .map_err(AccountingIntegrityError::from_query)
+        let mut totals = self
+            .range_totals_multi_on(&connection, &control, session_keys, windows)
+            .map_err(AccountingIntegrityError::from_query)?;
+        if include_recorded_model_calls {
+            Self::attach_recorded_model_calls(&connection, &control, windows, &mut totals)
+                .map_err(AccountingIntegrityError::from_query)?;
+        }
+        Ok(totals)
+    }
+
+    /// Claude and Gemini write at most one positive-usage event per unique
+    /// assistant message ID. Codex token_count events include cumulative
+    /// snapshots and carry-over, so they cannot establish a call denominator.
+    fn attach_recorded_model_calls(
+        connection: &Connection,
+        control: &QueryControl,
+        windows: &[RangeWindow],
+        totals: &mut [HashMap<String, RangeTotals>],
+    ) -> Result<()> {
+        // Cap the extra raw-event work across both periods. The priced rollups
+        // stay usable when a comparison exceeds the evidence budget.
+        let mut remaining = 200_000u64;
+        let mut counts = Vec::new();
+        let mut statement = connection.prepare_cached(
+            "SELECT count(*), count(request_input_tokens)
+             FROM (
+               SELECT request_input_tokens
+               FROM durable_token_events INDEXED BY durable_token_events_session_timestamp_idx
+               WHERE session_key = ?1 AND timestamp_ms BETWEEN ?2 AND ?3
+                 AND (input_tokens > 0 OR output_tokens > 0 OR total_tokens > 0)
+               LIMIT ?4
+             )",
+        )?;
+        for (index, ((from, to), window)) in windows.iter().zip(totals.iter()).enumerate() {
+            let (Some(from), Some(to)) = (from, to) else {
+                continue;
+            };
+            for key in window.keys() {
+                if !matches!(key.split_once(':'), Some(("claude_code" | "gemini_cli", _))) {
+                    continue;
+                }
+                control.check()?;
+                let (usage_events, calls): (u64, u64) = statement.query_row(
+                    params![
+                        key,
+                        from.timestamp_millis(),
+                        to.timestamp_millis(),
+                        remaining + 1
+                    ],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )?;
+                if usage_events > remaining {
+                    // Drop all call counts so the optional evidence remains
+                    // independent of the order of the session hash maps.
+                    return Ok(());
+                }
+                remaining -= usage_events;
+                if calls == usage_events {
+                    counts.push((index, key.clone(), calls));
+                }
+            }
+        }
+        for (index, key, count) in counts {
+            if let Some(range) = totals[index].get_mut(&key) {
+                range.recorded_model_calls = Some(count);
+            }
+        }
+        Ok(())
     }
 
     fn range_totals_multi_on(
@@ -3022,6 +3095,7 @@ fn compute_range_totals(
 
     RangeTotals {
         pricing: None,
+        recorded_model_calls: None,
         tokens,
         buckets,
         tool_metrics: all_counters,
@@ -8025,6 +8099,54 @@ mod tests {
         ];
         fixture.last_event_at = timestamp("2026-01-02T09:30:00Z");
         fixture
+    }
+
+    #[test]
+    fn period_comparison_counts_only_proven_usage_bearing_model_calls() {
+        let (_directory, store) = store();
+        let mut claude = session("claude-period-calls", 100);
+        claude.harness = crate::provider::claude_code_provider_id();
+        claude.storage_id = crate::model::storage_id_for_session(&claude.harness, &claude.id);
+        append_event(&mut claude, 200, "2026-01-01T01:00:00Z");
+        append_event(&mut claude, 300, "2026-01-01T02:00:00Z");
+        claude.tokens_history[2].request_input_tokens = None;
+        let codex = session("codex-period-calls", 100);
+        let generation = store.begin_scan().unwrap().max(1);
+        let claude_key = store
+            .observe(Path::new("claude-period-calls.jsonl"), &claude, generation)
+            .unwrap()
+            .key;
+        let codex_key = store
+            .observe(Path::new("codex-period-calls.jsonl"), &codex, generation)
+            .unwrap()
+            .key;
+        let windows = [
+            (
+                Some(timestamp("2026-01-01T00:00:01Z")),
+                Some(timestamp("2026-01-01T01:00:00Z")),
+            ),
+            (
+                Some(timestamp("2026-01-01T01:00:00Z")),
+                Some(timestamp("2026-01-01T02:00:00Z")),
+            ),
+        ];
+        let keys = [claude_key.clone(), codex_key.clone()];
+        let result = store
+            .range_totals_with_recorded_model_calls(&keys, &keys, &windows)
+            .unwrap();
+        assert_eq!(result[0][&claude_key].recorded_model_calls, Some(2));
+        assert_eq!(result[1][&claude_key].recorded_model_calls, None);
+        assert_eq!(result[0][&codex_key].recorded_model_calls, None);
+        let ordinary = store.range_totals_multi(&keys, &windows).unwrap();
+        assert_eq!(ordinary[0][&claude_key].recorded_model_calls, None);
+        assert_eq!(
+            ordinary[0][&claude_key].tokens,
+            result[0][&claude_key].tokens
+        );
+        assert_eq!(
+            ordinary[1][&claude_key].tokens,
+            result[1][&claude_key].tokens
+        );
     }
 
     #[test]

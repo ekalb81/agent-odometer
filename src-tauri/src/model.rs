@@ -731,6 +731,9 @@ pub struct RangeTotals {
     /// Response-only derived pricing; raw aggregates and older payloads omit it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pricing: Option<crate::query::RangePricing>,
+    /// Response-only model call evidence for a period comparison.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recorded_model_calls: Option<u64>,
     /// Sum of all event deltas in range (including events with no model yet).
     pub tokens: TokenTotals,
     /// Priceable usage in range, grouped by (model, tier). Events without a
@@ -1144,6 +1147,7 @@ impl Session {
             };
             results.push(RangeTotals {
                 pricing: None,
+                recorded_model_calls: None,
                 tokens,
                 buckets,
                 tool_metrics,
