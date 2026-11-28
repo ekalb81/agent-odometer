@@ -65,7 +65,7 @@ pub use organization::{
     RecordBookmarkList, SavedSearch, SavedSearchDefinition, SessionAnnotation,
 };
 
-const SCHEMA_VERSION: i64 = 18;
+const SCHEMA_VERSION: i64 = 19;
 const SNAPSHOT_FORMAT_VERSION: i64 = 2;
 /// Rollup grain for the durable-ledger read path (#107): every hour bucket
 /// is `floor(timestamp_ms / HOUR_MS)`, an integer that both Rust and the
@@ -75,19 +75,19 @@ const HOUR_MS: i64 = 3_600_000;
 // CROSS JOIN retains the session-first index access path. Both edge branches
 // use a separate bounded seek, avoiding an OR that only indexes session_key.
 const TOKEN_TOTALS_BY_PROVIDER_SQL: &str = "WITH usage AS (
-    SELECT r.session_key, COALESCE(r.model, '') AS model, COALESCE(r.service_tier, '') AS service_tier, r.input_tokens, r.cached_input_tokens, r.output_tokens, r.reasoning_output_tokens, r.total_tokens, r.cache_creation_input_tokens
+    SELECT r.session_key, COALESCE(r.model, '') AS model, COALESCE(r.service_tier, '') AS service_tier, r.input_tokens, r.cached_input_tokens, r.output_tokens, r.reasoning_output_tokens, r.total_tokens, r.cache_creation_input_tokens, r.cache_creation_5m_input_tokens, r.cache_creation_1h_input_tokens
     FROM durable_sessions d CROSS JOIN rollup_token_totals r INDEXED BY rollup_token_totals_key_idx
     WHERE r.session_key = d.session_key AND r.hour_bucket BETWEEN ?1 AND ?2
     UNION ALL
-    SELECT r.session_key, COALESCE(r.model, '') AS model, COALESCE(r.service_tier, '') AS service_tier, r.input_tokens, r.cached_input_tokens, r.output_tokens, r.reasoning_output_tokens, r.total_tokens, r.cache_creation_input_tokens
+    SELECT r.session_key, COALESCE(r.model, '') AS model, COALESCE(r.service_tier, '') AS service_tier, r.input_tokens, r.cached_input_tokens, r.output_tokens, r.reasoning_output_tokens, r.total_tokens, r.cache_creation_input_tokens, r.cache_creation_5m_input_tokens, r.cache_creation_1h_input_tokens
     FROM durable_sessions d CROSS JOIN durable_token_events r INDEXED BY durable_token_events_session_timestamp_idx
     WHERE r.session_key = d.session_key AND r.timestamp_ms BETWEEN ?3 AND ?4
     UNION ALL
-    SELECT r.session_key, COALESCE(r.model, '') AS model, COALESCE(r.service_tier, '') AS service_tier, r.input_tokens, r.cached_input_tokens, r.output_tokens, r.reasoning_output_tokens, r.total_tokens, r.cache_creation_input_tokens
+    SELECT r.session_key, COALESCE(r.model, '') AS model, COALESCE(r.service_tier, '') AS service_tier, r.input_tokens, r.cached_input_tokens, r.output_tokens, r.reasoning_output_tokens, r.total_tokens, r.cache_creation_input_tokens, r.cache_creation_5m_input_tokens, r.cache_creation_1h_input_tokens
     FROM durable_sessions d CROSS JOIN durable_token_events r INDEXED BY durable_token_events_session_timestamp_idx
     WHERE r.session_key = d.session_key AND r.timestamp_ms BETWEEN ?5 AND ?6
 ) SELECT CASE WHEN instr(session_key, ':') > 1 AND instr(session_key, ':') < length(session_key) THEN substr(session_key, 1, instr(session_key, ':') - 1) ELSE 'unknown' END AS provider,
-    model, service_tier, SUM(input_tokens), SUM(cached_input_tokens), SUM(output_tokens), SUM(reasoning_output_tokens), SUM(total_tokens), SUM(cache_creation_input_tokens)
+    model, service_tier, SUM(input_tokens), SUM(cached_input_tokens), SUM(output_tokens), SUM(reasoning_output_tokens), SUM(total_tokens), SUM(cache_creation_input_tokens), SUM(cache_creation_5m_input_tokens), SUM(cache_creation_1h_input_tokens)
 FROM usage GROUP BY provider, model, service_tier ORDER BY provider, model, service_tier";
 
 /// Caps how large the WAL is left *after* any checkpoint completes —
@@ -597,6 +597,8 @@ impl HistoryStore {
                 reasoning_output_tokens: row.get::<_, i64>(6)?.try_into()?,
                 total_tokens: row.get::<_, i64>(7)?.try_into()?,
                 cache_creation_input_tokens: row.get::<_, i64>(8)?.try_into()?,
+                cache_creation_5m_input_tokens: row.get::<_, i64>(9)?.try_into()?,
+                cache_creation_1h_input_tokens: row.get::<_, i64>(10)?.try_into()?,
             };
             let range = out.entry(provider).or_insert_with(|| RangeTotals {
                 pricing: None,
@@ -2034,7 +2036,8 @@ impl HistoryStore {
 
         let mut token_rollup_query = connection.prepare(&format!(
             "SELECT hour_bucket, model, service_tier, input_tokens, cached_input_tokens,
-                    output_tokens, reasoning_output_tokens, total_tokens, cache_creation_input_tokens
+                    output_tokens, reasoning_output_tokens, total_tokens, cache_creation_input_tokens,
+                    cache_creation_5m_input_tokens, cache_creation_1h_input_tokens
              FROM rollup_token_totals WHERE session_key = ?1 AND ({bucket_predicate})",
         ))?;
         let mut tool_rollup_query = connection.prepare(&format!(
@@ -2062,7 +2065,7 @@ impl HistoryStore {
                     "SELECT timestamp_ms, model, service_tier, request_input_tokens,
                             cumulative_total_tokens, input_tokens, cached_input_tokens,
                             output_tokens, reasoning_output_tokens, total_tokens,
-                            cache_creation_input_tokens
+                            cache_creation_input_tokens, cache_creation_5m_input_tokens, cache_creation_1h_input_tokens
                      FROM durable_token_events WHERE session_key = ?1 AND ({edge_predicate})
                      ORDER BY timestamp_ms, event_index"
                 ))
@@ -2108,6 +2111,8 @@ impl HistoryStore {
                             reasoning_output_tokens: row.get::<_, i64>(6)? as u64,
                             total_tokens: row.get::<_, i64>(7)? as u64,
                             cache_creation_input_tokens: row.get::<_, i64>(8)? as u64,
+                            cache_creation_5m_input_tokens: row.get::<_, i64>(9)? as u64,
+                            cache_creation_1h_input_tokens: row.get::<_, i64>(10)? as u64,
                         },
                     ))
                 })?
@@ -2192,6 +2197,8 @@ impl HistoryStore {
                                     reasoning_output_tokens: row.get::<_, i64>(8)? as u64,
                                     total_tokens: row.get::<_, i64>(9)? as u64,
                                     cache_creation_input_tokens: row.get::<_, i64>(10)? as u64,
+                                    cache_creation_5m_input_tokens: row.get::<_, i64>(11)? as u64,
+                                    cache_creation_1h_input_tokens: row.get::<_, i64>(12)? as u64,
                                 },
                             })
                         })?
@@ -3217,6 +3224,10 @@ fn migration_step_count(from_version: i64) -> u32 {
     }
     if version == 17 {
         steps += 1;
+        version = 18;
+    }
+    if version == 18 {
+        steps += 1;
     }
     steps
 }
@@ -3344,6 +3355,7 @@ fn migrate(
              CREATE INDEX durable_finding_events_session_idx ON durable_finding_events(session_key);"
         )?;
         transaction.execute_batch(ROLLUP_SCHEMA_SQL)?;
+        install_cache_duration_schema(&transaction)?;
         transaction.execute_batch(DIMENSION_SCHEMA_SQL)?;
         lifecycle::install_schema(&transaction)?;
         organization::install_schema(&transaction)?;
@@ -4202,7 +4214,7 @@ fn migrate(
         let started = Instant::now();
         let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
         transaction.execute("DELETE FROM rollup_token_totals", [])?;
-        transaction.execute_batch(&token_rollup_insert(""))?;
+        transaction.execute_batch(&token_rollup_insert("", false))?;
         // Old Codex projections with demonstrable missing/excess usage need source evidence.
         transaction.execute_batch(
             "UPDATE durable_sessions SET ledger_dirty = 1 WHERE session_key IN (
@@ -4247,6 +4259,47 @@ fn migrate(
             18,
             started.elapsed(),
         ));
+    }
+    let current: i64 = connection.query_row("PRAGMA user_version", [], |row| row.get(0))?;
+    if current == 18 {
+        step_index += 1;
+        let label = "v18_to_v19_cache_write_durations";
+        on_progress(MigrationStepEvent::started(
+            label, step_index, step_total, 18, 19,
+        ));
+        let started = Instant::now();
+        let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        // Earlier facts retain only the aggregate. SQLite's zero defaults keep
+        // all old writes unclassified and are exactly the sums of the new fact
+        // columns, without rewriting millions of already-correct rollup rows.
+        // A reobserved source can enrich its matched facts with recorded durations.
+        install_cache_duration_schema(&transaction)?;
+        transaction.execute_batch("UPDATE history_meta SET value='19' WHERE key='schema_version'; PRAGMA user_version=19;")?;
+        transaction.commit()?;
+        on_progress(MigrationStepEvent::finished(
+            label,
+            step_index,
+            step_total,
+            18,
+            19,
+            started.elapsed(),
+        ));
+    }
+    Ok(())
+}
+
+fn install_cache_duration_schema(transaction: &Transaction<'_>) -> Result<()> {
+    for table in ["durable_token_events", "rollup_token_totals"] {
+        for column in [
+            "cache_creation_5m_input_tokens",
+            "cache_creation_1h_input_tokens",
+        ] {
+            if !table_has_column(transaction, table, column)? {
+                transaction.execute_batch(&format!(
+                    "ALTER TABLE {table} ADD COLUMN {column} INTEGER NOT NULL DEFAULT 0;"
+                ))?;
+            }
+        }
     }
     Ok(())
 }
@@ -5037,7 +5090,7 @@ fn observe_one_in_transaction(
     // makes it safe to skip walking/re-inserting the complete history;
     // appends and resumes necessarily change the snapshot and still take
     // the idempotent normalized-event path below.
-    let facts_changed = store_snapshot(
+    let (facts_changed, cache_durations_changed) = store_snapshot(
         transaction,
         &key,
         &archived_session,
@@ -5052,6 +5105,7 @@ fn observe_one_in_transaction(
             &key,
             &session.tokens_history,
             session.harness == codex_provider_id(),
+            cache_durations_changed,
             maintain_rollups,
         )?;
         store_tool_events(
@@ -5349,14 +5403,23 @@ enum RollupScope {
     DeferredSessions,
 }
 
-fn token_rollup_insert(filter: &str) -> String {
+fn token_rollup_insert(filter: &str, include_cache_durations: bool) -> String {
+    let (duration_columns, duration_sums) = if include_cache_durations {
+        (
+            ", cache_creation_5m_input_tokens, cache_creation_1h_input_tokens",
+            ", SUM(cache_creation_5m_input_tokens), SUM(cache_creation_1h_input_tokens)",
+        )
+    } else {
+        // The v17 repair runs before the duration columns are installed.
+        ("", "")
+    };
     format!("INSERT INTO rollup_token_totals(
            session_key, hour_bucket, model, service_tier,
            input_tokens, cached_input_tokens, output_tokens, reasoning_output_tokens, total_tokens,
-           cache_creation_input_tokens)
+           cache_creation_input_tokens{duration_columns})
          SELECT session_key, timestamp_ms / 3600000, COALESCE(model, ''), COALESCE(service_tier, ''),
            SUM(input_tokens), SUM(cached_input_tokens), SUM(output_tokens),
-           SUM(reasoning_output_tokens), SUM(total_tokens), SUM(cache_creation_input_tokens)
+           SUM(reasoning_output_tokens), SUM(total_tokens), SUM(cache_creation_input_tokens){duration_sums}
          FROM durable_token_events {filter}
          GROUP BY session_key, timestamp_ms / 3600000, COALESCE(model, ''), COALESCE(service_tier, '');")
 }
@@ -5373,7 +5436,7 @@ fn rebuild_rollups_in_transaction(transaction: &Transaction<'_>, scope: RollupSc
             format!("AND session_key IN ({PENDING_ROLLUP_SESSIONS_SQL})"),
         ),
     };
-    let token_rollup = token_rollup_insert(&filter);
+    let token_rollup = token_rollup_insert(&filter, true);
     transaction.execute_batch(&format!(
         "DELETE FROM rollup_token_totals {filter};
              DELETE FROM rollup_tool_metrics {filter};
@@ -5433,7 +5496,7 @@ fn store_snapshot(
     snapshot_hash: &str,
     now: i64,
     policy: SnapshotPolicy,
-) -> Result<bool> {
+) -> Result<(bool, bool)> {
     let current = transaction
         .query_row(
             "SELECT d.current_snapshot_version, d.current_snapshot_hash, s.session_json, s.format_version
@@ -5449,14 +5512,16 @@ fn store_snapshot(
     };
     if current_hash.as_deref() == Some(snapshot_hash) {
         if matches!(policy, SnapshotPolicy::Source) {
-            return Ok(transaction.query_row(
+            let dirty = transaction.query_row(
                 "SELECT ledger_dirty FROM durable_sessions WHERE session_key = ?1",
                 [key],
                 |row| row.get(0),
-            )?);
+            )?;
+            return Ok((dirty, false));
         }
-        return Ok(false);
+        return Ok((false, false));
     }
+    let mut cache_durations_changed = false;
     if matches!(policy, SnapshotPolicy::Source) {
         if let Some(current_raw) = current_raw {
             let current: Session = serde_json::from_slice(&current_raw)
@@ -5470,7 +5535,7 @@ fn store_snapshot(
                     || incoming.last_event_at < current.last_event_at
                     || (incoming.turns.is_empty() && !current.turns.is_empty())
                 {
-                    return Ok(false);
+                    return Ok((false, false));
                 }
                 if !source_histories_match(incoming, &current, 1) {
                     bail!("legacy token lineage changed while updating {key}");
@@ -5499,7 +5564,18 @@ fn store_snapshot(
                     [key],
                 )?;
             } else if !source_snapshot_is_monotonic(incoming, &current) {
-                return Ok(false);
+                return Ok((false, false));
+            } else if incoming.harness == claude_code_provider_id() {
+                cache_durations_changed = incoming
+                    .tokens_history
+                    .iter()
+                    .zip(&current.tokens_history)
+                    .any(|(incoming, current)| {
+                        incoming.delta.cache_creation_5m_input_tokens
+                            != current.delta.cache_creation_5m_input_tokens
+                            || incoming.delta.cache_creation_1h_input_tokens
+                                != current.delta.cache_creation_1h_input_tokens
+                    });
             }
         }
     }
@@ -5542,7 +5618,7 @@ fn store_snapshot(
         params![key, next_version],
     )?;
     lifecycle::store_summary(transaction, key, incoming)?;
-    Ok(true)
+    Ok((true, cache_durations_changed))
 }
 
 fn store_token_events(
@@ -5550,6 +5626,7 @@ fn store_token_events(
     key: &str,
     events: &[TokenHistoryPoint],
     backfill_cache_creation: bool,
+    cache_durations_changed: bool,
     maintain_rollups: bool,
 ) -> Result<()> {
     let next_event_index: usize = transaction
@@ -5592,25 +5669,34 @@ fn store_token_events(
         .take(next_event_index)
         .filter(|event| event.delta.cache_creation_input_tokens > 0)
         .peekable();
-    if backfill_cache_creation && enriched_prefix.peek().is_some() {
-        // Cache writes are outside event identity. Enrich each matched old
-        // fact once; batch key lookups so later appends don't issue one
-        // SQLite statement per previously enriched event.
+    if (backfill_cache_creation || cache_durations_changed) && enriched_prefix.peek().is_some() {
+        // Cache writes are outside event identity. Backfill the old Codex
+        // aggregate or update Claude duration evidence on matching facts,
+        // without replaying charges. Batch the lookups and refresh only the
+        // hourly rows that actually changed.
         let mut update_fact = transaction.prepare(
-            "UPDATE durable_token_events SET cache_creation_input_tokens = delta.value ->> 1
+            "UPDATE durable_token_events SET
+               cache_creation_input_tokens = delta.value ->> 1,
+               cache_creation_5m_input_tokens = delta.value ->> 2,
+               cache_creation_1h_input_tokens = delta.value ->> 3
              FROM json_each(?2) AS delta
              WHERE session_key = ?1 AND event_key = delta.value ->> 0
-               AND cache_creation_input_tokens = 0
                AND (delta.value ->> 1) <= input_tokens - cached_input_tokens
+               AND ((?3 AND cache_creation_input_tokens = 0)
+                 OR (?4 AND cache_creation_input_tokens = delta.value ->> 1
+                   AND (cache_creation_5m_input_tokens != delta.value ->> 2
+                     OR cache_creation_1h_input_tokens != delta.value ->> 3)))
              RETURNING timestamp_ms, model, service_tier",
         )?;
         let mut refresh_rollup = transaction.prepare(
             "INSERT INTO rollup_token_totals(
                session_key, hour_bucket, model, service_tier, input_tokens, cached_input_tokens,
-               output_tokens, reasoning_output_tokens, total_tokens, cache_creation_input_tokens)
+               output_tokens, reasoning_output_tokens, total_tokens, cache_creation_input_tokens,
+               cache_creation_5m_input_tokens, cache_creation_1h_input_tokens)
              SELECT ?1, ?2, ?3, ?4, SUM(input_tokens), SUM(cached_input_tokens),
                SUM(output_tokens), SUM(reasoning_output_tokens), SUM(total_tokens),
-               SUM(cache_creation_input_tokens)
+               SUM(cache_creation_input_tokens), SUM(cache_creation_5m_input_tokens),
+               SUM(cache_creation_1h_input_tokens)
              FROM durable_token_events
              WHERE session_key = ?1
                AND timestamp_ms BETWEEN (?2 - 1) * 3600000 + 1 AND (?2 + 1) * 3600000 - 1
@@ -5622,17 +5708,33 @@ fn store_token_events(
                output_tokens = excluded.output_tokens,
                reasoning_output_tokens = excluded.reasoning_output_tokens,
                total_tokens = excluded.total_tokens,
-               cache_creation_input_tokens = excluded.cache_creation_input_tokens",
+               cache_creation_input_tokens = excluded.cache_creation_input_tokens,
+               cache_creation_5m_input_tokens = excluded.cache_creation_5m_input_tokens,
+               cache_creation_1h_input_tokens = excluded.cache_creation_1h_input_tokens",
         )?;
         while enriched_prefix.peek().is_some() {
             let mut batch = BTreeMap::new();
             for event in enriched_prefix.by_ref().take(256) {
-                batch
-                    .entry(token_event_key(event))
-                    .or_insert(to_i64(event.delta.cache_creation_input_tokens)?);
+                batch.entry(token_event_key(event)).or_insert((
+                    to_i64(event.delta.cache_creation_input_tokens)?,
+                    to_i64(event.delta.cache_creation_5m_input_tokens)?,
+                    to_i64(event.delta.cache_creation_1h_input_tokens)?,
+                ));
             }
-            let encoded = serde_json::to_string(&batch.into_iter().collect::<Vec<_>>())?;
-            let mut updated = update_fact.query(params![key, encoded])?;
+            let encoded = serde_json::to_string(
+                &batch
+                    .into_iter()
+                    .map(|(key, (total, five_minutes, one_hour))| {
+                        (key, total, five_minutes, one_hour)
+                    })
+                    .collect::<Vec<_>>(),
+            )?;
+            let mut updated = update_fact.query(params![
+                key,
+                encoded,
+                backfill_cache_creation,
+                cache_durations_changed
+            ])?;
             let mut touched_buckets = BTreeSet::new();
             while let Some(row) = updated.next()? {
                 if !maintain_rollups {
@@ -5656,8 +5758,9 @@ fn store_token_events(
         "INSERT INTO durable_token_events(
            session_key, event_key, event_index, timestamp_ms, model, service_tier, request_input_tokens,
            cumulative_total_tokens, input_tokens, cached_input_tokens, output_tokens,
-           reasoning_output_tokens, total_tokens, cache_creation_input_tokens)
-         VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)
+           reasoning_output_tokens, total_tokens, cache_creation_input_tokens,
+           cache_creation_5m_input_tokens, cache_creation_1h_input_tokens)
+         VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)
          ON CONFLICT(session_key, event_key) DO NOTHING",
     )?;
     let mut update_evidence = transaction.prepare(
@@ -5670,15 +5773,17 @@ fn store_token_events(
             "INSERT INTO rollup_token_totals(
                session_key, hour_bucket, model, service_tier,
                input_tokens, cached_input_tokens, output_tokens, reasoning_output_tokens, total_tokens,
-               cache_creation_input_tokens)
-             VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
+               cache_creation_input_tokens, cache_creation_5m_input_tokens, cache_creation_1h_input_tokens)
+             VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)
              ON CONFLICT(session_key, hour_bucket, model, service_tier) DO UPDATE SET
                input_tokens = input_tokens + excluded.input_tokens,
                cached_input_tokens = cached_input_tokens + excluded.cached_input_tokens,
                output_tokens = output_tokens + excluded.output_tokens,
                reasoning_output_tokens = reasoning_output_tokens + excluded.reasoning_output_tokens,
                total_tokens = total_tokens + excluded.total_tokens,
-               cache_creation_input_tokens = cache_creation_input_tokens + excluded.cache_creation_input_tokens",
+               cache_creation_input_tokens = cache_creation_input_tokens + excluded.cache_creation_input_tokens,
+               cache_creation_5m_input_tokens = cache_creation_5m_input_tokens + excluded.cache_creation_5m_input_tokens,
+               cache_creation_1h_input_tokens = cache_creation_1h_input_tokens + excluded.cache_creation_1h_input_tokens",
         )
     }).transpose()?;
     for (index, event) in events.iter().enumerate().skip(next_event_index) {
@@ -5698,6 +5803,8 @@ fn store_token_events(
             to_i64(event.delta.reasoning_output_tokens)?,
             to_i64(event.delta.total_tokens)?,
             to_i64(event.delta.cache_creation_input_tokens)?,
+            to_i64(event.delta.cache_creation_5m_input_tokens)?,
+            to_i64(event.delta.cache_creation_1h_input_tokens)?,
         ])?;
         if inserted == 0 {
             if let Some(request_input) = event.request_input_tokens {
@@ -5715,6 +5822,8 @@ fn store_token_events(
                 to_i64(event.delta.reasoning_output_tokens)?,
                 to_i64(event.delta.total_tokens)?,
                 to_i64(event.delta.cache_creation_input_tokens)?,
+                to_i64(event.delta.cache_creation_5m_input_tokens)?,
+                to_i64(event.delta.cache_creation_1h_input_tokens)?,
             ])?;
         }
     }
@@ -7173,6 +7282,7 @@ mod tests {
             output_tokens: input / 2,
             reasoning_output_tokens: input / 8,
             total_tokens: input + input / 2,
+            ..Default::default()
         }
     }
 
@@ -8628,6 +8738,7 @@ mod tests {
                 output_tokens: 20,
                 reasoning_output_tokens: 0,
                 total_tokens: 120,
+                ..Default::default()
             },
         };
         // Bucket 0 (00:00-01:00) and bucket 2 (02:00-03:00) are edge-served
@@ -8704,6 +8815,109 @@ mod tests {
             "ledger cache-creation tokens must match the in-memory oracle across rollup and edge reads"
         );
         assert_eq!(&actual.tokens, &expected[0].tokens);
+    }
+
+    #[test]
+    fn cache_write_durations_match_oracle_across_migration_replay_and_rollup_paths() {
+        let directory = tempdir().unwrap();
+        let database = directory.path().join("history.sqlite3");
+        let file = Path::new("cache-write-duration-golden.jsonl");
+        let initialize = |events: &[(u64, u64, u64, &str)]| {
+            let mut fixture = session("cache-write-duration-golden", 0);
+            fixture.harness = claude_code_provider_id();
+            fixture.model = Some("claude-test".into());
+            fixture.tokens_history = events
+                .iter()
+                .enumerate()
+                .map(
+                    |(index, &(total_writes, five_minutes, one_hour, at))| TokenHistoryPoint {
+                        timestamp: timestamp(at),
+                        model: fixture.model.clone(),
+                        service_tier: None,
+                        request_input_tokens: Some(100),
+                        total_tokens: (index as u64 + 1) * 120,
+                        delta: TokenTotals {
+                            input_tokens: 100,
+                            cached_input_tokens: 4,
+                            output_tokens: 20,
+                            total_tokens: 120,
+                            cache_creation_input_tokens: total_writes,
+                            cache_creation_5m_input_tokens: five_minutes,
+                            cache_creation_1h_input_tokens: one_hour,
+                            ..Default::default()
+                        },
+                    },
+                )
+                .collect();
+            fixture.last_event_at = fixture.tokens_history.last().unwrap().timestamp;
+            fixture.tokens_total =
+                fixture
+                    .tokens_history
+                    .iter()
+                    .fold(TokenTotals::default(), |mut total, event| {
+                        total += &event.delta;
+                        total
+                    });
+            fixture.tokens_by_model =
+                HashMap::from([(fixture.model.clone().unwrap(), fixture.tokens_total.clone())]);
+            fixture
+        };
+        let windows = [(
+            Some(timestamp("2026-01-01T00:15:00Z")),
+            Some(timestamp("2026-01-01T03:50:00Z")),
+        )];
+        let events = [
+            (30, 5, 20, "2026-01-01T00:30:00Z"),  // partial starting hour
+            (20, 12, 8, "2026-01-01T01:15:00Z"),  // whole hour, source replay
+            (25, 3, 15, "2026-01-01T02:25:00Z"),  // whole hour, appended
+            (30, 10, 17, "2026-01-01T03:45:00Z"), // partial ending hour
+        ];
+        let legacy = initialize(&[(30, 0, 0, events[0].3), (20, 0, 0, events[1].3)]);
+        let key = {
+            let store = HistoryStore::open(&database).unwrap();
+            store.observe(file, &legacy, 1).unwrap().key
+        };
+        rewind_database_to_version(&database, 18);
+        let store = HistoryStore::open(&database).unwrap();
+        let assert_window = |fixture: &Session, expected: (u64, u64, u64, u64)| {
+            let range = fixture.range_totals_multi(&windows).remove(0);
+            let actual = store
+                .range_totals_multi(std::slice::from_ref(&key), &windows)
+                .unwrap()
+                .remove(0)
+                .remove(&key)
+                .unwrap();
+            let totals = &range.tokens;
+            assert_eq!(
+                (
+                    totals.cache_creation_input_tokens,
+                    totals.cache_creation_5m_input_tokens,
+                    totals.cache_creation_1h_input_tokens,
+                    totals.unclassified_cache_creation_input_tokens()
+                ),
+                expected
+            );
+            assert_eq!(actual.tokens, range.tokens);
+            assert_eq!(actual.buckets[0].tokens, range.buckets[0].tokens);
+            let provider = store
+                .token_totals_by_provider(windows[0].0, windows[0].1)
+                .unwrap();
+            assert_eq!(provider["claude_code"].tokens, range.tokens);
+        };
+
+        assert_window(&legacy, (50, 0, 0, 50));
+        let replay = initialize(&events[..3]);
+        assert_eq!(store.observe(file, &replay, 1).unwrap().key, key);
+        assert_window(&replay, (75, 20, 43, 12));
+
+        let complete = initialize(&events);
+        let observed = store.observe_bulk(file, &complete, 1).unwrap();
+        assert_eq!(observed.stored.key, key);
+        assert!(observed.rollups_deferred);
+        assert!(store.rebuild_rollups_if_stale().unwrap());
+        assert_window(&complete, (105, 30, 60, 15));
+        assert_eq!(store.observe(file, &complete, 1).unwrap().key, key);
+        assert_window(&complete, (105, 30, 60, 15));
     }
 
     #[test]
@@ -8903,6 +9117,7 @@ mod tests {
                     output_tokens: 1,
                     reasoning_output_tokens: 0,
                     total_tokens: input + 1,
+                    ..Default::default()
                 },
             };
         // context_source: conversation_cache lands in the edge bucket,
@@ -11748,7 +11963,7 @@ mod tests {
     /// existing `CREATE TABLE`/`CREATE INDEX`. Regenerate by printing
     /// `schema_fingerprint(&store.connection().unwrap())` from a fresh
     /// `HistoryStore::open` and pasting the result below.
-    const EXPECTED_SCHEMA_FINGERPRINT: &str = "index:curated_cases_session_idx:CREATE INDEX curated_cases_session_idx ON curated_cases(session_key)\nindex:durable_finding_events_session_idx:CREATE INDEX durable_finding_events_session_idx ON durable_finding_events(session_key)\nindex:durable_sessions_identity_idx:CREATE INDEX durable_sessions_identity_idx ON durable_sessions(identity_key)\nindex:durable_sessions_last_seen_idx:CREATE INDEX durable_sessions_last_seen_idx ON durable_sessions(last_seen_at_ms DESC, session_key)\nindex:durable_sessions_organization_identity_idx:CREATE UNIQUE INDEX durable_sessions_organization_identity_idx ON durable_sessions(session_key,first_event_fingerprint)\nindex:durable_sessions_project_idx:CREATE INDEX durable_sessions_project_idx ON durable_sessions(project_key)\nindex:durable_token_events_session_timestamp_idx:CREATE INDEX durable_token_events_session_timestamp_idx ON durable_token_events(session_key, timestamp_ms)\nindex:durable_tool_dimension_events_session_timestamp_idx:CREATE INDEX durable_tool_dimension_events_session_timestamp_idx ON durable_tool_dimension_events(session_key, timestamp_ms)\nindex:durable_tool_events_session_timestamp_idx:CREATE INDEX durable_tool_events_session_timestamp_idx ON durable_tool_events(session_key, timestamp_ms)\nindex:offline_cases_source_idx:CREATE INDEX offline_cases_source_idx ON offline_cases(case_id)\nindex:purged_sessions_identity_idx:CREATE INDEX purged_sessions_identity_idx ON purged_sessions(identity_key, first_event_fingerprint)\nindex:rollup_mutation_chains_key_idx:CREATE UNIQUE INDEX rollup_mutation_chains_key_idx ON rollup_mutation_chains(session_key, hour_bucket, model, turn_id, target)\nindex:rollup_token_totals_key_idx:CREATE UNIQUE INDEX rollup_token_totals_key_idx ON rollup_token_totals(session_key, hour_bucket, model, service_tier)\nindex:rollup_tool_dimensions_key_idx:CREATE UNIQUE INDEX rollup_tool_dimensions_key_idx ON rollup_tool_dimensions(session_key, hour_bucket, dimension_kind, dimension_value)\nindex:rollup_tool_metrics_key_idx:CREATE UNIQUE INDEX rollup_tool_metrics_key_idx ON rollup_tool_metrics(session_key, hour_bucket, model)\nindex:source_locations_session_idx:CREATE INDEX source_locations_session_idx ON source_locations(session_key, present)\ntable:annotation_tags:CREATE TABLE annotation_tags ( session_key TEXT NOT NULL, anchor TEXT NOT NULL, label TEXT NOT NULL REFERENCES organization_tags(label) ON UPDATE CASCADE ON DELETE CASCADE, PRIMARY KEY(session_key,anchor,label), FOREIGN KEY(session_key,anchor) REFERENCES session_annotations(session_key,anchor) ON DELETE CASCADE )\ntable:curated_cases:CREATE TABLE curated_cases(id INTEGER PRIMARY KEY AUTOINCREMENT,version INTEGER NOT NULL,session_key TEXT NOT NULL,first_event_fingerprint TEXT NOT NULL,content_json TEXT NOT NULL CHECK(length(CAST(content_json AS BLOB))<=16384),content_hash TEXT NOT NULL,FOREIGN KEY(session_key,first_event_fingerprint) REFERENCES durable_sessions(session_key,first_event_fingerprint) ON UPDATE CASCADE ON DELETE CASCADE)\ntable:curated_changes:CREATE TABLE curated_changes(revision INTEGER PRIMARY KEY,case_id INTEGER NOT NULL,change TEXT NOT NULL CHECK(change IN ('added','edited','removed')),content_hash TEXT NOT NULL)\ntable:durable_finding_events:CREATE TABLE durable_finding_events ( session_key TEXT NOT NULL REFERENCES durable_sessions(session_key), timestamp_ms INTEGER, rule_id TEXT NOT NULL, severity TEXT NOT NULL, avoidable_calls INTEGER NOT NULL )\ntable:durable_sessions:CREATE TABLE durable_sessions ( session_key TEXT PRIMARY KEY, identity_key TEXT NOT NULL, first_event_fingerprint TEXT NOT NULL, fingerprint_is_final INTEGER NOT NULL, collision INTEGER NOT NULL DEFAULT 0, current_snapshot_version INTEGER NOT NULL DEFAULT 0, current_snapshot_hash TEXT, created_at_ms INTEGER NOT NULL, last_seen_at_ms INTEGER NOT NULL, ledger_dirty INTEGER NOT NULL DEFAULT 0, project_key TEXT, project_label TEXT, project_provenance TEXT, project_source_directory TEXT, thread_name_overlay TEXT, thread_name_overlay_set INTEGER NOT NULL DEFAULT 0 , lifecycle TEXT NOT NULL DEFAULT 'present' CHECK(lifecycle IN ('present','retained','superseded')))\ntable:durable_token_events:CREATE TABLE durable_token_events ( session_key TEXT NOT NULL REFERENCES durable_sessions(session_key), event_key TEXT NOT NULL, event_index INTEGER NOT NULL, timestamp_ms INTEGER NOT NULL, model TEXT, service_tier TEXT, request_input_tokens INTEGER, cumulative_total_tokens INTEGER NOT NULL, input_tokens INTEGER NOT NULL, cached_input_tokens INTEGER NOT NULL, cache_creation_input_tokens INTEGER NOT NULL DEFAULT 0, output_tokens INTEGER NOT NULL, reasoning_output_tokens INTEGER NOT NULL, total_tokens INTEGER NOT NULL, PRIMARY KEY(session_key, event_key) )\ntable:durable_tool_dimension_events:CREATE TABLE durable_tool_dimension_events ( session_key TEXT NOT NULL REFERENCES durable_sessions(session_key), timestamp_ms INTEGER NOT NULL, model TEXT, dimension_kind TEXT NOT NULL, dimension_value TEXT NOT NULL, outcome TEXT NOT NULL, output_bytes INTEGER NOT NULL, duration_ms INTEGER )\ntable:durable_tool_events:CREATE TABLE durable_tool_events ( session_key TEXT NOT NULL REFERENCES durable_sessions(session_key), timestamp_ms INTEGER NOT NULL, model TEXT, kind TEXT NOT NULL, outcome TEXT NOT NULL, turn_id TEXT, target TEXT, duration_ms INTEGER, output_bytes INTEGER NOT NULL, origin TEXT NOT NULL DEFAULT 'unknown' )\ntable:history_meta:CREATE TABLE history_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)\ntable:offline_cases:CREATE TABLE offline_cases(experiment_id INTEGER NOT NULL REFERENCES offline_experiments(id) ON DELETE CASCADE,case_id INTEGER NOT NULL REFERENCES curated_cases(id) ON DELETE CASCADE,input_json TEXT NOT NULL CHECK(length(CAST(input_json AS BLOB))<=16384),result_a_json TEXT CHECK(length(CAST(result_a_json AS BLOB))<=8192),result_b_json TEXT CHECK(length(CAST(result_b_json AS BLOB))<=8192),PRIMARY KEY(experiment_id,case_id))\ntable:offline_experiments:CREATE TABLE offline_experiments(id INTEGER PRIMARY KEY AUTOINCREMENT,revision INTEGER NOT NULL,manifest_json TEXT NOT NULL CHECK(length(CAST(manifest_json AS BLOB))<=65536))\ntable:organization_tags:CREATE TABLE organization_tags (label TEXT PRIMARY KEY)\ntable:project_overrides:CREATE TABLE project_overrides ( project_key TEXT PRIMARY KEY, display_label TEXT, canonical_project_key TEXT, updated_at_ms INTEGER NOT NULL )\ntable:project_session_overrides:CREATE TABLE project_session_overrides ( session_key TEXT PRIMARY KEY REFERENCES durable_sessions(session_key), project_key TEXT NOT NULL, updated_at_ms INTEGER NOT NULL )\ntable:purged_sessions:CREATE TABLE purged_sessions ( session_key TEXT NOT NULL, identity_key TEXT NOT NULL, first_event_fingerprint TEXT NOT NULL, purged_at_ms INTEGER NOT NULL, PRIMARY KEY(session_key,first_event_fingerprint) )\ntable:rollup_mutation_chains:CREATE TABLE rollup_mutation_chains ( session_key TEXT NOT NULL REFERENCES durable_sessions(session_key), hour_bucket INTEGER NOT NULL, model TEXT NOT NULL DEFAULT '', turn_id TEXT NOT NULL DEFAULT '', target TEXT NOT NULL DEFAULT '', mutation_count INTEGER NOT NULL DEFAULT 0 )\ntable:rollup_token_totals:CREATE TABLE rollup_token_totals ( session_key TEXT NOT NULL REFERENCES durable_sessions(session_key), hour_bucket INTEGER NOT NULL, model TEXT NOT NULL DEFAULT '', service_tier TEXT NOT NULL DEFAULT '', input_tokens INTEGER NOT NULL DEFAULT 0, cached_input_tokens INTEGER NOT NULL DEFAULT 0, cache_creation_input_tokens INTEGER NOT NULL DEFAULT 0, output_tokens INTEGER NOT NULL DEFAULT 0, reasoning_output_tokens INTEGER NOT NULL DEFAULT 0, total_tokens INTEGER NOT NULL DEFAULT 0 )\ntable:rollup_tool_dimensions:CREATE TABLE rollup_tool_dimensions ( session_key TEXT NOT NULL REFERENCES durable_sessions(session_key), hour_bucket INTEGER NOT NULL, dimension_kind TEXT NOT NULL, dimension_value TEXT NOT NULL, calls INTEGER NOT NULL DEFAULT 0, failures INTEGER NOT NULL DEFAULT 0, output_bytes INTEGER NOT NULL DEFAULT 0, duration_ms INTEGER NOT NULL DEFAULT 0 )\ntable:rollup_tool_metrics:CREATE TABLE rollup_tool_metrics ( session_key TEXT NOT NULL REFERENCES durable_sessions(session_key), hour_bucket INTEGER NOT NULL, model TEXT NOT NULL DEFAULT '', calls INTEGER NOT NULL DEFAULT 0, reads INTEGER NOT NULL DEFAULT 0, searches INTEGER NOT NULL DEFAULT 0, mutations INTEGER NOT NULL DEFAULT 0, commands INTEGER NOT NULL DEFAULT 0, other INTEGER NOT NULL DEFAULT 0, successes INTEGER NOT NULL DEFAULT 0, failures INTEGER NOT NULL DEFAULT 0, unknown INTEGER NOT NULL DEFAULT 0, duration_ms INTEGER NOT NULL DEFAULT 0, output_bytes INTEGER NOT NULL DEFAULT 0, core_origin_calls INTEGER NOT NULL DEFAULT 0, mcp_origin_calls INTEGER NOT NULL DEFAULT 0, provider_origin_calls INTEGER NOT NULL DEFAULT 0, unknown_origin_calls INTEGER NOT NULL DEFAULT 0 )\ntable:saved_searches:CREATE TABLE saved_searches (id INTEGER PRIMARY KEY AUTOINCREMENT, revision INTEGER NOT NULL, definition_json TEXT NOT NULL)\ntable:session_annotations:CREATE TABLE session_annotations ( session_key TEXT NOT NULL, first_event_fingerprint TEXT NOT NULL, anchor TEXT NOT NULL DEFAULT '', revision INTEGER NOT NULL DEFAULT 0, pinned INTEGER NOT NULL DEFAULT 0, note TEXT NOT NULL DEFAULT '', outcome_label TEXT CHECK(outcome_label IS NULL OR outcome_label IN ('not_rated','accepted','rejected','unresolved')), repair_minutes INTEGER CHECK(repair_minutes IS NULL OR repair_minutes BETWEEN 0 AND 525600), first_pass_accepted INTEGER CHECK(first_pass_accepted IS NULL OR first_pass_accepted IN (0,1)), PRIMARY KEY(session_key,anchor), FOREIGN KEY(session_key,first_event_fingerprint) REFERENCES durable_sessions(session_key,first_event_fingerprint) ON UPDATE CASCADE ON DELETE CASCADE )\ntable:session_snapshots:CREATE TABLE session_snapshots ( session_key TEXT NOT NULL REFERENCES durable_sessions(session_key), version INTEGER NOT NULL, format_version INTEGER NOT NULL, snapshot_hash TEXT NOT NULL, captured_at_ms INTEGER NOT NULL, session_json BLOB NOT NULL, PRIMARY KEY(session_key, version) )\ntable:session_summaries:CREATE TABLE session_summaries ( session_key TEXT PRIMARY KEY REFERENCES durable_sessions(session_key), summary_json BLOB NOT NULL )\ntable:source_artifacts:CREATE TABLE source_artifacts ( artifact_key TEXT PRIMARY KEY, identity_key TEXT NOT NULL, first_event_fingerprint TEXT NOT NULL, session_key TEXT NOT NULL REFERENCES durable_sessions(session_key), created_at_ms INTEGER NOT NULL, last_seen_at_ms INTEGER NOT NULL )\ntable:source_locations:CREATE TABLE source_locations ( path TEXT PRIMARY KEY, artifact_key TEXT NOT NULL REFERENCES source_artifacts(artifact_key), session_key TEXT NOT NULL REFERENCES durable_sessions(session_key), present INTEGER NOT NULL, first_seen_at_ms INTEGER NOT NULL, last_seen_at_ms INTEGER NOT NULL, seen_generation INTEGER NOT NULL DEFAULT 0 )\ntable:sqlite_sequence:CREATE TABLE sqlite_sequence(name,seq)\ntable:workflow_finding_lifecycle:CREATE TABLE workflow_finding_lifecycle ( provider TEXT NOT NULL, project_key TEXT NOT NULL, rule_id TEXT NOT NULL, first_observed_ms INTEGER NOT NULL, last_observed_ms INTEGER NOT NULL, analyzer_version INTEGER NOT NULL, comparison_version INTEGER NOT NULL, state TEXT NOT NULL, suppressed INTEGER NOT NULL DEFAULT 0, revision INTEGER NOT NULL, PRIMARY KEY(provider,project_key,rule_id) )";
+    const EXPECTED_SCHEMA_FINGERPRINT: &str = "index:curated_cases_session_idx:CREATE INDEX curated_cases_session_idx ON curated_cases(session_key)\nindex:durable_finding_events_session_idx:CREATE INDEX durable_finding_events_session_idx ON durable_finding_events(session_key)\nindex:durable_sessions_identity_idx:CREATE INDEX durable_sessions_identity_idx ON durable_sessions(identity_key)\nindex:durable_sessions_last_seen_idx:CREATE INDEX durable_sessions_last_seen_idx ON durable_sessions(last_seen_at_ms DESC, session_key)\nindex:durable_sessions_organization_identity_idx:CREATE UNIQUE INDEX durable_sessions_organization_identity_idx ON durable_sessions(session_key,first_event_fingerprint)\nindex:durable_sessions_project_idx:CREATE INDEX durable_sessions_project_idx ON durable_sessions(project_key)\nindex:durable_token_events_session_timestamp_idx:CREATE INDEX durable_token_events_session_timestamp_idx ON durable_token_events(session_key, timestamp_ms)\nindex:durable_tool_dimension_events_session_timestamp_idx:CREATE INDEX durable_tool_dimension_events_session_timestamp_idx ON durable_tool_dimension_events(session_key, timestamp_ms)\nindex:durable_tool_events_session_timestamp_idx:CREATE INDEX durable_tool_events_session_timestamp_idx ON durable_tool_events(session_key, timestamp_ms)\nindex:offline_cases_source_idx:CREATE INDEX offline_cases_source_idx ON offline_cases(case_id)\nindex:purged_sessions_identity_idx:CREATE INDEX purged_sessions_identity_idx ON purged_sessions(identity_key, first_event_fingerprint)\nindex:rollup_mutation_chains_key_idx:CREATE UNIQUE INDEX rollup_mutation_chains_key_idx ON rollup_mutation_chains(session_key, hour_bucket, model, turn_id, target)\nindex:rollup_token_totals_key_idx:CREATE UNIQUE INDEX rollup_token_totals_key_idx ON rollup_token_totals(session_key, hour_bucket, model, service_tier)\nindex:rollup_tool_dimensions_key_idx:CREATE UNIQUE INDEX rollup_tool_dimensions_key_idx ON rollup_tool_dimensions(session_key, hour_bucket, dimension_kind, dimension_value)\nindex:rollup_tool_metrics_key_idx:CREATE UNIQUE INDEX rollup_tool_metrics_key_idx ON rollup_tool_metrics(session_key, hour_bucket, model)\nindex:source_locations_session_idx:CREATE INDEX source_locations_session_idx ON source_locations(session_key, present)\ntable:annotation_tags:CREATE TABLE annotation_tags ( session_key TEXT NOT NULL, anchor TEXT NOT NULL, label TEXT NOT NULL REFERENCES organization_tags(label) ON UPDATE CASCADE ON DELETE CASCADE, PRIMARY KEY(session_key,anchor,label), FOREIGN KEY(session_key,anchor) REFERENCES session_annotations(session_key,anchor) ON DELETE CASCADE )\ntable:curated_cases:CREATE TABLE curated_cases(id INTEGER PRIMARY KEY AUTOINCREMENT,version INTEGER NOT NULL,session_key TEXT NOT NULL,first_event_fingerprint TEXT NOT NULL,content_json TEXT NOT NULL CHECK(length(CAST(content_json AS BLOB))<=16384),content_hash TEXT NOT NULL,FOREIGN KEY(session_key,first_event_fingerprint) REFERENCES durable_sessions(session_key,first_event_fingerprint) ON UPDATE CASCADE ON DELETE CASCADE)\ntable:curated_changes:CREATE TABLE curated_changes(revision INTEGER PRIMARY KEY,case_id INTEGER NOT NULL,change TEXT NOT NULL CHECK(change IN ('added','edited','removed')),content_hash TEXT NOT NULL)\ntable:durable_finding_events:CREATE TABLE durable_finding_events ( session_key TEXT NOT NULL REFERENCES durable_sessions(session_key), timestamp_ms INTEGER, rule_id TEXT NOT NULL, severity TEXT NOT NULL, avoidable_calls INTEGER NOT NULL )\ntable:durable_sessions:CREATE TABLE durable_sessions ( session_key TEXT PRIMARY KEY, identity_key TEXT NOT NULL, first_event_fingerprint TEXT NOT NULL, fingerprint_is_final INTEGER NOT NULL, collision INTEGER NOT NULL DEFAULT 0, current_snapshot_version INTEGER NOT NULL DEFAULT 0, current_snapshot_hash TEXT, created_at_ms INTEGER NOT NULL, last_seen_at_ms INTEGER NOT NULL, ledger_dirty INTEGER NOT NULL DEFAULT 0, project_key TEXT, project_label TEXT, project_provenance TEXT, project_source_directory TEXT, thread_name_overlay TEXT, thread_name_overlay_set INTEGER NOT NULL DEFAULT 0 , lifecycle TEXT NOT NULL DEFAULT 'present' CHECK(lifecycle IN ('present','retained','superseded')))\ntable:durable_token_events:CREATE TABLE durable_token_events ( session_key TEXT NOT NULL REFERENCES durable_sessions(session_key), event_key TEXT NOT NULL, event_index INTEGER NOT NULL, timestamp_ms INTEGER NOT NULL, model TEXT, service_tier TEXT, request_input_tokens INTEGER, cumulative_total_tokens INTEGER NOT NULL, input_tokens INTEGER NOT NULL, cached_input_tokens INTEGER NOT NULL, cache_creation_input_tokens INTEGER NOT NULL DEFAULT 0, output_tokens INTEGER NOT NULL, reasoning_output_tokens INTEGER NOT NULL, total_tokens INTEGER NOT NULL, cache_creation_5m_input_tokens INTEGER NOT NULL DEFAULT 0, cache_creation_1h_input_tokens INTEGER NOT NULL DEFAULT 0, PRIMARY KEY(session_key, event_key) )\ntable:durable_tool_dimension_events:CREATE TABLE durable_tool_dimension_events ( session_key TEXT NOT NULL REFERENCES durable_sessions(session_key), timestamp_ms INTEGER NOT NULL, model TEXT, dimension_kind TEXT NOT NULL, dimension_value TEXT NOT NULL, outcome TEXT NOT NULL, output_bytes INTEGER NOT NULL, duration_ms INTEGER )\ntable:durable_tool_events:CREATE TABLE durable_tool_events ( session_key TEXT NOT NULL REFERENCES durable_sessions(session_key), timestamp_ms INTEGER NOT NULL, model TEXT, kind TEXT NOT NULL, outcome TEXT NOT NULL, turn_id TEXT, target TEXT, duration_ms INTEGER, output_bytes INTEGER NOT NULL, origin TEXT NOT NULL DEFAULT 'unknown' )\ntable:history_meta:CREATE TABLE history_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)\ntable:offline_cases:CREATE TABLE offline_cases(experiment_id INTEGER NOT NULL REFERENCES offline_experiments(id) ON DELETE CASCADE,case_id INTEGER NOT NULL REFERENCES curated_cases(id) ON DELETE CASCADE,input_json TEXT NOT NULL CHECK(length(CAST(input_json AS BLOB))<=16384),result_a_json TEXT CHECK(length(CAST(result_a_json AS BLOB))<=8192),result_b_json TEXT CHECK(length(CAST(result_b_json AS BLOB))<=8192),PRIMARY KEY(experiment_id,case_id))\ntable:offline_experiments:CREATE TABLE offline_experiments(id INTEGER PRIMARY KEY AUTOINCREMENT,revision INTEGER NOT NULL,manifest_json TEXT NOT NULL CHECK(length(CAST(manifest_json AS BLOB))<=65536))\ntable:organization_tags:CREATE TABLE organization_tags (label TEXT PRIMARY KEY)\ntable:project_overrides:CREATE TABLE project_overrides ( project_key TEXT PRIMARY KEY, display_label TEXT, canonical_project_key TEXT, updated_at_ms INTEGER NOT NULL )\ntable:project_session_overrides:CREATE TABLE project_session_overrides ( session_key TEXT PRIMARY KEY REFERENCES durable_sessions(session_key), project_key TEXT NOT NULL, updated_at_ms INTEGER NOT NULL )\ntable:purged_sessions:CREATE TABLE purged_sessions ( session_key TEXT NOT NULL, identity_key TEXT NOT NULL, first_event_fingerprint TEXT NOT NULL, purged_at_ms INTEGER NOT NULL, PRIMARY KEY(session_key,first_event_fingerprint) )\ntable:rollup_mutation_chains:CREATE TABLE rollup_mutation_chains ( session_key TEXT NOT NULL REFERENCES durable_sessions(session_key), hour_bucket INTEGER NOT NULL, model TEXT NOT NULL DEFAULT '', turn_id TEXT NOT NULL DEFAULT '', target TEXT NOT NULL DEFAULT '', mutation_count INTEGER NOT NULL DEFAULT 0 )\ntable:rollup_token_totals:CREATE TABLE rollup_token_totals ( session_key TEXT NOT NULL REFERENCES durable_sessions(session_key), hour_bucket INTEGER NOT NULL, model TEXT NOT NULL DEFAULT '', service_tier TEXT NOT NULL DEFAULT '', input_tokens INTEGER NOT NULL DEFAULT 0, cached_input_tokens INTEGER NOT NULL DEFAULT 0, cache_creation_input_tokens INTEGER NOT NULL DEFAULT 0, output_tokens INTEGER NOT NULL DEFAULT 0, reasoning_output_tokens INTEGER NOT NULL DEFAULT 0, total_tokens INTEGER NOT NULL DEFAULT 0 , cache_creation_5m_input_tokens INTEGER NOT NULL DEFAULT 0, cache_creation_1h_input_tokens INTEGER NOT NULL DEFAULT 0)\ntable:rollup_tool_dimensions:CREATE TABLE rollup_tool_dimensions ( session_key TEXT NOT NULL REFERENCES durable_sessions(session_key), hour_bucket INTEGER NOT NULL, dimension_kind TEXT NOT NULL, dimension_value TEXT NOT NULL, calls INTEGER NOT NULL DEFAULT 0, failures INTEGER NOT NULL DEFAULT 0, output_bytes INTEGER NOT NULL DEFAULT 0, duration_ms INTEGER NOT NULL DEFAULT 0 )\ntable:rollup_tool_metrics:CREATE TABLE rollup_tool_metrics ( session_key TEXT NOT NULL REFERENCES durable_sessions(session_key), hour_bucket INTEGER NOT NULL, model TEXT NOT NULL DEFAULT '', calls INTEGER NOT NULL DEFAULT 0, reads INTEGER NOT NULL DEFAULT 0, searches INTEGER NOT NULL DEFAULT 0, mutations INTEGER NOT NULL DEFAULT 0, commands INTEGER NOT NULL DEFAULT 0, other INTEGER NOT NULL DEFAULT 0, successes INTEGER NOT NULL DEFAULT 0, failures INTEGER NOT NULL DEFAULT 0, unknown INTEGER NOT NULL DEFAULT 0, duration_ms INTEGER NOT NULL DEFAULT 0, output_bytes INTEGER NOT NULL DEFAULT 0, core_origin_calls INTEGER NOT NULL DEFAULT 0, mcp_origin_calls INTEGER NOT NULL DEFAULT 0, provider_origin_calls INTEGER NOT NULL DEFAULT 0, unknown_origin_calls INTEGER NOT NULL DEFAULT 0 )\ntable:saved_searches:CREATE TABLE saved_searches (id INTEGER PRIMARY KEY AUTOINCREMENT, revision INTEGER NOT NULL, definition_json TEXT NOT NULL)\ntable:session_annotations:CREATE TABLE session_annotations ( session_key TEXT NOT NULL, first_event_fingerprint TEXT NOT NULL, anchor TEXT NOT NULL DEFAULT '', revision INTEGER NOT NULL DEFAULT 0, pinned INTEGER NOT NULL DEFAULT 0, note TEXT NOT NULL DEFAULT '', outcome_label TEXT CHECK(outcome_label IS NULL OR outcome_label IN ('not_rated','accepted','rejected','unresolved')), repair_minutes INTEGER CHECK(repair_minutes IS NULL OR repair_minutes BETWEEN 0 AND 525600), first_pass_accepted INTEGER CHECK(first_pass_accepted IS NULL OR first_pass_accepted IN (0,1)), PRIMARY KEY(session_key,anchor), FOREIGN KEY(session_key,first_event_fingerprint) REFERENCES durable_sessions(session_key,first_event_fingerprint) ON UPDATE CASCADE ON DELETE CASCADE )\ntable:session_snapshots:CREATE TABLE session_snapshots ( session_key TEXT NOT NULL REFERENCES durable_sessions(session_key), version INTEGER NOT NULL, format_version INTEGER NOT NULL, snapshot_hash TEXT NOT NULL, captured_at_ms INTEGER NOT NULL, session_json BLOB NOT NULL, PRIMARY KEY(session_key, version) )\ntable:session_summaries:CREATE TABLE session_summaries ( session_key TEXT PRIMARY KEY REFERENCES durable_sessions(session_key), summary_json BLOB NOT NULL )\ntable:source_artifacts:CREATE TABLE source_artifacts ( artifact_key TEXT PRIMARY KEY, identity_key TEXT NOT NULL, first_event_fingerprint TEXT NOT NULL, session_key TEXT NOT NULL REFERENCES durable_sessions(session_key), created_at_ms INTEGER NOT NULL, last_seen_at_ms INTEGER NOT NULL )\ntable:source_locations:CREATE TABLE source_locations ( path TEXT PRIMARY KEY, artifact_key TEXT NOT NULL REFERENCES source_artifacts(artifact_key), session_key TEXT NOT NULL REFERENCES durable_sessions(session_key), present INTEGER NOT NULL, first_seen_at_ms INTEGER NOT NULL, last_seen_at_ms INTEGER NOT NULL, seen_generation INTEGER NOT NULL DEFAULT 0 )\ntable:sqlite_sequence:CREATE TABLE sqlite_sequence(name,seq)\ntable:workflow_finding_lifecycle:CREATE TABLE workflow_finding_lifecycle ( provider TEXT NOT NULL, project_key TEXT NOT NULL, rule_id TEXT NOT NULL, first_observed_ms INTEGER NOT NULL, last_observed_ms INTEGER NOT NULL, analyzer_version INTEGER NOT NULL, comparison_version INTEGER NOT NULL, state TEXT NOT NULL, suppressed INTEGER NOT NULL DEFAULT 0, revision INTEGER NOT NULL, PRIMARY KEY(provider,project_key,rule_id) )";
 
     #[test]
     fn schema_fingerprint_matches_committed_expected_value() {
@@ -11983,6 +12198,10 @@ mod tests {
         );
         while version > target_version {
             let sql = match version {
+                19 => "ALTER TABLE durable_token_events DROP COLUMN cache_creation_5m_input_tokens;
+                       ALTER TABLE durable_token_events DROP COLUMN cache_creation_1h_input_tokens;
+                       ALTER TABLE rollup_token_totals DROP COLUMN cache_creation_5m_input_tokens;
+                       ALTER TABLE rollup_token_totals DROP COLUMN cache_creation_1h_input_tokens;",
                 18 => "", // data-only verified retained-usage repair
                 17 => "", // data-only token rollup repair
                 16 => "DROP TABLE offline_cases; DROP TABLE offline_experiments;",
@@ -12228,6 +12447,7 @@ mod tests {
                 "v15_to_v16_offline_comparisons",
                 "v16_to_v17_token_accounting",
                 "v17_to_v18_retained_token_plateaus",
+                "v18_to_v19_cache_write_durations",
             ],
             "resuming must run exactly the remaining steps, never re-running v3->v4"
         );
@@ -13431,6 +13651,7 @@ mod tests {
                 output_tokens: output,
                 reasoning_output_tokens: reasoning,
                 total_tokens: total,
+                ..Default::default()
             },
         };
         fixture.tokens_history = vec![

@@ -676,6 +676,7 @@ fn retention_lifecycle_reconciles_copies_replacement_purge_and_hour_edges_across
             output_tokens: 40,
             reasoning_output_tokens: 9,
             total_tokens: 140,
+            ..Default::default()
         },
     };
     for minute in [0, 30, 75, 150, 210] {

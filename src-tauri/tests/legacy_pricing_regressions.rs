@@ -156,6 +156,7 @@ fn detail_plan_clamps_each_observed_event_before_merging_costs() {
         input: 10.0,
         cached_input: 1.0,
         cache_creation_input: Some(12.5),
+        cache_creation_1h_input: None,
         output: 20.0,
         reasoning: 30.0,
     };

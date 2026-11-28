@@ -967,6 +967,7 @@ fn parse_token_totals(v: &Value) -> TokenTotals {
             .and_then(Value::as_u64)
             .unwrap_or(0),
         total_tokens: v.get("total_tokens").and_then(Value::as_u64).unwrap_or(0),
+        ..Default::default()
     }
 }
 
@@ -1018,6 +1019,7 @@ fn subtract_totals_saturating(a: &TokenTotals, b: &TokenTotals) -> TokenTotals {
             .reasoning_output_tokens
             .saturating_sub(b.reasoning_output_tokens),
         total_tokens: a.total_tokens.saturating_sub(b.total_tokens),
+        ..Default::default()
     }
 }
 

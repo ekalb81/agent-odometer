@@ -521,6 +521,7 @@ fn build_session(
             output_tokens: output,
             reasoning_output_tokens: reasoning,
             total_tokens: input + output + reasoning,
+            ..Default::default()
         };
         tokens_total += &delta;
 

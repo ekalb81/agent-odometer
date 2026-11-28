@@ -23,6 +23,7 @@ fn rate(input: f64) -> ModelRate {
         output: input * 5.0,
         reasoning: input * 5.0,
         cache_creation_input: None,
+        cache_creation_1h_input: None,
     }
 }
 
