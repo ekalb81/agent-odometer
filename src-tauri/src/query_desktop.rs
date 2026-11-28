@@ -218,6 +218,14 @@ pub fn price_turn(
                 now,
             ) {
                 result.cost = token_cost(tokens, rate, multiplier);
+                if harness == crate::provider::claude_code_provider_id().as_str() {
+                    result.basis = crate::query::cache_creation_pricing_basis(
+                        resolution.basis,
+                        harness,
+                        rate,
+                        tokens,
+                    );
+                }
             } else {
                 result.basis = PricingBasis::Unavailable;
                 result.unpriced = true;
