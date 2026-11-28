@@ -176,11 +176,6 @@ export interface SubscriptionUsageEntry {
 }
 
 export interface Session {
-  claude_worktree_history?: {
-    observed_events: number;
-    first_branch_at: number | null;
-    runs: { event_index: number; worktree: { branch: string | null; cwd: string | null } }[];
-  };
   /** Attached by get_session_details only, never stored in Rust Session snapshots. */
   pricing?: SessionPricing;
   id: string;

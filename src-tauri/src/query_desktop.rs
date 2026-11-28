@@ -232,7 +232,9 @@ pub fn price_session_details(
     rates: &RateCard,
     now: DateTime<Utc>,
 ) -> SessionDetails {
-    // Keep archived reconciliation evidence out of the desktop history payload.
+    // Source proofs and event-to-worktree mappings are consumed in the archive.
+    session.gemini_source = None;
+    session.claude_worktree_history = None;
     if session.codex_usage_lineage.take().is_some() {
         session.legacy_token_deltas.clear();
     }
@@ -369,9 +371,6 @@ pub fn price_session_details(
     let dated_included_allowance = is_codex
         .then(|| time_aware_surface(&session, rates, PricingSurface::CodexIncludedAllowance))
         .flatten();
-    // Keep the raw-source digest in the local archive and scan cache.
-    let mut session = session;
-    session.gemini_source = None;
     SessionDetails {
         session,
         pricing: SessionPricing {
