@@ -12,6 +12,7 @@ use serde_json::Value;
 use std::{
     collections::{HashMap, HashSet},
     sync::{atomic::Ordering, Mutex},
+    time::{Duration, Instant},
 };
 
 const MAX_SESSIONS: usize = 512;
@@ -21,6 +22,7 @@ const MAX_SOURCE_BYTES: u64 = 128 * 1024 * 1024;
 const MAX_GROUPS: usize = 32_768;
 const MAX_GROUP_TEXT_BYTES: usize = 16 * 1024 * 1024;
 const MAX_RESULTS: usize = 30;
+const SCAN_DURATION: Duration = Duration::from_secs(10);
 static REPORT_RUNNING: Mutex<()> = Mutex::new(());
 
 #[derive(Deserialize)]
@@ -143,12 +145,14 @@ fn scan(
     let mut text_bytes = 0;
     let mut source_bytes = 0;
     let mut pages = 0;
+    let deadline = Instant::now() + SCAN_DURATION;
     for (ordinal, session) in sessions.into_iter().enumerate() {
         if ordinal >= MAX_SESSIONS
             || source_bytes >= MAX_SOURCE_BYTES
             || pages >= MAX_PAGES
             || groups.len() >= MAX_GROUPS
             || text_bytes >= MAX_GROUP_TEXT_BYTES
+            || Instant::now() >= deadline
         {
             coverage.limit_reached = true;
             break;
@@ -156,6 +160,7 @@ fn scan(
         let mut seen_ids = HashSet::new();
         let mut cursor: Option<TranscriptCursor> = None;
         let mut available = false;
+        let mut partial = false;
         let mut complete = false;
         'source: for session_page in 1..=MAX_SESSION_PAGES {
             pages += 1;
@@ -174,6 +179,9 @@ fn scan(
                 break 'source;
             }
             available = true;
+            partial |= page.availability == TranscriptAvailability::Partial
+                || !page.issues.is_empty()
+                || page.records.iter().any(|record| record.issue.is_some());
             let end = page.next_cursor.as_ref().map_or_else(
                 || {
                     page.records
@@ -221,13 +229,14 @@ fn scan(
                 }
             }
             let Some(next) = page.next_cursor else {
-                complete = page.source_complete;
+                complete = page.source_complete && !partial;
                 break 'source;
             };
             if next.offset <= offset
                 || session_page == MAX_SESSION_PAGES
                 || source_bytes >= MAX_SOURCE_BYTES
                 || pages >= MAX_PAGES
+                || Instant::now() >= deadline
             {
                 coverage.limit_reached = true;
                 break 'source;
@@ -446,6 +455,37 @@ mod tests {
         assert_eq!(result.coverage.partial_sessions, 1);
         assert_eq!(result.coverage.unavailable_sessions, 1);
         assert_eq!(result.coverage.unscanned_sessions, 0);
+        assert!(!result.coverage.limit_reached);
+    }
+
+    #[test]
+    fn later_complete_page_cannot_hide_an_earlier_omitted_record() {
+        let session = session("omitted", "codex");
+        let result = scan(vec![&session], |request| {
+            if request.cursor.is_some() {
+                return page(
+                    TranscriptAvailability::Available,
+                    vec![codex("second", "again")],
+                );
+            }
+            let mut limited = page(
+                TranscriptAvailability::Partial,
+                vec![codex("first", "again")],
+            );
+            limited.issues.push("invalid_json".into());
+            limited.next_cursor = Some(TranscriptCursor {
+                session_id: request.session_id,
+                source_id: "source".into(),
+                generation: "synthetic".into(),
+                offset: 100,
+                record_start: 100,
+                partial: true,
+            });
+            limited
+        });
+        assert_eq!(result.groups[0].occurrences, 2);
+        assert_eq!(result.coverage.complete_sessions, 0);
+        assert_eq!(result.coverage.partial_sessions, 1);
         assert!(!result.coverage.limit_reached);
     }
 

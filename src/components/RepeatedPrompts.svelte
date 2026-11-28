@@ -105,12 +105,12 @@
       {#if report && coverage}
         <p class="text-ink-muted">
           {#if partial}<strong class="text-ink">Partial coverage.</strong>{/if}
-          {coverage.complete_sessions} of {coverage.project_sessions} project sessions fully read.
+          {coverage.complete_sessions} of {coverage.project_sessions} project sessions fully read (excluding subagents).
           {#if coverage.partial_sessions > 0}{coverage.partial_sessions} partially read.{/if}
           {#if coverage.unavailable_sessions > 0}{coverage.unavailable_sessions} unavailable.{/if}
           {#if coverage.unscanned_sessions > 0}{coverage.unscanned_sessions} unscanned.{/if}
           {#if !coverage.scope_complete}Session history coverage is incomplete.{/if}
-          {#if coverage.limit_reached}The scan reached a size limit.{/if}
+          {#if coverage.limit_reached}The scan reached a read limit.{/if}
         </p>
         {#if report.groups.length === 0}
           <p role="status" class="text-ink">No repeated prompts found in the records read.</p>
