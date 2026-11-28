@@ -5,7 +5,7 @@
 import { exportRows, projectSessions, rowsToCsv } from './lib/sessionProjection';
 import type { SessionSummaryExportRequest, PreparedSessionSummaryExport } from './lib/types';
 import { mockIPC } from '@tauri-apps/api/mocks';
-import { transcriptFixture } from './dev-mock/transcript';
+import { transcriptFixture, toolLookupFixture } from './dev-mock/transcript';
 import { mockOrganization } from './dev-mock/organization';
 import { actionPreviewFixture } from './dev-mock/action';
 import { mockCurated } from './dev-mock/curated';
@@ -616,6 +616,10 @@ mockIPC((cmd, payload) => {
         ? { ...page, availability: 'missing', source_complete: false, records: [], next_cursor: null }
         : page;
     }
+    case 'find_transcript_tool':
+      return toolLookupFixture((payload as { request: import('./lib/types').TranscriptToolLookupRequest }).request);
+    case 'find_transcript_child':
+      return { status: 'missing' };
     case 'get_execution_page': {
       const page = transcriptFixture((payload as { request: TranscriptRequest }).request);
       if (visualScenario === 'content-search-retained') return { availability: 'missing', issues: [], source_complete: false, records: [], next_cursor: null };

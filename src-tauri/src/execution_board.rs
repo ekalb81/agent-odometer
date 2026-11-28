@@ -75,6 +75,7 @@ mod tests {
     fn projection_keeps_anchors_and_gaps_but_excludes_bodies() {
         let page = TranscriptPage {
             provider: Some("codex".into()),
+            source: None,
             availability: TranscriptAvailability::Partial,
             issues: vec!["record_too_large".into()],
             next_cursor: None,

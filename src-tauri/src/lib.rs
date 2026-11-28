@@ -61,6 +61,7 @@ pub mod store;
 pub mod telemetry;
 pub mod tool_impact;
 pub mod transcript;
+mod transcript_navigation;
 pub mod transcript_search;
 mod transcript_view;
 pub mod tray;
@@ -170,6 +171,8 @@ pub fn run() {
             get_session_details,
             get_transcript_page,
             commands::get_repeated_prompts,
+            commands::find_transcript_tool,
+            commands::find_transcript_child,
             commands::get_execution_page,
             search_session_content,
             search_across_session_content,

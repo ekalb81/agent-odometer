@@ -1470,13 +1470,39 @@ export interface TranscriptCursor {
   record_start: number;
   partial: boolean;
 }
+export interface TranscriptStamp {
+  source_id: string;
+  generation: string;
+}
 export interface TranscriptRequest {
   session_id: string;
   cursor?: TranscriptCursor | null;
   max_records?: number;
   max_bytes?: number;
   record_id?: string | null;
+  expected_source?: TranscriptStamp;
 }
+export interface TranscriptToolLookupRequest {
+  session_id: string;
+  source: TranscriptStamp;
+  call_id: string;
+  offset: number;
+}
+export interface TranscriptToolAnchor {
+  record_id: string;
+  block_index: number;
+}
+export type TranscriptToolLookup =
+  | { status: 'scanned'; calls: TranscriptToolAnchor[]; results: TranscriptToolAnchor[]; next_offset: number | null }
+  | { status: 'incomplete' | 'ambiguous' | 'source_changed' | 'unavailable' };
+export interface TranscriptChildLookupRequest {
+  session_id: string;
+  source: TranscriptStamp;
+  record_id: string;
+}
+export type TranscriptChildLookup =
+  | { status: 'found'; session_id: string; source: TranscriptStamp }
+  | { status: 'unidentified' | 'pending' | 'missing' | 'ambiguous' | 'source_changed' | 'unavailable' };
 
 /** Explicit search/saved-query content choice. Tool bodies are off by default. */
 export interface TranscriptContentScope {
@@ -1640,6 +1666,7 @@ export interface TranscriptPage {
   availability: 'available' | 'partial' | 'missing' | 'unreadable' | 'unsupported' | 'unknown_session' | 'cursor_invalid';
   issues: string[];
   records: TranscriptRecord[];
+  source?: TranscriptStamp | null;
   next_cursor: TranscriptCursor | null;
   source_complete: boolean;
 }

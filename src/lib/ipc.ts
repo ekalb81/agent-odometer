@@ -5,7 +5,7 @@ import { invoke } from '@tauri-apps/api/core';
 import type { AnnotationIdentity, AnnotationEdit, OrganizationSummary, SessionAnnotation, SavedSearch, SavedSearchDefinition, RecordBookmark, RecordBookmarkList } from './types';
 import { listen, type UnlistenFn } from '@tauri-apps/api/event';
 import type { SummaryPricing } from './types';
-import type { TranscriptPage, TranscriptRequest, ExecutionPage } from './types';
+import type { TranscriptPage, TranscriptRequest, ExecutionPage, TranscriptToolLookupRequest, TranscriptToolLookup, TranscriptChildLookupRequest, TranscriptChildLookup } from './types';
 import type { AcrossTranscriptSearchRequest, AcrossTranscriptSearchPage, TranscriptSearchRequest, TranscriptSearchPage, TranscriptSearchTarget, RetainedSearchLanding } from './types';
 import type { IntegrationClient, IntegrationScope, IntegrationChange, IntegrationCenterReport, IntegrationPreview, IntegrationApplyResult, IntegrationVerifyReport } from './types';
 import type { SpeedQuery, SpeedReport } from './types';
@@ -108,6 +108,14 @@ export function getTranscriptPage(request: TranscriptRequest): Promise<Transcrip
 /** Explicit desktop-only report for one project. Prompt examples remain ephemeral. */
 export function getRepeatedPrompts(request: import('./types').RepeatedPromptsRequest): Promise<import('./types').RepeatedPromptsReport> {
   return invoke('get_repeated_prompts', { request });
+}
+
+export function findTranscriptTool(request: TranscriptToolLookupRequest): Promise<TranscriptToolLookup> {
+  return invoke('find_transcript_tool', { request });
+}
+
+export function findTranscriptChild(request: TranscriptChildLookupRequest): Promise<TranscriptChildLookup> {
+  return invoke('find_transcript_child', { request });
 }
 
 /** Explicit bounded execution metadata; source bodies remain in Rust. */

@@ -872,6 +872,32 @@ pub async fn get_repeated_prompts(
         .map_err(|_| "Repeated prompts are unavailable.".to_owned())?
 }
 
+#[tauri::command]
+pub async fn find_transcript_tool(
+    state: State<'_, Arc<AppState>>,
+    request: crate::transcript_navigation::ToolLookupRequest,
+) -> Result<crate::transcript_navigation::ToolLookup, String> {
+    let state = state.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        crate::transcript_navigation::find_tool(&state, request)
+    })
+    .await
+    .map_err(|_| "tool_lookup_unavailable".to_owned())
+}
+
+#[tauri::command]
+pub async fn find_transcript_child(
+    state: State<'_, Arc<AppState>>,
+    request: crate::transcript_navigation::ChildLookupRequest,
+) -> Result<crate::transcript_navigation::ChildLookup, String> {
+    let state = state.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        crate::transcript_navigation::find_child(&state, request)
+    })
+    .await
+    .map_err(|_| "child_lookup_unavailable".to_owned())
+}
+
 /// Board metadata only; bounded source bodies are discarded before IPC serialization.
 #[tauri::command]
 pub async fn get_execution_page(

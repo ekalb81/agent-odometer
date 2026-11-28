@@ -392,6 +392,7 @@ fn search_session_page(
                 max_records: Some(25),
                 max_bytes: Some(128 * 1024),
                 record_id: None,
+                ..Default::default()
             },
         );
         if page.availability == transcript::TranscriptAvailability::CursorInvalid {

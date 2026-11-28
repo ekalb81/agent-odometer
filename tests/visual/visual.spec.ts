@@ -888,7 +888,7 @@ visualTest('transcript-recorded-edit', 'inspector shows recorded tool result and
   await inspector.getByRole('button', { name: 'Expand tool', exact: true }).click();
   await inspector.getByRole('button', { name: 'Expand assistant', exact: true }).click();
   await expect(inspector.getByText('Recorded replacement · demo.ts')).toBeVisible();
-  await expect(inspector.getByRole('button', { name: 'Jump to tool call', exact: true })).toBeVisible();
+  await expect(inspector.getByRole('button', { name: 'Find tool call', exact: true })).toBeVisible();
 });
 
 visualTest('transcript-narrow-anchor', 'inspector supports narrow anchor navigation and escape', async (page) => {
