@@ -46,6 +46,7 @@
   import SpeedMonitor from './SpeedMonitor.svelte';
   import CalendarActivity from './CalendarActivity.svelte';
   import PeriodComparison from './PeriodComparison.svelte';
+  import ProjectWorktreeSpend from './ProjectWorktreeSpend.svelte';
   import { calendarFilterValue, type ActivityDay } from '../lib/calendarActivity';
   import { measureAsync, measureNextPaint } from '../lib/performance';
   import { clearRenderedSessionRows, publishRenderedSessionRows } from '../lib/paintContext';
@@ -1679,7 +1680,7 @@
       : '',
   ].filter(Boolean).join('\n'));
   const haikuPricingNote = $derived(moneyIsUsd && windowStats.byModel.some(row => row.model === 'claude-haiku-5-5')
-    ? 'Haiku 5.5 uses a base-rate reference for requests up to 100k tokens and 5-minute cache writes. Larger requests cost 5×; open session details for request-size pricing.'
+    ? 'Haiku 5.5 uses a base-rate reference for requests up to 100k tokens. Larger requests cost 5×; open session details for request-size pricing.'
     : '');
 
   const modelComparison = $derived(windowStats.byModel);
@@ -2288,6 +2289,14 @@
       {#if visitedAnalytics.has('usage')}
         <div hidden={analyticsGroup !== 'usage'} class="analytics-content flex-1 min-h-0 overflow-y-auto p-4 space-y-3" data-analytics-group="usage">
       {@render overviewCards()}
+      <ProjectWorktreeSpend
+        active={usageVisible}
+        from={fromUtc}
+        to={toUtc}
+        projects={calendarProjects}
+        projectLoaded={projectStore.loaded}
+        projectError={projectStore.error}
+      />
       <CalendarActivity
         active={usageVisible}
         {harness}

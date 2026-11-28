@@ -13,6 +13,9 @@ export interface TokenTotals {
   /** Reported cache-creation ("cache write") tokens, a subset of input_tokens
    * distinct from cached_input_tokens (cache reads). */
   cache_creation_input_tokens: number;
+  /** Observed duration subsets of cache_creation_input_tokens. Unclassified writes are the remainder. */
+  cache_creation_5m_input_tokens?: number;
+  cache_creation_1h_input_tokens?: number;
   output_tokens: number;
   reasoning_output_tokens: number;
   total_tokens: number;
@@ -173,6 +176,10 @@ export interface SubscriptionUsageEntry {
 }
 
 export interface Session {
+  claude_worktree_history?: {
+    first_branch_at: number | null;
+    runs: { event_index: number; worktree: { branch: string | null; cwd: string | null } }[];
+  };
   /** Attached by get_session_details only, never stored in Rust Session snapshots. */
   pricing?: SessionPricing;
   id: string;
@@ -398,6 +405,43 @@ export interface SessionPricing {
 }
 
 /** Date-scoped rollup returned by sessions_in_ranges. */
+export type BranchEvidence =
+  | 'recorded'
+  | 'before_first_branch'
+  | 'branch_unavailable'
+  | 'history_not_captured'
+  | 'provider_unsupported';
+
+export interface WorktreeSpendCost {
+  amount: number | null;
+  currency: string;
+  partial: boolean;
+  estimated: boolean;
+}
+
+export interface WorktreeSpendAmounts {
+  harness: Harness;
+  tokens: TokenTotals;
+  sessions: number;
+  plan: WorktreeSpendCost | null;
+  api: WorktreeSpendCost | null;
+}
+
+export interface WorktreeSpendRow extends WorktreeSpendAmounts {
+  evidence: BranchEvidence | null;
+  branch: string | null;
+  cwd: string | null;
+}
+
+export type WorktreeSpendGrouping = 'branch_and_directory' | 'branch' | 'directory';
+
+export interface ProjectWorktreeSpend {
+  rows: WorktreeSpendRow[];
+  totals: WorktreeSpendAmounts[];
+  sessions: number;
+  retained_sessions: number;
+}
+
 export interface RangeTotals {
   /** Authoritative server estimate for this event window.
    * Absent in raw aggregates, older payloads, or when provider identity is unknown. */
@@ -901,17 +945,12 @@ export interface PerformanceLiveStatus {
 export interface ModelRate {
   input: number;
   cached_input: number;
-  /** Cache-creation ("cache write") rate — a normalized dimension distinct
-   * from both `input` and `cached_input`.
-   *
-   * Deliberately nullable, and `null`/absent is NOT "free": it means the
-   * publisher has not stated a cache-write premium for this model, and
-   * cache-creation tokens must be priced at the ordinary `input` rate
-   * (exactly today's pre-#42 accounting) rather than at zero. `0` is a
-   * real, deliberate "this is free" claim, distinct from "unknown". Always
-   * price through Rust's ModelRate::cache_creation_rate; the frontend only
-   * edits this field and displays returned prices. */
+  /** Standard cache-write rate. Claude uses this for five-minute writes and
+   * estimates writes with unknown duration. Null uses the base input rate. */
   cache_creation_input: number | null;
+  /** Claude one-hour cache-write rate. When absent or null, Rust uses the
+   * standard cache-write rate as an estimate. */
+  cache_creation_1h_input?: number | null;
   output: number;
   reasoning: number;
 }
@@ -1868,7 +1907,7 @@ export interface CuratedCandidates {
 }
 
 export interface PromptVariant { id: string; prompt_id: string; prompt_version: string; prompt: string; provider: string; model: string; service_tier: string }
-export interface FrozenRate { configured_version: number; currency: string; table: string; quoted_at: string; resolved_model: string; basis: PricingBasis; cache_creation_basis: PricingBasis; effective_per_million: ModelRate | null; applied_tier_multiplier: number | null; modifier: { id: string; surface: string; effective_from: string; effective_to: string | null; evidence: string; verified_at: string } | null }
+export interface FrozenRate { configured_version: number; currency: string; table: string; quoted_at: string; resolved_model: string; basis: PricingBasis; cache_creation_basis: PricingBasis; cache_creation_5m_basis?: PricingBasis; cache_creation_1h_basis?: PricingBasis; effective_per_million: ModelRate | null; applied_tier_multiplier: number | null; modifier: { id: string; surface: string; effective_from: string; effective_to: string | null; evidence: string; verified_at: string } | null }
 export interface FrozenVariant { conditions: PromptVariant; prompt_hash: string; rate: FrozenRate }
 export interface ExperimentMember { case_id: number; dataset_case_version: number; dataset_content_hash: string; input_hash: string; expected_outcome: string }
 export interface ExperimentManifest { format_version: number; mode: string; active_replay: string; name: string; rubric: string; dataset_revision: number; captured_at: string; rate_snapshot_hash: string; variants: FrozenVariant[]; members: ExperimentMember[] }

@@ -184,3 +184,20 @@ it('freezes the submitted editor and accepts its own rate event before save comp
   expect(screen.getByRole('cell', { name: /^synthetic-model/ }).closest('tr')!.querySelector('input')).toHaveValue(7);
   expect(within(row.closest('section')!).getByRole('button', { name: /^Save$/ })).toBeDisabled();
 });
+
+it('saves a deliberate zero Claude 1-hour rate and clears it back to an estimate', async () => {
+  render(SettingsView, { request: { section: 'pricing', revision: 1 } });
+  const input = screen.getByLabelText('Claude 1-hour cache-write rate for synthetic-model');
+  const save = within(input.closest('section')!).getByRole('button', { name: /^Save$/ });
+  await fireEvent.input(input, { target: { value: '0' } });
+  await fireEvent.click(save);
+  await waitFor(() => expect(mocks.setRates).toHaveBeenCalledOnce());
+  const configured = mocks.setRates.mock.calls[0][0] as RateCard;
+  expect(configured.models['synthetic-model'].cache_creation_1h_input).toBe(0);
+  expect(configured.rate_provenance).toEqual({});
+  await fireEvent.input(input, { target: { value: '' } });
+  await fireEvent.click(save);
+  await waitFor(() => expect(mocks.setRates).toHaveBeenCalledTimes(2));
+  const cleared = mocks.setRates.mock.calls[1][0] as RateCard;
+  expect(cleared.models['synthetic-model'].cache_creation_1h_input).toBeUndefined();
+});

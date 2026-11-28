@@ -51,6 +51,7 @@ fn bundled_new_models_resolve_directly_with_published_dimensions() {
     // Add a disjoint cache-write million, without increasing uncached input.
     tokens.input_tokens += 1_000_000;
     tokens.cache_creation_input_tokens = 1_000_000;
+    tokens.cache_creation_5m_input_tokens = 1_000_000;
     tokens.total_tokens += 1_000_000;
     for (model, cached, expected) in [
         ("claude-fable-5-1", 0.25, 72.75),
@@ -113,6 +114,7 @@ fn astra_fast_distinguishes_plan_credits_from_api_usd() {
                 output: input * 5.0,
                 reasoning: input * 5.0,
                 cache_creation_input: None,
+                cache_creation_1h_input: None,
             },
         );
     }

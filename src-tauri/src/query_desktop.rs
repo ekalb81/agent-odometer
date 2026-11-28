@@ -507,6 +507,7 @@ pub fn time_aware_surface(
         rate.input *= input;
         rate.cached_input *= input;
         rate.cache_creation_input = Some(period.rate.cache_creation_rate() * input);
+        rate.cache_creation_1h_input = Some(period.rate.cache_creation_1h_rate() * input);
         rate.output *= output;
         rate.reasoning *= output;
         let cost = token_cost(
@@ -524,13 +525,12 @@ pub fn time_aware_surface(
             },
         );
         result.pricing.total += cost;
-        let basis = if period.rate.cache_creation_rate_is_fallback()
-            && event.delta.cache_creation_input_tokens > 0
-        {
-            PricingBasis::Estimated
-        } else {
-            PricingBasis::Direct
-        };
+        let basis = crate::query::cache_creation_pricing_basis(
+            PricingBasis::Direct,
+            session.harness.as_str(),
+            &period.rate,
+            &event.delta,
+        );
         if let Some(existing) = result
             .pricing
             .by_model

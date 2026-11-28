@@ -637,12 +637,13 @@
   // Local editable copy of the rate card, kept in sync with the store on mount.
   // ---------------------------------------------------------------------------
 
-  // Each row in the editor: model name + four rate fields as strings (for input binding).
+  // Each row in the editor includes the model name and editable token rates.
   interface RateRow {
     name: string;
     input: string;
     cached_input: string;
     cache_creation_input: string;
+    cache_creation_1h_input: string;
     output: string;
     reasoning: string;
   }
@@ -686,6 +687,7 @@
   let newInput = $state('');
   let newCachedInput = $state('');
   let newCacheCreationInput = $state('');
+  let newCacheCreation1hInput = $state('');
   let newOutput = $state('');
   let newReasoning = $state('');
 
@@ -714,6 +716,7 @@
       cache_creation_input: rate.cache_creation_input === null || rate.cache_creation_input === undefined
         ? ''
         : String(rate.cache_creation_input),
+      cache_creation_1h_input: rate.cache_creation_1h_input == null ? '' : String(rate.cache_creation_1h_input),
       output: String(rate.output),
       reasoning: String(rate.reasoning),
     }));
@@ -758,18 +761,12 @@
     return n;
   }
 
-  /** The cache-write rate is the one field where blank is a valid, distinct
-   * value: it means "no published premium for this model", which prices
-   * cache-creation tokens at the ordinary input rate rather than at zero
-   * (see Rust ModelRate::cache_creation_rate). Typing `0` is a different, explicit
-   * "this is free" claim. Returns the sentinel string 'invalid' for
-   * anything else that doesn't parse as a non-negative number. */
-  function parseCacheCreationRate(s: string): number | null | 'invalid' {
-    const trimmed = s.trim();
+  /** Blank uses the applicable pricing fallback. Zero is an explicit rate. */
+  function parseCacheCreationRate(value: string | number | undefined): number | null | 'invalid' {
+    const trimmed = String(value ?? '').trim();
     if (trimmed === '') return null;
-    const n = parseFloat(trimmed);
-    if (isNaN(n) || n < 0) return 'invalid';
-    return n;
+    const rate = Number(trimmed);
+    return Number.isFinite(rate) && rate >= 0 ? rate : 'invalid';
   }
 
   /** Catalog intervals are intentionally shown as UTC half-open windows so a
@@ -819,14 +816,16 @@
         return null;
       }
       const cacheCreationParsed = parseCacheCreationRate(row.cache_creation_input);
-      if (cacheCreationParsed === 'invalid') {
-        validationError = `Cache-write rate for "${row.name}" must be blank (unknown) or a non-negative number.`;
+      const cacheCreation1h = parseCacheCreationRate(row.cache_creation_1h_input);
+      if (cacheCreationParsed === 'invalid' || cacheCreation1h === 'invalid') {
+        validationError = `Cache-write rates for "${row.name}" must be blank or non-negative numbers.`;
         return null;
       }
       models[row.name.trim()] = {
         input,
         cached_input,
         cache_creation_input: cacheCreationParsed,
+        ...(cacheCreation1h === null ? {} : { cache_creation_1h_input: cacheCreation1h }),
         output,
         reasoning,
       };
@@ -843,6 +842,7 @@
       const previous = $rates?.models[model];
       if (!previous || rate.input !== previous.input || rate.cached_input !== previous.cached_input
         || (rate.cache_creation_input ?? null) !== (previous.cache_creation_input ?? null)
+        || (rate.cache_creation_1h_input ?? null) !== (previous.cache_creation_1h_input ?? null)
         || rate.output !== previous.output || rate.reasoning !== previous.reasoning) {
         delete evidence[`models/${model}`];
         // A deliberate custom reference supersedes that row's promo expiry.
@@ -937,8 +937,9 @@
       return;
     }
     const cacheCreationParsed = parseCacheCreationRate(newCacheCreationInput);
-    if (cacheCreationParsed === 'invalid') {
-      validationError = 'Cache-write rate must be blank (unknown) or a non-negative number.';
+    const cacheCreation1h = parseCacheCreationRate(newCacheCreation1hInput);
+    if (cacheCreationParsed === 'invalid' || cacheCreation1h === 'invalid') {
+      validationError = 'Cache-write rates must be blank or non-negative numbers.';
       return;
     }
     rows = [...rows, {
@@ -946,6 +947,7 @@
       input: String(input),
       cached_input: String(cached_input),
       cache_creation_input: cacheCreationParsed === null ? '' : String(cacheCreationParsed),
+      cache_creation_1h_input: cacheCreation1h === null ? '' : String(cacheCreation1h),
       output: String(output),
       reasoning: String(reasoning),
     }];
@@ -953,6 +955,7 @@
     newInput = '';
     newCachedInput = '';
     newCacheCreationInput = '';
+    newCacheCreation1hInput = '';
     newOutput = '';
     newReasoning = '';
     validationError = null;
@@ -1708,7 +1711,8 @@
               <th class="text-left px-3 py-2 text-ink-muted font-medium">Model</th>
               <th class="text-right px-3 py-2 text-ink-muted font-medium">Input $/1M</th>
               <th class="text-right px-3 py-2 text-ink-muted font-medium">Cached $/1M</th>
-              <th class="text-right px-3 py-2 text-ink-muted font-medium" title="Cache-creation (write) rate — a distinct dimension from Cached (read), never double-counted with it. Leave blank if no premium is published: cache-write tokens then price at the Input rate, not free. Enter 0 only if this model's cache writes are genuinely free.">Cache write $/1M</th>
+              <th class="text-right px-3 py-2 text-ink-muted font-medium" title="Standard cache-write rate. For Claude, this is the five-minute rate and the estimate for writes with unknown duration. A blank uses the input rate.">Cache write /1M</th>
+              <th class="text-right px-3 py-2 text-ink-muted font-medium" title="Claude one-hour cache-write rate. A blank estimates these writes at the standard cache-write rate.">Claude 1h write /1M</th>
               <th class="text-right px-3 py-2 text-ink-muted font-medium">Output $/1M</th>
               <th class="text-right px-3 py-2 text-ink-muted font-medium">Reasoning $/1M</th>
               <th class="px-3 py-2"></th>
@@ -1750,7 +1754,20 @@
                     min="0"
                     step="0.001"
                     placeholder="unknown"
+                    aria-label={"Cache-write rate for " + row.name}
                     bind:value={row.cache_creation_input}
+                    oninput={markDirty}
+                    class="w-24 text-right bg-app border border-edge rounded-sm px-2 py-0.5 text-ink placeholder-ink-faint focus:outline-hidden focus:ring-1 focus:ring-(--accent) tabular-nums"
+                  />
+                </td>
+                <td class="px-3 py-1.5">
+                  <input
+                    type="number"
+                    min="0"
+                    step="0.001"
+                    placeholder="unknown"
+                    aria-label={"Claude 1-hour cache-write rate for " + row.name}
+                    bind:value={row.cache_creation_1h_input}
                     oninput={markDirty}
                     class="w-24 text-right bg-app border border-edge rounded-sm px-2 py-0.5 text-ink placeholder-ink-faint focus:outline-hidden focus:ring-1 focus:ring-(--accent) tabular-nums"
                   />
@@ -1828,7 +1845,19 @@
                   min="0"
                   step="0.001"
                   placeholder="unknown"
+                  aria-label="New model cache-write rate"
                   bind:value={newCacheCreationInput}
+                  class="w-24 text-right bg-app border border-edge rounded-sm px-2 py-0.5 text-ink placeholder-ink-faint focus:outline-hidden focus:ring-1 focus:ring-(--accent) tabular-nums"
+                />
+              </td>
+              <td class="px-3 py-1.5">
+                <input
+                  type="number"
+                  min="0"
+                  step="0.001"
+                  placeholder="unknown"
+                  aria-label="New model Claude 1-hour cache-write rate"
+                  bind:value={newCacheCreation1hInput}
                   class="w-24 text-right bg-app border border-edge rounded-sm px-2 py-0.5 text-ink placeholder-ink-faint focus:outline-hidden focus:ring-1 focus:ring-(--accent) tabular-nums"
                 />
               </td>

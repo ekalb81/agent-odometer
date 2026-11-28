@@ -701,6 +701,7 @@ mod tests {
                             input: 1.0,
                             cached_input: 0.1,
                             cache_creation_input: Some(0.125),
+                            cache_creation_1h_input: None,
                             output: 2.0,
                             reasoning: 2.0,
                         },

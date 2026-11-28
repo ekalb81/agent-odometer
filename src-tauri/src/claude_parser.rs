@@ -10,16 +10,11 @@
 //! - A streamed assistant message is written as several JSONL lines that share
 //!   one `message.id` and repeat the same usage snapshot. Usage must be
 //!   counted once per `message.id` or totals roughly double.
-//! - Anthropic usage reports `input_tokens` EXCLUDING cache reads/writes,
-//!   while the viewer's `TokenTotals` convention (from Codex) treats cached
-//!   input as a subset of input. We therefore map:
-//!   input = input + cache_read + cache_creation, cached = cache_read,
-//!   cache_creation = cache_creation. `cache_creation_input_tokens` is a
-//!   second, disjoint subset of `input_tokens` (distinct from
-//!   `cached_input_tokens`) so shared pricing (`query::token_cost`) can price
-//!   cache-write tokens at their own rate — typically Anthropic's 1.25x
-//!   cache-write premium over ordinary input — instead of folding the write
-//!   premium into the plain input rate.
+//! - Anthropic reports ordinary input, cache reads, and cache writes separately.
+//!   `TokenTotals::input_tokens` includes all three, with cache reads and writes
+//!   tracked as disjoint subsets. Cache writes can carry a further split between
+//!   5-minute and 1-hour durations. Writes without duration evidence remain in
+//!   the aggregate cache-write count.
 //!
 //! Subagent transcripts (`.../<session>/subagents/agent-<id>.jsonl`) carry
 //! the PARENT session's `sessionId` on every record and mark everything
@@ -28,8 +23,8 @@
 //! (and clobber) the parent in the session map.
 
 use crate::model::{
-    storage_id_for_claude_subagent, storage_id_for_session, Session, SourceAvailability,
-    TokenHistoryPoint, TokenTotals, TurnStatus,
+    storage_id_for_claude_subagent, storage_id_for_session, RecordedWorktree, Session,
+    SourceAvailability, TokenHistoryPoint, TokenTotals, TurnStatus,
 };
 use crate::provider::claude_code_provider_id;
 use chrono::{DateTime, Utc};
@@ -58,6 +53,7 @@ pub struct ClaudeSessionParser {
     /// Thread name seen before the session object existed.
     pending_thread_name: Option<String>,
     pending_tool_catalog: crate::tool_catalog::ToolCatalog,
+    worktree_observation: Option<(DateTime<Utc>, RecordedWorktree)>,
 }
 
 impl ClaudeSessionParser {
@@ -77,6 +73,7 @@ impl ClaudeSessionParser {
             current_turn_id: None,
             pending_thread_name: None,
             pending_tool_catalog: Default::default(),
+            worktree_observation: None,
         }
     }
 
@@ -139,6 +136,7 @@ impl ClaudeSessionParser {
         self.current_turn_id = None;
         self.pending_thread_name = None;
         self.pending_tool_catalog = Default::default();
+        self.worktree_observation = None;
     }
 
     pub fn apply_line(&mut self, line: &str) -> anyhow::Result<()> {
@@ -178,10 +176,14 @@ impl ClaudeSessionParser {
 
         match record_type {
             "user" => {
+                self.observe_worktree(&root, timestamp);
                 self.handle_tool_results(&root, timestamp);
                 self.handle_user(&root, timestamp);
             }
-            "assistant" => self.handle_assistant(&root, timestamp),
+            "assistant" => {
+                let worktree = self.observe_worktree(&root, timestamp);
+                self.handle_assistant(&root, timestamp, worktree);
+            }
             "custom-title" => {
                 let title = root
                     .get("customTitle")
@@ -221,6 +223,62 @@ impl ClaudeSessionParser {
         }
 
         Ok(())
+    }
+
+    fn observe_worktree(
+        &mut self,
+        root: &Value,
+        timestamp: Option<DateTime<Utc>>,
+    ) -> RecordedWorktree {
+        let (Some(session), Some(timestamp)) = (self.session.as_mut(), timestamp) else {
+            return RecordedWorktree::default();
+        };
+        let is_inline_sidechain =
+            !self.is_subagent && root.get("isSidechain").and_then(Value::as_bool) == Some(true);
+        let can_carry = !is_inline_sidechain
+            && self
+                .worktree_observation
+                .as_ref()
+                .is_none_or(|(observed_at, _)| *observed_at <= timestamp);
+        let mut context = self
+            .worktree_observation
+            .as_ref()
+            .filter(|_| can_carry)
+            .map(|(_, context)| context.clone())
+            .unwrap_or_default();
+        let cwd = root
+            .get("cwd")
+            .and_then(Value::as_str)
+            .filter(|value| !value.trim().is_empty());
+        let branch_field = root.get("gitBranch");
+        if let Some(cwd) = cwd {
+            if context
+                .cwd
+                .as_deref()
+                .is_some_and(|previous| previous != cwd)
+            {
+                // The observed branch of one checkout does not describe a different checkout.
+                context.branch = None;
+            }
+            context.cwd = Some(cwd.to_owned());
+        }
+        if let Some(value) = branch_field {
+            context.branch = value
+                .as_str()
+                .filter(|branch| !branch.trim().is_empty())
+                .map(str::to_owned);
+            if context.branch.is_some() {
+                if let Some(history) = &mut session.claude_worktree_history {
+                    history
+                        .first_branch_at
+                        .get_or_insert(session.tokens_history.len());
+                }
+            }
+        }
+        if can_carry && (cwd.is_some() || branch_field.is_some()) {
+            self.worktree_observation = Some((timestamp, context.clone()));
+        }
+        context
     }
 
     /// Creates the Session lazily: the first record carrying a parseable
@@ -313,6 +371,7 @@ impl ClaudeSessionParser {
             first_user_message: None,
             tokens_total: TokenTotals::default(),
             tokens_by_model: HashMap::new(),
+            claude_worktree_history: Some(Default::default()),
             legacy_token_deltas: Default::default(),
             codex_usage_lineage: None,
             tokens_history: Vec::new(),
@@ -450,7 +509,12 @@ impl ClaudeSessionParser {
         }
     }
 
-    fn handle_assistant(&mut self, root: &Value, timestamp: Option<DateTime<Utc>>) {
+    fn handle_assistant(
+        &mut self,
+        root: &Value,
+        timestamp: Option<DateTime<Utc>>,
+        worktree: RecordedWorktree,
+    ) {
         let Some(message) = root.get("message") else {
             return;
         };
@@ -556,6 +620,9 @@ impl ClaudeSessionParser {
                         add_token_totals(entry, &delta);
                     }
                     if let Some(ts) = timestamp {
+                        if let Some(history) = &mut s.claude_worktree_history {
+                            history.record(s.tokens_history.len(), worktree);
+                        }
                         s.tokens_history.push(TokenHistoryPoint {
                             timestamp: ts,
                             model: model.clone(),
@@ -687,6 +754,7 @@ fn usage_to_totals(usage: &Value) -> TokenTotals {
     let uncached_input = field("input_tokens");
     let cache_read = field("cache_read_input_tokens");
     let cache_creation = field("cache_creation_input_tokens");
+    let split = cache_creation_split(usage, cache_creation);
     let output = field("output_tokens");
     let input = uncached_input + cache_read + cache_creation;
     TokenTotals {
@@ -695,11 +763,70 @@ fn usage_to_totals(usage: &Value) -> TokenTotals {
         // A distinct subset of input_tokens from cached_input_tokens: never
         // add both a second time when pricing (see query::token_cost).
         cache_creation_input_tokens: cache_creation,
+        cache_creation_5m_input_tokens: split.five_minutes,
+        cache_creation_1h_input_tokens: split.one_hour,
         output_tokens: output,
         // Anthropic bills thinking as output and does not break it out.
         reasoning_output_tokens: 0,
         total_tokens: input + output,
     }
+}
+
+#[derive(Clone, Copy, Default)]
+struct CacheCreationSplit {
+    five_minutes: u64,
+    one_hour: u64,
+}
+
+impl CacheCreationSplit {
+    fn from_usage(usage: &Value) -> Option<Self> {
+        let split = usage.get("cache_creation")?.as_object()?;
+        let field = |key: &str| split.get(key).map_or(Some(0), Value::as_u64);
+        Some(Self {
+            five_minutes: field("ephemeral_5m_input_tokens")?,
+            one_hour: field("ephemeral_1h_input_tokens")?,
+        })
+    }
+
+    fn sum(self) -> Option<u64> {
+        self.five_minutes.checked_add(self.one_hour)
+    }
+}
+
+fn cache_creation_split(usage: &Value, writes: u64) -> CacheCreationSplit {
+    if writes == 0 {
+        return CacheCreationSplit::default();
+    }
+
+    let direct = CacheCreationSplit::from_usage(usage)
+        .filter(|split| split.sum().is_some_and(|count| count <= writes));
+    if let Some(split) = direct.filter(|split| split.sum() == Some(writes)) {
+        return split;
+    }
+
+    // Advisor turns can report only the first message's split at the top
+    // level. Use the nested breakdown when the ordinary message iterations
+    // reconcile to the aggregate. Advisor-model usage has its own scope.
+    message_iteration_cache_creation(usage)
+        .filter(|split| split.sum() == Some(writes))
+        .or(direct)
+        .unwrap_or_default()
+}
+
+fn message_iteration_cache_creation(usage: &Value) -> Option<CacheCreationSplit> {
+    let mut messages = usage
+        .get("iterations")?
+        .as_array()?
+        .iter()
+        .filter(|iteration| iteration.get("type").and_then(Value::as_str) == Some("message"));
+    let first = CacheCreationSplit::from_usage(messages.next()?)?;
+    messages.try_fold(first, |total, iteration| {
+        let split = CacheCreationSplit::from_usage(iteration)?;
+        Some(CacheCreationSplit {
+            five_minutes: total.five_minutes.checked_add(split.five_minutes)?,
+            one_hour: total.one_hour.checked_add(split.one_hour)?,
+        })
+    })
 }
 
 fn add_token_totals(dst: &mut TokenTotals, src: &TokenTotals) {

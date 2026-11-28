@@ -233,6 +233,7 @@ impl GeminiSessionParser {
             first_user_message: None,
             tokens_total: TokenTotals::default(),
             tokens_by_model: Default::default(),
+            claude_worktree_history: None,
             legacy_token_deltas: Default::default(),
             codex_usage_lineage: None,
             tokens_history: Vec::new(),
@@ -543,6 +544,7 @@ fn usage_to_totals(root: &Value) -> Option<TokenTotals> {
         output_tokens: output,
         reasoning_output_tokens: thoughts,
         total_tokens: input.saturating_add(output),
+        ..Default::default()
     })
 }
 

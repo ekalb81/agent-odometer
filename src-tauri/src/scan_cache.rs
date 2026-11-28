@@ -661,6 +661,7 @@ mod tests {
             first_user_message: None,
             tokens_total: TokenTotals::default(),
             tokens_by_model: StdHashMap::new(),
+            claude_worktree_history: None,
             legacy_token_deltas: Default::default(),
             codex_usage_lineage: None,
             tokens_history: Vec::new(),
@@ -947,6 +948,7 @@ mod tests {
                         output_tokens: input,
                         reasoning_output_tokens: 0,
                         total_tokens: input * 2,
+                        ..Default::default()
                     },
                 });
             }
@@ -1054,12 +1056,16 @@ agent_path
 archived
 category_totals.coding.buckets.[].model
 category_totals.coding.buckets.[].service_tier
+category_totals.coding.buckets.[].tokens.cache_creation_1h_input_tokens
+category_totals.coding.buckets.[].tokens.cache_creation_5m_input_tokens
 category_totals.coding.buckets.[].tokens.cache_creation_input_tokens
 category_totals.coding.buckets.[].tokens.cached_input_tokens
 category_totals.coding.buckets.[].tokens.input_tokens
 category_totals.coding.buckets.[].tokens.output_tokens
 category_totals.coding.buckets.[].tokens.reasoning_output_tokens
 category_totals.coding.buckets.[].tokens.total_tokens
+category_totals.coding.tokens.cache_creation_1h_input_tokens
+category_totals.coding.tokens.cache_creation_5m_input_tokens
 category_totals.coding.tokens.cache_creation_input_tokens
 category_totals.coding.tokens.cached_input_tokens
 category_totals.coding.tokens.input_tokens
@@ -1068,18 +1074,53 @@ category_totals.coding.tokens.reasoning_output_tokens
 category_totals.coding.tokens.total_tokens
 category_totals.coding.tool_calls
 category_totals.coding.turns
+claude_worktree_history.first_branch_at
+claude_worktree_history.runs.[].event_index
+claude_worktree_history.runs.[].worktree.branch
+claude_worktree_history.runs.[].worktree.cwd
 cli_version
+codex_usage_lineage.checkpoint_events.[].delta.cache_creation_1h_input_tokens
+codex_usage_lineage.checkpoint_events.[].delta.cache_creation_5m_input_tokens
+codex_usage_lineage.checkpoint_events.[].delta.cache_creation_input_tokens
+codex_usage_lineage.checkpoint_events.[].delta.cached_input_tokens
+codex_usage_lineage.checkpoint_events.[].delta.input_tokens
+codex_usage_lineage.checkpoint_events.[].delta.output_tokens
+codex_usage_lineage.checkpoint_events.[].delta.reasoning_output_tokens
+codex_usage_lineage.checkpoint_events.[].delta.total_tokens
+codex_usage_lineage.checkpoint_events.[].model
+codex_usage_lineage.checkpoint_events.[].request_input_tokens
+codex_usage_lineage.checkpoint_events.[].service_tier
+codex_usage_lineage.checkpoint_events.[].timestamp
+codex_usage_lineage.checkpoint_events.[].total_tokens
+codex_usage_lineage.response_ids.0
 context_window
 credits_balance
 credits_unlimited
 file_path
 first_user_message
 forked_from_id
+gemini_source.bytes
+gemini_source.first_legacy_event.delta.cache_creation_1h_input_tokens
+gemini_source.first_legacy_event.delta.cache_creation_5m_input_tokens
+gemini_source.first_legacy_event.delta.cache_creation_input_tokens
+gemini_source.first_legacy_event.delta.cached_input_tokens
+gemini_source.first_legacy_event.delta.input_tokens
+gemini_source.first_legacy_event.delta.output_tokens
+gemini_source.first_legacy_event.delta.reasoning_output_tokens
+gemini_source.first_legacy_event.delta.total_tokens
+gemini_source.first_legacy_event.model
+gemini_source.first_legacy_event.request_input_tokens
+gemini_source.first_legacy_event.service_tier
+gemini_source.first_legacy_event.timestamp
+gemini_source.first_legacy_event.total_tokens
+gemini_source.sha256.[]
 harness
 history_mode
 id
 last_event_at
 latest_context_tokens
+legacy_token_deltas.0.delta.cache_creation_1h_input_tokens
+legacy_token_deltas.0.delta.cache_creation_5m_input_tokens
 legacy_token_deltas.0.delta.cache_creation_input_tokens
 legacy_token_deltas.0.delta.cached_input_tokens
 legacy_token_deltas.0.delta.input_tokens
@@ -1123,12 +1164,16 @@ started_at
 storage_id
 subagent_id_is_path_fallback
 thread_name
+tokens_by_model.m.cache_creation_1h_input_tokens
+tokens_by_model.m.cache_creation_5m_input_tokens
 tokens_by_model.m.cache_creation_input_tokens
 tokens_by_model.m.cached_input_tokens
 tokens_by_model.m.input_tokens
 tokens_by_model.m.output_tokens
 tokens_by_model.m.reasoning_output_tokens
 tokens_by_model.m.total_tokens
+tokens_history.[].delta.cache_creation_1h_input_tokens
+tokens_history.[].delta.cache_creation_5m_input_tokens
 tokens_history.[].delta.cache_creation_input_tokens
 tokens_history.[].delta.cached_input_tokens
 tokens_history.[].delta.input_tokens
@@ -1140,6 +1185,8 @@ tokens_history.[].request_input_tokens
 tokens_history.[].service_tier
 tokens_history.[].timestamp
 tokens_history.[].total_tokens
+tokens_total.cache_creation_1h_input_tokens
+tokens_total.cache_creation_5m_input_tokens
 tokens_total.cache_creation_input_tokens
 tokens_total.cached_input_tokens
 tokens_total.input_tokens
@@ -1220,6 +1267,8 @@ turns.[].service_tier
 turns.[].started_at
 turns.[].status
 turns.[].time_to_first_token_ms
+turns.[].tokens.cache_creation_1h_input_tokens
+turns.[].tokens.cache_creation_5m_input_tokens
 turns.[].tokens.cache_creation_input_tokens
 turns.[].tokens.cached_input_tokens
 turns.[].tokens.input_tokens
@@ -1297,17 +1346,27 @@ working_directory"#;
         };
         let now: chrono::DateTime<chrono::Utc> = "2026-08-03T00:00:00Z".parse().unwrap();
         let totals = TokenTotals {
-            input_tokens: 1,
+            input_tokens: 4,
             cached_input_tokens: 1,
-            cache_creation_input_tokens: 1,
+            cache_creation_input_tokens: 3,
+            cache_creation_5m_input_tokens: 1,
+            cache_creation_1h_input_tokens: 2,
             output_tokens: 1,
             reasoning_output_tokens: 1,
-            total_tokens: 2,
+            total_tokens: 5,
         };
         let bucket = TierBucket {
             model: "m".into(),
             service_tier: Some("fast".into()),
             tokens: totals.clone(),
+        };
+        let point = TokenHistoryPoint {
+            timestamp: now,
+            model: Some("m".into()),
+            service_tier: Some("fast".into()),
+            request_input_tokens: Some(1),
+            total_tokens: 2,
+            delta: totals.clone(),
         };
         let tool_metrics = crate::model::ToolMetrics::default();
         Session {
@@ -1320,7 +1379,11 @@ working_directory"#;
             agent_path: Some("a".into()),
             agent_nickname: Some("n".into()),
             file_path: "s.jsonl".into(),
-            gemini_source: None,
+            gemini_source: Some(crate::model::GeminiSourceProof {
+                bytes: 12,
+                sha256: [0; 32],
+                first_legacy_event: Some(point.clone()),
+            }),
             source_availability: SourceAvailability::Present,
             lifecycle: crate::model::SessionLifecycle::Present,
             archived: false,
@@ -1345,7 +1408,20 @@ working_directory"#;
             first_user_message: Some("hi".into()),
             tokens_total: totals.clone(),
             tokens_by_model: std::collections::HashMap::from([("m".to_string(), totals.clone())]),
-            codex_usage_lineage: None,
+            codex_usage_lineage: Some(crate::model::CodexUsageLineage {
+                checkpoint_events: vec![point.clone()],
+                response_ids: [(0, "response".into())].into(),
+            }),
+            claude_worktree_history: Some(crate::model::ClaudeWorktreeHistory {
+                first_branch_at: Some(0),
+                runs: vec![crate::model::RecordedWorktreeRun {
+                    event_index: 0,
+                    worktree: crate::model::RecordedWorktree {
+                        branch: Some("fixture".into()),
+                        cwd: Some("w".into()),
+                    },
+                }],
+            }),
             legacy_token_deltas: std::collections::BTreeMap::from([(
                 0,
                 Some(crate::model::LegacyTokenDelta {
@@ -1353,14 +1429,7 @@ working_directory"#;
                     delta: totals.clone(),
                 }),
             )]),
-            tokens_history: vec![TokenHistoryPoint {
-                timestamp: now,
-                model: Some("m".into()),
-                service_tier: Some("fast".into()),
-                request_input_tokens: Some(1),
-                total_tokens: 2,
-                delta: totals.clone(),
-            }],
+            tokens_history: vec![point],
             rate_limits_history: vec![RateLimitSnapshotPoint {
                 timestamp: now,
                 turn_id: Some("t1".into()),

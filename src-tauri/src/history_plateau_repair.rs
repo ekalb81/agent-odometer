@@ -128,6 +128,7 @@ pub(super) fn repair(tx: &Transaction<'_>) -> Result<()> {
     )?;
     tx.execute_batch(&super::token_rollup_insert(
         "WHERE session_key IN (SELECT session_key FROM plateau_projection)",
+        false,
     ))?;
     tx.execute_batch(
         "UPDATE durable_sessions SET current_snapshot_hash='v18:'||current_snapshot_hash,ledger_dirty=0

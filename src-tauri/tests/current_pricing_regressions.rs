@@ -17,6 +17,7 @@ fn tokens(cache_write: bool) -> TokenTotals {
         output_tokens: 500_000,
         reasoning_output_tokens: 100_000,
         total_tokens: 1_500_000,
+        ..Default::default()
     }
 }
 
@@ -74,7 +75,9 @@ fn current_standard_prices_cover_new_models_without_fallback_or_double_counting(
             0.955,
         ),
     ] {
-        let priced = price_tokens(&rates, harness, model, None, &tokens(writes), table, now);
+        let mut usage = tokens(writes);
+        usage.cache_creation_5m_input_tokens = usage.cache_creation_input_tokens;
+        let priced = price_tokens(&rates, harness, model, None, &usage, table, now);
         assert_eq!(priced.basis, PricingBasis::Direct, "{model}");
         assert!((priced.amount.unwrap() - expected).abs() < 1e-10, "{model}");
     }
