@@ -347,7 +347,7 @@
         <div class="font-mono font-semibold mt-0.5 text-accent-cost">{heroSurface && !costIsUnmeasured(heroSurface.unpriced_models, heroSurface.total) ? (session.harness === 'codex' && sessionApiCost ? formatCredits(heroSurface.total, 'USD') : fmtCredit(heroSurface.total)) : 'Unavailable'}</div>
         <p class="mt-1 text-xs text-ink-muted">{session.harness === 'codex' && !sessionApiCost ? 'Legacy credit reference; not a billed charge.' : 'API-rate estimate; not an invoice.'}{#if priceQualifications}{' '}{priceQualifications}.{/if}</p>
         {#if session.tokens_by_model['claude-haiku-5-5']}
-          <p class="mt-2 text-[13px] text-ink-muted">Haiku 5.5 base reference: up to 100k request tokens and 5-minute cache writes. Larger requests cost 5×. See More details for request-size pricing.</p>
+          <p class="mt-2 text-[13px] text-ink-muted">Haiku 5.5 base reference covers requests up to 100k tokens. Larger requests cost 5×. See More details for request-size pricing.</p>
         {/if}
       </div>
       <div class="bg-panel px-5 py-2.5">
@@ -606,6 +606,25 @@
           <span class="inline-block transition-transform group-open:rotate-90">▸</span> More details
         </summary>
         <div class="mt-3 space-y-4 text-xs">
+          {#if session.harness === 'claude_code' && session.tokens_total.cache_creation_input_tokens > 0}
+            {@const fiveMinutes = session.tokens_total.cache_creation_5m_input_tokens ?? 0}
+            {@const oneHour = session.tokens_total.cache_creation_1h_input_tokens ?? 0}
+            {@const unclassified = session.tokens_total.cache_creation_input_tokens - fiveMinutes - oneHour}
+            <div>
+              <div class="section-label mb-2">Prompt cache writes</div>
+              <dl class="grid grid-cols-2 gap-x-3 gap-y-1 text-xs">
+                <dt>5-minute writes</dt><dd class="font-mono text-right">{fmt(fiveMinutes)}</dd>
+                <dt>1-hour writes</dt><dd class="font-mono text-right">{fmt(oneHour)}</dd>
+                {#if unclassified > 0}
+                  <dt>Duration unclassified</dt><dd class="font-mono text-right">{fmt(unclassified)}</dd>
+                {/if}
+              </dl>
+              {#if unclassified > 0}
+                <p class="mt-1 text-xs text-ink-muted">Writes without duration evidence use the 5-minute rate for the estimate.</p>
+              {/if}
+            </div>
+          {/if}
+
           <!-- Tokens by model -->
           <div>
             <div class="section-label mb-2">Tokens by model</div>

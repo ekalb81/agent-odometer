@@ -207,7 +207,8 @@ impl HistoryStore {
         let to = bounds.1.map_or(i64::MAX, |value| value.timestamp_millis());
         let mut facts = connection.prepare(
             "SELECT event_index, model, service_tier, input_tokens, cached_input_tokens,
-                    cache_creation_input_tokens, output_tokens, reasoning_output_tokens, total_tokens
+                    cache_creation_input_tokens, output_tokens, reasoning_output_tokens, total_tokens,
+                    cache_creation_5m_input_tokens, cache_creation_1h_input_tokens
              FROM durable_token_events
              WHERE session_key = ?1 AND timestamp_ms BETWEEN ?2 AND ?3",
         )?;
@@ -259,6 +260,8 @@ impl HistoryStore {
                     output_tokens: token_count(6)?,
                     reasoning_output_tokens: token_count(7)?,
                     total_tokens: token_count(8)?,
+                    cache_creation_5m_input_tokens: token_count(9)?,
+                    cache_creation_1h_input_tokens: token_count(10)?,
                 };
                 let group =
                     worktree_group(harness, is_claude, attribution.as_ref(), index, grouping);
@@ -325,7 +328,8 @@ mod tests {
             "message": {
                 "id": id, "model": "claude-sonnet-4-6",
                 "usage": { "input_tokens": input, "output_tokens": 2,
-                    "cache_creation_input_tokens": 5, "cache_read_input_tokens": 10 }
+                    "cache_creation_input_tokens": 5, "cache_read_input_tokens": 10,
+                    "cache_creation": { "ephemeral_5m_input_tokens": 2, "ephemeral_1h_input_tokens": 3 } }
             }
         })
     }
@@ -394,6 +398,13 @@ mod tests {
             .unwrap();
         let ledger = history.range_totals_multi(&keys, &[bounds]).unwrap();
         assert_eq!(report.sessions, 3);
+        let claude = report
+            .totals
+            .iter()
+            .find(|t| t.harness == "claude_code")
+            .unwrap();
+        assert_eq!(claude.amounts.tokens.cache_creation_5m_input_tokens, 20);
+        assert_eq!(claude.amounts.tokens.cache_creation_1h_input_tokens, 30);
         assert_eq!(report.retained_sessions, 2);
         assert_eq!(report.rows.len(), 6);
         let row = |evidence, branch| {

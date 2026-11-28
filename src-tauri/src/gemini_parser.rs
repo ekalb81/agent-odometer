@@ -544,6 +544,7 @@ fn usage_to_totals(root: &Value) -> Option<TokenTotals> {
         output_tokens: output,
         reasoning_output_tokens: thoughts,
         total_tokens: input.saturating_add(output),
+        ..Default::default()
     })
 }
 

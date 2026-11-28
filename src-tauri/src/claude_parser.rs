@@ -2,7 +2,7 @@
 //! (`~/.claude/projects/<project>/<session-uuid>.jsonl`).
 //!
 //! Unlike Codex rollouts there is no `session_meta` envelope: every line is a
-//! self-describing record (`user`, `assistant`, `system`, `custom-title`, â€¦)
+//! self-describing record (`user`, `assistant`, `system`, `custom-title`, …)
 //! carrying `sessionId`, `timestamp`, `cwd`, and `version` fields. Assistant
 //! records embed the Anthropic API message, including `message.usage`.
 //!
@@ -10,21 +10,16 @@
 //! - A streamed assistant message is written as several JSONL lines that share
 //!   one `message.id` and repeat the same usage snapshot. Usage must be
 //!   counted once per `message.id` or totals roughly double.
-//! - Anthropic usage reports `input_tokens` EXCLUDING cache reads/writes,
-//!   while the viewer's `TokenTotals` convention (from Codex) treats cached
-//!   input as a subset of input. We therefore map:
-//!   input = input + cache_read + cache_creation, cached = cache_read,
-//!   cache_creation = cache_creation. `cache_creation_input_tokens` is a
-//!   second, disjoint subset of `input_tokens` (distinct from
-//!   `cached_input_tokens`) so shared pricing (`query::token_cost`) can price
-//!   cache-write tokens at their own rate â€” typically Anthropic's 1.25x
-//!   cache-write premium over ordinary input â€” instead of folding the write
-//!   premium into the plain input rate.
+//! - Anthropic reports ordinary input, cache reads, and cache writes separately.
+//!   `TokenTotals::input_tokens` includes all three, with cache reads and writes
+//!   tracked as disjoint subsets. Cache writes can carry a further split between
+//!   5-minute and 1-hour durations. Writes without duration evidence remain in
+//!   the aggregate cache-write count.
 //!
 //! Subagent transcripts (`.../<session>/subagents/agent-<id>.jsonl`) carry
 //! the PARENT session's `sessionId` on every record and mark everything
-//! `isSidechain`. They are parsed as their own sessions â€” identified by the
-//! file stem, linked via `parent_thread_id` â€” otherwise they'd collide with
+//! `isSidechain`. They are parsed as their own sessions — identified by the
+//! file stem, linked via `parent_thread_id` — otherwise they'd collide with
 //! (and clobber) the parent in the session map.
 
 use crate::model::{
@@ -101,7 +96,7 @@ impl ClaudeSessionParser {
                 break;
             }
 
-            // A partial trailing line has no terminating newline â€” leave byte_offset at its start.
+            // A partial trailing line has no terminating newline — leave byte_offset at its start.
             if !line.ends_with(b"\n") {
                 break;
             }
@@ -158,7 +153,7 @@ impl ClaudeSessionParser {
         let record_type = root.get("type").and_then(Value::as_str).unwrap_or("");
 
         // Timestamp is absent on some record types (custom-title, last-prompt);
-        // never fall back to "now" â€” only parsed timestamps move the clock.
+        // never fall back to "now" — only parsed timestamps move the clock.
         let timestamp: Option<DateTime<Utc>> = root
             .get("timestamp")
             .and_then(Value::as_str)
@@ -223,7 +218,7 @@ impl ClaudeSessionParser {
                 }
             }
             // queue-operation, attachment, system, mode, pr-link, last-prompt,
-            // file-history-snapshot, progress, â€¦ carry no aggregate data.
+            // file-history-snapshot, progress, … carry no aggregate data.
             _ => {}
         }
 
@@ -542,7 +537,7 @@ impl ClaudeSessionParser {
             .unwrap_or_default()
             .to_owned();
         // Streamed content blocks repeat the same message id with identical
-        // usage â€” count only the first occurrence.
+        // usage — count only the first occurrence.
         let first_occurrence = !message_id.is_empty() && self.seen_message_ids.insert(message_id);
 
         let usage = message.get("usage");
@@ -759,6 +754,7 @@ fn usage_to_totals(usage: &Value) -> TokenTotals {
     let uncached_input = field("input_tokens");
     let cache_read = field("cache_read_input_tokens");
     let cache_creation = field("cache_creation_input_tokens");
+    let split = cache_creation_split(usage, cache_creation);
     let output = field("output_tokens");
     let input = uncached_input + cache_read + cache_creation;
     TokenTotals {
@@ -767,11 +763,70 @@ fn usage_to_totals(usage: &Value) -> TokenTotals {
         // A distinct subset of input_tokens from cached_input_tokens: never
         // add both a second time when pricing (see query::token_cost).
         cache_creation_input_tokens: cache_creation,
+        cache_creation_5m_input_tokens: split.five_minutes,
+        cache_creation_1h_input_tokens: split.one_hour,
         output_tokens: output,
         // Anthropic bills thinking as output and does not break it out.
         reasoning_output_tokens: 0,
         total_tokens: input + output,
     }
+}
+
+#[derive(Clone, Copy, Default)]
+struct CacheCreationSplit {
+    five_minutes: u64,
+    one_hour: u64,
+}
+
+impl CacheCreationSplit {
+    fn from_usage(usage: &Value) -> Option<Self> {
+        let split = usage.get("cache_creation")?.as_object()?;
+        let field = |key: &str| split.get(key).map_or(Some(0), Value::as_u64);
+        Some(Self {
+            five_minutes: field("ephemeral_5m_input_tokens")?,
+            one_hour: field("ephemeral_1h_input_tokens")?,
+        })
+    }
+
+    fn sum(self) -> Option<u64> {
+        self.five_minutes.checked_add(self.one_hour)
+    }
+}
+
+fn cache_creation_split(usage: &Value, writes: u64) -> CacheCreationSplit {
+    if writes == 0 {
+        return CacheCreationSplit::default();
+    }
+
+    let direct = CacheCreationSplit::from_usage(usage)
+        .filter(|split| split.sum().is_some_and(|count| count <= writes));
+    if let Some(split) = direct.filter(|split| split.sum() == Some(writes)) {
+        return split;
+    }
+
+    // Advisor turns can report only the first message's split at the top
+    // level. Use the nested breakdown when the ordinary message iterations
+    // reconcile to the aggregate. Advisor-model usage has its own scope.
+    message_iteration_cache_creation(usage)
+        .filter(|split| split.sum() == Some(writes))
+        .or(direct)
+        .unwrap_or_default()
+}
+
+fn message_iteration_cache_creation(usage: &Value) -> Option<CacheCreationSplit> {
+    let mut messages = usage
+        .get("iterations")?
+        .as_array()?
+        .iter()
+        .filter(|iteration| iteration.get("type").and_then(Value::as_str) == Some("message"));
+    let first = CacheCreationSplit::from_usage(messages.next()?)?;
+    messages.try_fold(first, |total, iteration| {
+        let split = CacheCreationSplit::from_usage(iteration)?;
+        Some(CacheCreationSplit {
+            five_minutes: total.five_minutes.checked_add(split.five_minutes)?,
+            one_hour: total.one_hour.checked_add(split.one_hour)?,
+        })
+    })
 }
 
 fn add_token_totals(dst: &mut TokenTotals, src: &TokenTotals) {

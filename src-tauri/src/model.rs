@@ -391,9 +391,28 @@ pub struct TokenTotals {
     /// before this field existed.
     #[serde(default)]
     pub cache_creation_input_tokens: u64,
+    /// Anthropic cache writes with an observed 5-minute duration.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub cache_creation_5m_input_tokens: u64,
+    /// Anthropic cache writes with an observed 1-hour duration.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub cache_creation_1h_input_tokens: u64,
     pub output_tokens: u64,
     pub reasoning_output_tokens: u64,
     pub total_tokens: u64,
+}
+
+fn is_zero(value: &u64) -> bool {
+    *value == 0
+}
+
+impl TokenTotals {
+    /// Writes with no reliable duration evidence (including older history).
+    pub fn unclassified_cache_creation_input_tokens(&self) -> u64 {
+        self.cache_creation_input_tokens
+            .saturating_sub(self.cache_creation_5m_input_tokens)
+            .saturating_sub(self.cache_creation_1h_input_tokens)
+    }
 }
 
 /// Field-wise accumulation, defined once.
@@ -408,6 +427,8 @@ impl std::ops::AddAssign<&TokenTotals> for TokenTotals {
         self.input_tokens += other.input_tokens;
         self.cached_input_tokens += other.cached_input_tokens;
         self.cache_creation_input_tokens += other.cache_creation_input_tokens;
+        self.cache_creation_5m_input_tokens += other.cache_creation_5m_input_tokens;
+        self.cache_creation_1h_input_tokens += other.cache_creation_1h_input_tokens;
         self.output_tokens += other.output_tokens;
         self.reasoning_output_tokens += other.reasoning_output_tokens;
         self.total_tokens += other.total_tokens;
@@ -1244,6 +1265,7 @@ pub(crate) mod tests {
             output_tokens: n / 2,
             reasoning_output_tokens: 0,
             total_tokens: n + n / 2,
+            ..Default::default()
         }
     }
 

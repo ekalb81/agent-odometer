@@ -9,14 +9,17 @@ fn instant(value: &str) -> DateTime<Utc> {
     value.parse().unwrap()
 }
 
-fn usage(cache_write: bool) -> TokenTotals {
+fn usage(five_minute_cache_write: bool) -> TokenTotals {
+    let cache_writes = if five_minute_cache_write { 100_000 } else { 0 };
     TokenTotals {
         input_tokens: 1_000_000,
         cached_input_tokens: 200_000,
-        cache_creation_input_tokens: if cache_write { 100_000 } else { 0 },
+        cache_creation_input_tokens: cache_writes,
+        cache_creation_5m_input_tokens: cache_writes,
         output_tokens: 500_000,
         reasoning_output_tokens: 100_000,
         total_tokens: 1_500_000,
+        ..Default::default()
     }
 }
 
@@ -132,9 +135,11 @@ fn haiku_direct_reference_and_strict_long_context_boundary_preserve_raw_usage() 
             input_tokens: input,
             cached_input_tokens: 20_000,
             cache_creation_input_tokens: 10_000,
+            cache_creation_5m_input_tokens: 10_000,
             output_tokens: 50_000,
             reasoning_output_tokens: 10_000,
             total_tokens: input + 50_000,
+            ..Default::default()
         };
         let mut raw = session("claude-haiku-5-5", "claude_code", None, tokens);
         raw.tokens_history[0].request_input_tokens = Some(input);

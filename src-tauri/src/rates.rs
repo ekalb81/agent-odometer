@@ -16,24 +16,15 @@ use std::path::PathBuf;
 pub struct ModelRate {
     pub input: f64,
     pub cached_input: f64,
-    /// Cache-creation ("cache write") rate — a normalized dimension distinct
-    /// from both `input` and `cached_input`. Historically Claude cache
-    /// writes were folded into `input`, which missed Anthropic's ~1.25x
-    /// write premium.
-    ///
-    /// Deliberately nullable, and the null/absent case is not "free": it
-    /// means the publisher has not stated a cache-write premium for this
-    /// model, and cache-creation tokens must be priced at the ordinary
-    /// `input` rate (exactly today's pre-#42 accounting) rather than at
-    /// zero. `Some(0.0)` is a real, deliberate "this is free" claim,
-    /// distinct from "unknown". See `cache_creation_rate()` — every pricing
-    /// call site must resolve through it rather than reading this field
-    /// directly, or the absent/free distinction gets silently lost again.
-    /// Absent for rate-card entries written before this field existed;
-    /// `merge_older_override` backfills it from the bundled card for models
-    /// a user has otherwise customized (see there).
+    /// Cache-write rate for the model's standard duration (5 minutes for
+    /// Claude), also used to estimate writes with no recorded duration.
+    /// An absent rate falls back to base input. An explicit zero is free.
     #[serde(default)]
     pub cache_creation_input: Option<f64>,
+    /// Published or configured Claude 1-hour write rate. Older cards
+    /// estimate these writes using the standard cache-write rate.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache_creation_1h_input: Option<f64>,
     pub output: f64,
     /// Typically the same as output for reasoning models.
     pub reasoning: f64,
@@ -54,6 +45,7 @@ impl ModelRate {
             Some(self.output),
             Some(self.reasoning),
             self.cache_creation_input,
+            self.cache_creation_1h_input,
         ];
         dimensions
             .into_iter()
@@ -61,21 +53,22 @@ impl ModelRate {
             .all(|value| value.is_finite() && value >= 0.0)
     }
 
-    /// Resolves the effective cache-creation rate: the published premium
-    /// when stated, otherwise the ordinary `input` rate. Never zero by
-    /// default — see `cache_creation_input`'s docs. Every cache-creation
-    /// pricing call site must go through this rather than reading
-    /// `cache_creation_input` directly.
+    /// Resolves the standard cache-write rate, falling back to base input.
     pub fn cache_creation_rate(&self) -> f64 {
         self.cache_creation_input.unwrap_or(self.input)
     }
 
-    /// True when `cache_creation_rate()` is falling back to the ordinary
-    /// input rate rather than pricing at a directly published cache-write
-    /// premium. Callers use this to keep a fallback cache-write charge from
-    /// rendering as an authoritative direct price.
     pub fn cache_creation_rate_is_fallback(&self) -> bool {
         self.cache_creation_input.is_none()
+    }
+
+    pub fn cache_creation_1h_rate(&self) -> f64 {
+        self.cache_creation_1h_input
+            .unwrap_or_else(|| self.cache_creation_rate())
+    }
+
+    pub fn cache_creation_1h_rate_is_fallback(&self) -> bool {
+        self.cache_creation_1h_input.is_none()
     }
 }
 
@@ -1133,6 +1126,7 @@ fn merge_older_override(mut disk: RateCard, bundled: RateCard) -> RateCard {
         12 => serde_json::from_str(include_str!("../rate-history/v12.json")).ok(),
         13 => serde_json::from_str(include_str!("../rate-history/v13.json")).ok(),
         14 => serde_json::from_str(include_str!("../rate-history/v14.json")).ok(),
+        15 => serde_json::from_str(include_str!("../rate-history/v15.json")).ok(),
         _ => None,
     };
     merge_default_entries(
@@ -1545,7 +1539,7 @@ mod tests {
     #[test]
     fn v13_upgrade_adds_haiku_and_sol_fast_rules_without_losing_custom_rates() {
         let bundled = RateCard::load_bundled().unwrap();
-        assert_eq!(bundled.version, 15);
+        assert_eq!(bundled.version, 16);
         let mut saved: RateCard =
             serde_json::from_str(include_str!("../rate-history/v13.json")).unwrap();
         saved.models.get_mut("gpt-5.6-sol").unwrap().input = 77.0;
@@ -1557,7 +1551,7 @@ mod tests {
         let custom_modifier = saved.pricing_catalog.conditional_modifiers[0].clone();
         let merged = merge_older_override(saved, bundled);
         merged.validate().unwrap();
-        assert_eq!(merged.version, 15);
+        assert_eq!(merged.version, 16);
         assert_eq!(merged.models["gpt-5.6-sol"].input, 77.0);
         assert_eq!(merged.api_models["gpt-5.6-sol"].input, 9.0);
         assert_eq!(merged.models["my-model"], rate(3.0));
@@ -1648,7 +1642,7 @@ mod tests {
         let bundled = RateCard::load_bundled().unwrap();
         let merged = merge_older_override(saved.clone(), bundled.clone());
         merged.validate().unwrap();
-        assert_eq!(merged.version, 15);
+        assert_eq!(merged.version, 16);
         assert_eq!(merged.models["claude-sonnet-5-5"].cached_input, 0.1);
         assert_eq!(merged.models["gpt-6.2-sol"].output, 250.0);
         assert_eq!(merged.models["claude-fable-5-2"].output, 40.0);
@@ -1677,11 +1671,41 @@ mod tests {
             .contains(&"models/claude-sonnet-5-5".into()));
     }
 
+    #[test]
+    fn v15_upgrade_prices_observed_cache_durations_and_retains_custom_rows() {
+        let mut saved: RateCard =
+            serde_json::from_str(include_str!("../rate-history/v15.json")).unwrap();
+        let custom = saved.models.get_mut("claude-opus-4-8").unwrap();
+        custom.cache_creation_input = Some(1.0);
+        let bundled = RateCard::load_bundled().unwrap();
+        let merged = merge_older_override(saved, bundled);
+        merged.validate().unwrap();
+        assert_eq!(merged.version, 16);
+        assert_eq!(
+            merged.models["claude-sonnet-5-5"].cache_creation_1h_rate(),
+            4.0
+        );
+        let custom = &merged.models["claude-opus-4-8"];
+        assert_eq!(custom.cache_creation_1h_rate(), 1.0);
+        assert!(custom.cache_creation_1h_rate_is_fallback());
+        assert!(merged
+            .upgrade_review
+            .contains(&"models/claude-opus-4-8".into()));
+        let mut configured = custom.clone();
+        configured.cache_creation_1h_input = Some(0.0);
+        assert!(configured.is_usable());
+        assert_eq!(configured.cache_creation_1h_rate(), 0.0);
+        assert!(!configured.cache_creation_1h_rate_is_fallback());
+        configured.cache_creation_1h_input = Some(-1.0);
+        assert!(!configured.is_usable());
+    }
+
     fn rate(value: f64) -> ModelRate {
         ModelRate {
             input: value,
             cached_input: value,
             cache_creation_input: Some(value),
+            cache_creation_1h_input: None,
             output: value,
             reasoning: value,
         }
@@ -2365,7 +2389,7 @@ mod tests {
     fn bundled_card_version_is_ahead_of_the_last_shipped_card() {
         let card = RateCard::load_bundled().expect("bundled rate card should parse");
         assert!(
-            card.version >= 15,
+            card.version >= 16,
             "adding models or aliases requires a version bump to propagate; got {}",
             card.version
         );
@@ -2384,7 +2408,7 @@ mod tests {
         disk.model_aliases.remove("claude-opus-4-5");
         disk.models.get_mut("gpt-5.5").unwrap().input = 123.0;
         let merged = merge_older_override(disk, bundled);
-        assert_eq!(merged.version, 15);
+        assert_eq!(merged.version, 16);
         assert_eq!(merged.models["gpt-6-astra"].input, 250.0);
         assert_eq!(merged.api_models["gpt-6-astra"].input, 10.0);
         assert_eq!(merged.models["claude-fable-5-1"].cached_input, 0.25);
@@ -2427,7 +2451,8 @@ mod tests {
             )
             .expect("introductory period");
         assert_eq!(introductory.rate.input, 2.0);
-        assert_eq!(introductory.cache_write_input_multiplier, Some(1.25));
+        assert_eq!(introductory.rate.cache_creation_input, Some(2.5));
+        assert_eq!(introductory.rate.cache_creation_1h_input, Some(4.0));
 
         let standard = card
             .pricing_catalog
@@ -2441,7 +2466,8 @@ mod tests {
         assert_eq!(standard.rate.cached_input, 0.2);
         assert_eq!(standard.rate.output, 10.0);
         assert_eq!(standard.rate.reasoning, 10.0);
-        assert_eq!(standard.cache_write_input_multiplier, Some(1.25));
+        assert_eq!(standard.rate.cache_creation_input, Some(2.5));
+        assert_eq!(standard.rate.cache_creation_1h_input, Some(4.0));
     }
 
     #[test]

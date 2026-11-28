@@ -83,7 +83,7 @@ impl SessionParser {
                 break;
             }
 
-            // A partial trailing line has no terminating newline â€” leave byte_offset at its start.
+            // A partial trailing line has no terminating newline — leave byte_offset at its start.
             if !line.ends_with(b"\n") {
                 break;
             }
@@ -138,8 +138,8 @@ impl SessionParser {
     fn apply_line_without_refresh(&mut self, line: &str) -> anyhow::Result<()> {
         // Fast path: non-tool response_item records and compacted records account
         // for the vast majority of bytes in a rollout file. When the line has the
-        // exact leading shape Codex writes â€” {"timestamp":"<ts>","type":"<t>"
-        // â€” we can extract the timestamp and skip the full JSON parse entirely.
+        // exact leading shape Codex writes — {"timestamp":"<ts>","type":"<t>"
+        // — we can extract the timestamp and skip the full JSON parse entirely.
         // These lines must still advance last_event_at, hence the extraction.
         if let Some(ts) = fast_skip_timestamp(line) {
             let last_event_at: DateTime<Utc> = ts.parse().unwrap_or_else(|_| Utc::now());
@@ -278,7 +278,7 @@ impl SessionParser {
             .to_owned();
 
         // If we've already built a Session from a prior session_meta event in
-        // this file, do NOT recreate it â€” Codex Desktop emits session_meta
+        // this file, do NOT recreate it — Codex Desktop emits session_meta
         // again on resume / re-open within the same rollout file, and
         // recreating the Session here would wipe tokens_by_model,
         // tokens_history, total_turns, etc. that we've accumulated. Refresh
@@ -1049,7 +1049,7 @@ impl SessionParser {
 /// `<t>` is a record type the parser discards without inspecting its payload,
 /// returns the raw timestamp string so the caller can skip full JSON parsing.
 ///
-/// Returns `None` â€” falling back to the full parse â€” the moment the structure
+/// Returns `None` — falling back to the full parse — the moment the structure
 /// deviates: no prefix match, a backslash escape inside the timestamp value, a
 /// missing `","type":"` separator, or any other record type. Correctness over
 /// cleverness: the fast path only fires when the line shape is unambiguous.
@@ -1133,7 +1133,7 @@ fn ensure_turn_index(s: &mut Session, turn_id: &str) -> usize {
     }
     // A new turn starting while an earlier one is still InProgress means the
     // earlier one ended without a task_complete/turn_aborted record (common
-    // in interrupted or steered sessions) â€” otherwise it shows "in progress"
+    // in interrupted or steered sessions) — otherwise it shows "in progress"
     // forever. A late task_complete still overwrites this with Completed.
     for turn in s.turns.iter_mut() {
         if turn.status == TurnStatus::InProgress {
@@ -1377,6 +1377,7 @@ fn parse_token_totals(v: &Value) -> TokenTotals {
             .and_then(Value::as_u64)
             .unwrap_or(0),
         total_tokens: v.get("total_tokens").and_then(Value::as_u64).unwrap_or(0),
+        ..Default::default()
     }
 }
 
@@ -1428,6 +1429,7 @@ fn subtract_totals_saturating(a: &TokenTotals, b: &TokenTotals) -> TokenTotals {
             .reasoning_output_tokens
             .saturating_sub(b.reasoning_output_tokens),
         total_tokens: a.total_tokens.saturating_sub(b.total_tokens),
+        ..Default::default()
     }
 }
 

@@ -1246,6 +1246,7 @@ mod tests {
             output_tokens: 5,
             reasoning_output_tokens: 0,
             total_tokens: 105,
+            ..Default::default()
         };
         let breakdown = context_source_breakdown(&tokens);
         assert_eq!(breakdown["conversation_cache"], 30);
@@ -1261,6 +1262,7 @@ mod tests {
             output_tokens: 0,
             reasoning_output_tokens: 0,
             total_tokens: 30,
+            ..Default::default()
         };
         let breakdown = context_source_breakdown(&all_cached);
         assert_eq!(breakdown.len(), 1);
@@ -1306,6 +1308,7 @@ mod tests {
             output_tokens: 0,
             reasoning_output_tokens: 0,
             total_tokens: 50,
+            ..Default::default()
         };
         let totals = dimension_totals(items.iter(), &tokens);
         assert_eq!(totals["mcp_server"]["alpha"].calls, 2);

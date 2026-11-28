@@ -159,6 +159,26 @@ fn load() -> Fixture {
     case.divergence_disposition = Some("fix_backend".into());
     case.divergence_reason =
         Some("No evidence establishes Fast rates; Standard cannot stand in for it.".into());
+    // Legacy writes keep their captured amounts. With no duration evidence,
+    // the five-minute rate supplies an estimate for the unsplit total.
+    for name in [
+        "cache creation with a published premium keeps direct provenance",
+        "cached and cache-creation together exceed input, so the remainder floors at zero",
+    ] {
+        let case = fixture
+            .cases
+            .iter_mut()
+            .find(|case| case.name == name)
+            .unwrap();
+        let mut estimated = case.expected.clone();
+        estimated.by_model[0].basis = "estimated".into();
+        case.backend_expected = Some(estimated);
+        case.divergence_disposition = Some("fix_backend".into());
+        case.divergence_reason = Some(
+            "Recorded Claude cache writes have no duration evidence. The five-minute rate estimates the unclassified writes."
+                .into(),
+        );
+    }
     fixture
 }
 
@@ -259,6 +279,8 @@ fn quarter(tokens: &TokenTotals, index: u64) -> TokenTotals {
         input_tokens: split(tokens.input_tokens),
         cached_input_tokens: split(tokens.cached_input_tokens),
         cache_creation_input_tokens: split(tokens.cache_creation_input_tokens),
+        cache_creation_5m_input_tokens: split(tokens.cache_creation_5m_input_tokens),
+        cache_creation_1h_input_tokens: split(tokens.cache_creation_1h_input_tokens),
         output_tokens: split(tokens.output_tokens),
         reasoning_output_tokens: split(tokens.reasoning_output_tokens),
         total_tokens: split(tokens.total_tokens),
@@ -439,21 +461,9 @@ fn backend_pricing_matches_the_frozen_desktop_oracle() {
     );
 }
 
-/// There are no recorded divergences, and adding one must be a decision.
-///
-/// The fixture started with three. Two were real desktop defects, fixed in
-/// #218. The last two dissolved once the backend gained the desktop's own
-/// aggregation shape (`price_buckets_detailed`) instead of the test
-/// approximating it — so all 22 cases now produce an identical result on
-/// both sides.
-///
-/// `backend_expected` stays supported so a genuine, argued difference can be
-/// recorded. But it is empty, and adding an entry has to be deliberate:
-/// without this test it would be the path of least resistance to write down
-/// whatever the backend happens to do, and the oracle becomes a rubber
-/// stamp.
+/// Pin the named corrections to the frozen desktop expectations.
 #[test]
-fn every_recorded_divergence_is_explained_and_the_set_has_not_grown() {
+fn every_recorded_divergence_is_named_and_explained() {
     let fixture = load();
     let diverging: Vec<&Case> = fixture
         .cases
@@ -483,16 +493,23 @@ fn every_recorded_divergence_is_explained_and_the_set_has_not_grown() {
     }
 
     assert_eq!(
-        diverging.len(),
-        1,
-        "only the explicit #248 correctness correction is permitted"
-    );
-    assert_eq!(
-        diverging[0].name,
-        "fast service tier does not multiply a model without a published premium"
-    );
-    assert_eq!(
-        diverging[0].divergence_disposition.as_deref(),
-        Some("fix_backend")
+        diverging
+            .iter()
+            .map(|case| (case.name.as_str(), case.divergence_disposition.as_deref()))
+            .collect::<Vec<_>>(),
+        [
+            (
+                "cache creation with a published premium keeps direct provenance",
+                Some("fix_backend"),
+            ),
+            (
+                "fast service tier does not multiply a model without a published premium",
+                Some("fix_backend"),
+            ),
+            (
+                "cached and cache-creation together exceed input, so the remainder floors at zero",
+                Some("fix_backend"),
+            ),
+        ]
     );
 }

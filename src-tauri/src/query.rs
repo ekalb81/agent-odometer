@@ -150,19 +150,40 @@ pub fn price_tokens(
                 RateTable::PurchasedCredits | RateTable::IncludedAllowance
             ) {
                 rate.cache_creation_input = Some(0.0);
+                rate.cache_creation_1h_input = Some(0.0);
             }
             let amount = token_cost(tokens, &rate, multiplier);
             PricedAmount {
                 amount: Some(amount),
-                basis: crate::rates::downgrade_for_cache_creation_fallback(
-                    resolution.basis,
-                    &rate,
-                    tokens.cache_creation_input_tokens,
-                ),
+                basis: cache_creation_pricing_basis(resolution.basis, harness, &rate, tokens),
                 resolved_model: resolution.resolved_model,
             }
         }
     }
+}
+
+pub(crate) fn cache_creation_pricing_basis(
+    basis: PricingBasis,
+    harness: &str,
+    rate: &ModelRate,
+    tokens: &TokenTotals,
+) -> PricingBasis {
+    if matches!(
+        basis,
+        PricingBasis::Direct | PricingBasis::Aliased | PricingBasis::FloatingAlias
+    ) && ((harness == claude_code_provider_id().as_str()
+        && tokens.unclassified_cache_creation_input_tokens() > 0)
+        || (tokens.cache_creation_1h_input_tokens > 0 && rate.cache_creation_1h_rate_is_fallback()))
+    {
+        return PricingBasis::Estimated;
+    }
+    crate::rates::downgrade_for_cache_creation_fallback(
+        basis,
+        rate,
+        tokens
+            .cache_creation_input_tokens
+            .saturating_sub(tokens.cache_creation_1h_input_tokens),
+    )
 }
 
 /// Cost of `tokens` at `rate`, in the rate's own currency unit.
@@ -181,7 +202,11 @@ pub fn token_cost(tokens: &TokenTotals, rate: &ModelRate, multiplier: f64) -> f6
         .saturating_sub(tokens.reasoning_output_tokens);
     ((non_cached_input as f64 * rate.input)
         + (tokens.cached_input_tokens as f64 * rate.cached_input)
-        + (tokens.cache_creation_input_tokens as f64 * rate.cache_creation_rate())
+        + (tokens
+            .cache_creation_input_tokens
+            .saturating_sub(tokens.cache_creation_1h_input_tokens) as f64
+            * rate.cache_creation_rate())
+        + (tokens.cache_creation_1h_input_tokens as f64 * rate.cache_creation_1h_rate())
         + (non_reasoning_output as f64 * rate.output)
         + (tokens.reasoning_output_tokens as f64 * rate.reasoning))
         / 1_000_000.0
@@ -477,12 +502,7 @@ pub fn range_report(
 }
 
 fn accumulate(into: &mut TokenTotals, from: &TokenTotals) {
-    into.input_tokens += from.input_tokens;
-    into.cached_input_tokens += from.cached_input_tokens;
-    into.cache_creation_input_tokens += from.cache_creation_input_tokens;
-    into.output_tokens += from.output_tokens;
-    into.reasoning_output_tokens += from.reasoning_output_tokens;
-    into.total_tokens += from.total_tokens;
+    *into += from;
 }
 
 /// Sums the priceable buckets of a single session's range totals, for a
@@ -1608,6 +1628,7 @@ mod range_pricing_tests {
                 input: 1.0,
                 cached_input: 0.5,
                 cache_creation_input: Some(1.25),
+                cache_creation_1h_input: None,
                 output: 2.0,
                 reasoning: 2.0,
             },

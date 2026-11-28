@@ -1,6 +1,7 @@
 use odometer_lib::claude_parser::{self, ClaudeSessionParser};
 use odometer_lib::model::TurnStatus;
 use odometer_lib::provider::claude_code_provider_id;
+use serde_json::json;
 use std::io::Write;
 use std::path::PathBuf;
 
@@ -44,6 +45,9 @@ fn dedupes_streamed_usage_by_message_id() {
     // real messages (msg_aaa, msg_bbb, msg_side, msg_ccc).
     assert_eq!(t.input_tokens, 6_320);
     assert_eq!(t.cached_input_tokens, 5_600);
+    assert_eq!(t.cache_creation_input_tokens, 550);
+    assert_eq!(t.cache_creation_5m_input_tokens, 0);
+    assert_eq!(t.cache_creation_1h_input_tokens, 0);
     assert_eq!(t.output_tokens, 155);
     assert_eq!(t.reasoning_output_tokens, 0);
     assert_eq!(t.total_tokens, 6_475);
@@ -54,6 +58,110 @@ fn dedupes_streamed_usage_by_message_id() {
         s.tokens_history.last().unwrap().request_input_tokens,
         Some(2_090)
     );
+}
+
+#[test]
+fn classifies_cache_writes_without_changing_the_charged_token_counts() {
+    let mut file = tempfile::NamedTempFile::new().unwrap();
+    let prompt = json!({
+        "type": "user", "uuid": "prompt", "sessionId": "cache-usage",
+        "timestamp": "2026-07-01T10:00:00Z",
+        "message": { "role": "user", "content": "Run the check" }
+    });
+    writeln!(file, "{prompt}").unwrap();
+
+    for (index, mut usage) in [
+        json!({
+            "cache_creation_input_tokens": 80,
+            "cache_creation": { "ephemeral_5m_input_tokens": 30, "ephemeral_1h_input_tokens": 50 },
+            "iterations": [
+                { "type": "message", "cache_creation": { "ephemeral_1h_input_tokens": 80 } }
+            ]
+        }),
+        json!({
+            "cache_creation_input_tokens": 90,
+            "cache_creation": { "ephemeral_1h_input_tokens": 60 },
+            "iterations": [
+                { "type": "message", "cache_creation": { "ephemeral_1h_input_tokens": 60 } },
+                { "type": "advisor_message", "cache_creation": { "ephemeral_1h_input_tokens": 1000 } },
+                { "type": "message", "cache_creation": { "ephemeral_5m_input_tokens": 30 } }
+            ]
+        }),
+        json!({
+            "cache_creation_input_tokens": 55,
+            "iterations": [
+                { "type": "message", "cache_creation": { "ephemeral_5m_input_tokens": 15 } },
+                { "type": "message", "cache_creation": { "ephemeral_1h_input_tokens": 40 } }
+            ]
+        }),
+        json!({
+            "cache_creation_input_tokens": 100,
+            "cache_creation": { "ephemeral_5m_input_tokens": 10, "ephemeral_1h_input_tokens": 30 },
+            "iterations": [
+                { "type": "message", "cache_creation": { "ephemeral_5m_input_tokens": 10, "ephemeral_1h_input_tokens": 30 } },
+                { "type": "message", "cache_creation_input_tokens": 60 }
+            ]
+        }),
+        json!({
+            "cache_creation_input_tokens": 20,
+            "cache_creation": { "ephemeral_5m_input_tokens": 4, "ephemeral_1h_input_tokens": 30 }
+        }),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        usage["input_tokens"] = json!(10);
+        usage["cache_read_input_tokens"] = json!(20);
+        usage["output_tokens"] = json!(5);
+        let assistant = json!({
+            "type": "assistant", "uuid": format!("assistant-{index}"), "sessionId": "cache-usage",
+            "timestamp": format!("2026-07-01T10:00:0{}Z", index + 1),
+            "message": {
+                "id": format!("msg-{index}"), "role": "assistant", "model": "claude-opus-4-8",
+                "usage": usage
+            }
+        });
+        writeln!(file, "{assistant}").unwrap();
+        if index == 0 {
+            writeln!(file, "{assistant}").unwrap();
+        }
+    }
+    file.flush().unwrap();
+
+    let session = claude_parser::parse_file(file.path()).unwrap().unwrap();
+    let splits: Vec<_> = session
+        .tokens_history
+        .iter()
+        .map(|point| {
+            (
+                point.delta.cache_creation_input_tokens,
+                point.delta.cache_creation_5m_input_tokens,
+                point.delta.cache_creation_1h_input_tokens,
+            )
+        })
+        .collect();
+    assert_eq!(
+        splits,
+        [
+            (80, 30, 50),
+            (90, 30, 60),
+            (55, 15, 40),
+            (100, 10, 30),
+            (20, 0, 0)
+        ]
+    );
+    for total in [
+        &session.tokens_total,
+        &session.tokens_by_model["claude-opus-4-8"],
+        &session.turns[0].tokens,
+    ] {
+        assert_eq!(total.input_tokens, 495);
+        assert_eq!(total.cached_input_tokens, 100);
+        assert_eq!(total.cache_creation_input_tokens, 345);
+        assert_eq!(total.cache_creation_5m_input_tokens, 85);
+        assert_eq!(total.cache_creation_1h_input_tokens, 180);
+        assert_eq!(total.total_tokens, 520);
+    }
 }
 
 #[test]
