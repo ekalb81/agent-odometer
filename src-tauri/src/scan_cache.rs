@@ -30,7 +30,7 @@ const LEGACY_CACHE_NAME: &str = "scan-cache.json";
 /// invalidate the cache — that was the old `APP_VERSION`-keyed behavior,
 /// and it turned every release into a full cold re-parse of every
 /// transcript.
-const PARSE_VERSION: u32 = 6;
+const PARSE_VERSION: u32 = 7;
 
 #[derive(Serialize, Deserialize, Clone)]
 pub struct CacheEntry {
