@@ -231,6 +231,7 @@ mod tests {
             timestamp: start + Duration::seconds(2),
             kind: ToolKind::Mutation,
             name: "apply_patch".into(),
+            namespace: None,
             providers: Vec::new(),
             effective_tools: Vec::new(),
             target: None,

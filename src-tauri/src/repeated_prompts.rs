@@ -371,6 +371,7 @@ mod tests {
     ) -> TranscriptPage {
         TranscriptPage {
             provider: None,
+            source: None,
             availability,
             issues: vec![],
             records,
