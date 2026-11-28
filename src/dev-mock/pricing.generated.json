@@ -5,7 +5,7 @@
         "flat_api": {
           "by_model": [
             {
-              "basis": "direct",
+              "basis": "estimated",
               "cost": 19.31735952,
               "model": "claude-fable-5",
               "unpriced": false
@@ -18,7 +18,7 @@
         "plan": {
           "by_model": [
             {
-              "basis": "direct",
+              "basis": "estimated",
               "cost": 19.31735952,
               "model": "claude-fable-5",
               "unpriced": false
@@ -100,7 +100,7 @@
         "plan": {
           "by_model": [
             {
-              "basis": "direct",
+              "basis": "estimated",
               "cost": 21.42975564,
               "model": "claude-fable-5",
               "unpriced": false
@@ -118,7 +118,7 @@
             "plan": {
               "by_model": [
                 {
-                  "basis": "direct",
+                  "basis": "estimated",
                   "cost": 21.42975564,
                   "model": "claude-fable-5",
                   "unpriced": false
@@ -163,7 +163,7 @@
           "plan": {
             "by_model": [
               {
-                "basis": "direct",
+                "basis": "estimated",
                 "cost": 21.42975564,
                 "model": "claude-fable-5",
                 "unpriced": false
@@ -189,7 +189,7 @@
         "flat_api": {
           "by_model": [
             {
-              "basis": "direct",
+              "basis": "estimated",
               "cost": 34.08418848,
               "model": "claude-opus-4-8",
               "unpriced": false
@@ -202,7 +202,7 @@
         "plan": {
           "by_model": [
             {
-              "basis": "direct",
+              "basis": "estimated",
               "cost": 34.08418848,
               "model": "claude-opus-4-8",
               "unpriced": false
@@ -293,7 +293,7 @@
         "plan": {
           "by_model": [
             {
-              "basis": "direct",
+              "basis": "estimated",
               "cost": 38.51322704,
               "model": "claude-opus-4-8",
               "unpriced": false
@@ -311,7 +311,7 @@
             "plan": {
               "by_model": [
                 {
-                  "basis": "direct",
+                  "basis": "estimated",
                   "cost": 38.51322704,
                   "model": "claude-opus-4-8",
                   "unpriced": false
@@ -356,7 +356,7 @@
           "plan": {
             "by_model": [
               {
-                "basis": "direct",
+                "basis": "estimated",
                 "cost": 38.51322704,
                 "model": "claude-opus-4-8",
                 "unpriced": false
@@ -382,7 +382,7 @@
         "flat_api": {
           "by_model": [
             {
-              "basis": "direct",
+              "basis": "estimated",
               "cost": 0.094129665,
               "model": "claude-haiku-4-5",
               "unpriced": false
@@ -395,7 +395,7 @@
         "plan": {
           "by_model": [
             {
-              "basis": "direct",
+              "basis": "estimated",
               "cost": 0.094129665,
               "model": "claude-haiku-4-5",
               "unpriced": false
@@ -423,7 +423,7 @@
         "plan": {
           "by_model": [
             {
-              "basis": "direct",
+              "basis": "estimated",
               "cost": 0.188259295,
               "model": "claude-haiku-4-5",
               "unpriced": false
@@ -441,7 +441,7 @@
             "plan": {
               "by_model": [
                 {
-                  "basis": "direct",
+                  "basis": "estimated",
                   "cost": 0.188259295,
                   "model": "claude-haiku-4-5",
                   "unpriced": false
@@ -486,7 +486,7 @@
           "plan": {
             "by_model": [
               {
-                "basis": "direct",
+                "basis": "estimated",
                 "cost": 0.188259295,
                 "model": "claude-haiku-4-5",
                 "unpriced": false
@@ -512,7 +512,7 @@
         "flat_api": {
           "by_model": [
             {
-              "basis": "direct",
+              "basis": "estimated",
               "cost": 1.2424986599999999,
               "model": "claude-sonnet-5",
               "unpriced": false
@@ -525,7 +525,7 @@
         "plan": {
           "by_model": [
             {
-              "basis": "direct",
+              "basis": "estimated",
               "cost": 1.2424986599999999,
               "model": "claude-sonnet-5",
               "unpriced": false
@@ -580,7 +580,7 @@
         "plan": {
           "by_model": [
             {
-              "basis": "direct",
+              "basis": "estimated",
               "cost": 1.35792552,
               "model": "claude-sonnet-5",
               "unpriced": false
@@ -598,7 +598,7 @@
             "plan": {
               "by_model": [
                 {
-                  "basis": "direct",
+                  "basis": "estimated",
                   "cost": 1.35792552,
                   "model": "claude-sonnet-5",
                   "unpriced": false
@@ -643,7 +643,7 @@
           "plan": {
             "by_model": [
               {
-                "basis": "direct",
+                "basis": "estimated",
                 "cost": 1.35792552,
                 "model": "claude-sonnet-5",
                 "unpriced": false
@@ -669,7 +669,7 @@
         "flat_api": {
           "by_model": [
             {
-              "basis": "direct",
+              "basis": "estimated",
               "cost": 12.15722064,
               "model": "claude-opus-4-8",
               "unpriced": false
@@ -682,7 +682,7 @@
         "plan": {
           "by_model": [
             {
-              "basis": "direct",
+              "basis": "estimated",
               "cost": 12.15722064,
               "model": "claude-opus-4-8",
               "unpriced": false
@@ -755,7 +755,7 @@
         "plan": {
           "by_model": [
             {
-              "basis": "direct",
+              "basis": "estimated",
               "cost": 14.163776960000002,
               "model": "claude-opus-4-8",
               "unpriced": false
@@ -773,7 +773,7 @@
             "plan": {
               "by_model": [
                 {
-                  "basis": "direct",
+                  "basis": "estimated",
                   "cost": 14.163776960000002,
                   "model": "claude-opus-4-8",
                   "unpriced": false
@@ -818,7 +818,7 @@
           "plan": {
             "by_model": [
               {
-                "basis": "direct",
+                "basis": "estimated",
                 "cost": 14.163776960000002,
                 "model": "claude-opus-4-8",
                 "unpriced": false
@@ -844,7 +844,7 @@
         "flat_api": {
           "by_model": [
             {
-              "basis": "direct",
+              "basis": "estimated",
               "cost": 10.07851848,
               "model": "claude-fable-5",
               "unpriced": false
@@ -857,7 +857,7 @@
         "plan": {
           "by_model": [
             {
-              "basis": "direct",
+              "basis": "estimated",
               "cost": 10.07851848,
               "model": "claude-fable-5",
               "unpriced": false
@@ -957,7 +957,7 @@
         "plan": {
           "by_model": [
             {
-              "basis": "direct",
+              "basis": "estimated",
               "cost": 10.721864759999999,
               "model": "claude-fable-5",
               "unpriced": false
@@ -975,7 +975,7 @@
             "plan": {
               "by_model": [
                 {
-                  "basis": "direct",
+                  "basis": "estimated",
                   "cost": 10.721864759999999,
                   "model": "claude-fable-5",
                   "unpriced": false
@@ -1020,7 +1020,7 @@
           "plan": {
             "by_model": [
               {
-                "basis": "direct",
+                "basis": "estimated",
                 "cost": 10.721864759999999,
                 "model": "claude-fable-5",
                 "unpriced": false
@@ -1046,7 +1046,7 @@
         "flat_api": {
           "by_model": [
             {
-              "basis": "direct",
+              "basis": "estimated",
               "cost": 1.2679731,
               "model": "claude-sonnet-5",
               "unpriced": false
@@ -1059,7 +1059,7 @@
         "plan": {
           "by_model": [
             {
-              "basis": "direct",
+              "basis": "estimated",
               "cost": 1.2679731,
               "model": "claude-sonnet-5",
               "unpriced": false
@@ -1105,7 +1105,7 @@
         "plan": {
           "by_model": [
             {
-              "basis": "direct",
+              "basis": "estimated",
               "cost": 1.63259286,
               "model": "claude-sonnet-5",
               "unpriced": false
@@ -1123,7 +1123,7 @@
             "plan": {
               "by_model": [
                 {
-                  "basis": "direct",
+                  "basis": "estimated",
                   "cost": 1.63259286,
                   "model": "claude-sonnet-5",
                   "unpriced": false
@@ -1168,7 +1168,7 @@
           "plan": {
             "by_model": [
               {
-                "basis": "direct",
+                "basis": "estimated",
                 "cost": 1.63259286,
                 "model": "claude-sonnet-5",
                 "unpriced": false
