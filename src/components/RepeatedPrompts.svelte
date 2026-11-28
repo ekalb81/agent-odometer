@@ -84,7 +84,7 @@
         <div class="flex flex-wrap items-end gap-2">
           <label class="block min-w-0 max-w-full text-ink">
             <span class="mb-1 block">Project</span>
-            <select class="max-w-full rounded-sm border border-edge bg-panel px-2 py-1 text-ink" bind:value={projectKey} onchange={resetReport}>
+            <select aria-label="Project" class="max-w-full rounded-sm border border-edge bg-panel px-2 py-1 text-ink" bind:value={projectKey} onchange={resetReport}>
               <option value="">Choose a project</option>
               {#each projects as project (project.key)}
                 <option value={project.key}>{project.label}</option>
