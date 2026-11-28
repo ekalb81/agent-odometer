@@ -161,6 +161,7 @@ export interface SubscriptionUsageEntry {
 
 export interface Session {
   claude_worktree_history?: {
+    observed_events: number;
     first_branch_at: number | null;
     runs: { event_index: number; worktree: { branch: string | null; cwd: string | null } }[];
   };

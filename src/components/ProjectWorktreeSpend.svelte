@@ -135,7 +135,7 @@
         {:else if report && !report.rows.length}
           <p class="text-ink-muted">No token usage recorded for this project in the selected scope.</p>
         {:else if report}
-          <p class="text-ink-muted">{report.sessions} distinct sessions · {report.retained_sessions} retained</p>
+          <p class="text-ink-muted">{report.sessions} distinct {report.sessions === 1 ? 'session' : 'sessions'} · {report.retained_sessions} retained</p>
           <div class="overflow-x-auto">
             <table class="w-full text-left [&_th]:px-2 [&_td]:px-2 [&_tr]:border-b [&_tr]:border-edge [&_td]:py-1.5">
               <thead class="text-ink-muted"><tr>
