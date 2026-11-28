@@ -247,17 +247,18 @@ impl HistoryStore {
             let total = totals.entry(harness.to_owned()).or_default();
             loop {
                 control.consume_row()?;
-                let index: usize = row.get(0)?;
+                let index = usize::try_from(row.get::<_, i64>(0)?)?;
                 let model: Option<String> = row.get(1)?;
                 let tier: Option<String> = row.get(2)?;
+                let token_count =
+                    |column| -> Result<u64> { Ok(u64::try_from(row.get::<_, i64>(column)?)?) };
                 let tokens = TokenTotals {
-                    input_tokens: row.get(3)?,
-                    cached_input_tokens: row.get(4)?,
-                    cache_creation_input_tokens: row.get(5)?,
-                    output_tokens: row.get(6)?,
-                    reasoning_output_tokens: row.get(7)?,
-                    total_tokens: row.get(8)?,
-                    ..Default::default()
+                    input_tokens: token_count(3)?,
+                    cached_input_tokens: token_count(4)?,
+                    cache_creation_input_tokens: token_count(5)?,
+                    output_tokens: token_count(6)?,
+                    reasoning_output_tokens: token_count(7)?,
+                    total_tokens: token_count(8)?,
                 };
                 let group =
                     worktree_group(harness, is_claude, attribution.as_ref(), index, grouping);
