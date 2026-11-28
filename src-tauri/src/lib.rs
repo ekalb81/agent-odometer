@@ -57,6 +57,7 @@ pub mod speed;
 mod stable_hash;
 pub mod store;
 pub mod telemetry;
+pub mod tool_catalog;
 pub mod tool_impact;
 pub mod transcript;
 pub mod transcript_search;

@@ -13,6 +13,7 @@
     summarizeOptimizationFindings,
   } from '../lib/optimization';
   import Sparkline from './Sparkline.svelte';
+  import ToolCatalog from './ToolCatalog.svelte';
   import TranscriptInspector from './TranscriptInspector.svelte';
   import TranscriptExport from './TranscriptExport.svelte';
   import TranscriptHandoff from './TranscriptHandoff.svelte';
@@ -407,6 +408,14 @@
             <span>#{turnCosts[0].index} · {fmtMoney(turnCosts[0].cost)}</span>
             <span>#{turnCosts[turnCosts.length - 1].index} · {fmtMoney(turnCosts[turnCosts.length - 1].cost)}</span>
           </div>
+        </div>
+      {/if}
+
+      {#if session.tool_catalog || session.tool_observations?.length}
+        <div class="px-5 py-3 border-b border-edge">
+          {#key session.storage_id}
+            <ToolCatalog catalog={session.tool_catalog} observations={session.tool_observations ?? []} />
+          {/key}
         </div>
       {/if}
 

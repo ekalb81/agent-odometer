@@ -202,6 +202,10 @@ impl SessionParser {
                             model: self.current_model.clone(),
                             timestamp,
                             name: name.to_owned(),
+                            namespace: match payload.get("namespace") {
+                                None | Some(Value::Null) => None,
+                                Some(namespace) => Some(namespace.as_str().unwrap_or_default()),
+                            },
                             arguments: &arguments,
                         },
                     );
@@ -227,7 +231,11 @@ impl SessionParser {
                     );
                 }
             }
-            _ => {}
+            _ => {
+                if let Some(session) = self.session.as_mut() {
+                    session.tool_catalog.codex_response(item_type, payload);
+                }
+            }
         }
     }
 
@@ -254,6 +262,8 @@ impl SessionParser {
                     "session_meta id changed mid-file (was {}, now {}); keeping prior session state",
                     s.id, id
                 );
+            } else {
+                s.tool_catalog.codex_dynamic_tools(&payload);
             }
             if let Some(name) = payload.get("thread_name").and_then(Value::as_str) {
                 s.thread_name = Some(name.to_owned());
@@ -347,6 +357,8 @@ impl SessionParser {
             .and_then(Value::as_str)
             .map(str::to_owned);
 
+        let mut tool_catalog = crate::tool_catalog::ToolCatalog::default();
+        tool_catalog.codex_dynamic_tools(&payload);
         self.session = Some(Session {
             storage_id: storage_id_for_session(&codex_provider_id(), &id),
             id,
@@ -385,6 +397,7 @@ impl SessionParser {
             tokens_history: Vec::new(),
             rate_limits_history: Vec::new(),
             turns: Vec::new(),
+            tool_catalog,
             tool_observations: Vec::new(),
             tool_metrics: Default::default(),
             tool_metrics_by_model: Default::default(),
@@ -860,9 +873,6 @@ impl SessionParser {
 /// missing `","type":"` separator, or any other record type. Correctness over
 /// cleverness: the fast path only fires when the line shape is unambiguous.
 fn fast_skip_timestamp(line: &str) -> Option<&str> {
-    if line.contains("\"type\":\"function_call") || line.contains("\"type\":\"custom_tool_call") {
-        return None;
-    }
     let rest = line.strip_prefix("{\"timestamp\":\"")?;
     let ts_end = rest.find('"')?;
     let ts = &rest[..ts_end];
@@ -874,7 +884,18 @@ fn fast_skip_timestamp(line: &str) -> Option<&str> {
     let after = rest[ts_end + 1..].strip_prefix(",\"type\":\"")?;
     let ty_end = after.find('"')?;
     match &after[..ty_end] {
-        "response_item" | "compacted" => Some(ts),
+        "compacted" => Some(ts),
+        // Only skip known non-tool payloads with the exact compact wire
+        // prefix. Other field orders and whitespace use the full parser.
+        "response_item" => {
+            let payload = after[ty_end + 1..].strip_prefix(",\"payload\":{\"type\":\"")?;
+            let kind_end = payload.find('"')?;
+            matches!(
+                &payload[..kind_end],
+                "message" | "agent_message" | "reasoning"
+            )
+            .then_some(ts)
+        }
         _ => None,
     }
 }

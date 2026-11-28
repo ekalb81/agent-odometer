@@ -516,6 +516,7 @@ mod tests {
                 },
                 ..Default::default()
             }],
+            tool_catalog: Default::default(),
             tool_observations: vec![ToolObservation {
                 call_id: format!("call-{id}"),
                 turn_id: Some(turn_id),

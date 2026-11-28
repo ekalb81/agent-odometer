@@ -723,6 +723,7 @@ mod tests {
             timestamp: now() + Duration::seconds(1),
             kind: ToolKind::Other,
             name: "request_user_input".into(),
+            namespace: None,
             providers: vec![],
             effective_tools: vec![],
             target: None,

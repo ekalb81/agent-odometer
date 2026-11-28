@@ -410,6 +410,7 @@ pub struct ToolCallInput<'a> {
     pub model: Option<String>,
     pub timestamp: DateTime<Utc>,
     pub name: String,
+    pub namespace: Option<&'a str>,
     pub arguments: &'a Value,
 }
 
@@ -436,6 +437,17 @@ pub fn observe_call(observations: &mut Vec<ToolObservation>, input: ToolCallInpu
         timestamp: input.timestamp,
         kind,
         name: input.name,
+        namespace: input
+            .namespace
+            // An invalid namespace cannot be shown or compared with
+            // an otherwise valid unqualified declaration.
+            .map(|value| {
+                if crate::tool_catalog::safe_identifier(value) {
+                    value.to_owned()
+                } else {
+                    String::new()
+                }
+            }),
         providers,
         effective_tools,
         target,
@@ -1103,6 +1115,7 @@ mod tests {
             timestamp: ts,
             kind: ToolKind::Mutation,
             name: "edit".into(),
+            namespace: None,
             providers: Vec::new(),
             effective_tools: vec!["edit".into()],
             target: Some(target.into()),
@@ -1133,6 +1146,7 @@ mod tests {
                 timestamp: ts,
                 kind: ToolKind::Read,
                 name: "read".into(),
+                namespace: None,
                 providers: Vec::new(),
                 effective_tools: vec!["read".into()],
                 target: Some("read:abc".into()),
@@ -1268,6 +1282,7 @@ mod tests {
                 ToolKind::Read
             },
             name: "tool".into(),
+            namespace: None,
             providers: providers.iter().map(|p| (*p).to_string()).collect(),
             effective_tools: Vec::new(),
             target: None,
@@ -1366,6 +1381,7 @@ mod tests {
             timestamp: DateTime::from_timestamp(id as i64, 0).unwrap(),
             kind,
             name: "synthetic".into(),
+            namespace: None,
             providers: Vec::new(),
             effective_tools: vec!["synthetic".into()],
             target: target.map(str::to_owned),

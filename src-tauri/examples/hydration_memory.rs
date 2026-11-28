@@ -899,6 +899,7 @@ fn build_session(
                 timestamp: cursor,
                 kind,
                 name: name.clone(),
+                namespace: None,
                 providers: Vec::new(),
                 effective_tools: vec![name],
                 target: Some(format!("hash-{:016x}", rng.next_u64())),
