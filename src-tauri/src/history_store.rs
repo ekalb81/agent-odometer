@@ -5217,9 +5217,6 @@ fn observe_one_in_transaction(
     archived_session.lifecycle = SessionLifecycle::Present;
     archived_session.file_path = path.clone();
     apply_project_identity(transaction, &key, &mut archived_session)?;
-    let raw_snapshot =
-        serde_json::to_vec(&archived_session).context("could not encode session snapshot")?;
-    let snapshot_hash = stable_hash_bytes(&raw_snapshot);
     let artifact_key = source_artifact_key(transaction, &identity, session, &key)?;
     let artifact_rows = transaction.execute(
         "INSERT INTO source_artifacts(artifact_key, identity_key, first_event_fingerprint, session_key, created_at_ms, last_seen_at_ms)
@@ -5256,9 +5253,7 @@ fn observe_one_in_transaction(
     let (facts_changed, cache_durations_changed) = store_snapshot(
         transaction,
         &key,
-        &archived_session,
-        &raw_snapshot,
-        &snapshot_hash,
+        &mut archived_session,
         now,
         snapshot_policy,
     )?;
@@ -5266,7 +5261,7 @@ fn observe_one_in_transaction(
         store_token_events(
             transaction,
             &key,
-            &session.tokens_history,
+            &archived_session.tokens_history,
             session.harness == codex_provider_id(),
             cache_durations_changed,
             maintain_rollups,
@@ -5320,9 +5315,6 @@ fn update_snapshot_in_transaction(
         bail!("cannot update snapshot for unknown durable session {key}");
     }
     apply_project_identity(transaction, &key, &mut archived)?;
-    let raw_snapshot =
-        serde_json::to_vec(&archived).context("could not encode session snapshot")?;
-    let snapshot_hash = stable_hash_bytes(&raw_snapshot);
     // A metadata overlay may legitimately carry history that differs from
     // the durable snapshot (its caller's in-memory copy can be ahead when
     // an observe failed, or behind by design). Fact tables are only ever
@@ -5356,9 +5348,7 @@ fn update_snapshot_in_transaction(
     store_snapshot(
         transaction,
         &key,
-        &archived,
-        &raw_snapshot,
-        &snapshot_hash,
+        &mut archived,
         now,
         SnapshotPolicy::MetadataOverlay,
     )?;
@@ -5686,38 +5676,30 @@ fn replace_gemini_token_events(
 fn store_snapshot(
     transaction: &Transaction<'_>,
     key: &str,
-    incoming: &Session,
-    raw: &[u8],
-    snapshot_hash: &str,
+    incoming: &mut Session,
     now: i64,
     policy: SnapshotPolicy,
 ) -> Result<(bool, bool)> {
     if matches!(policy, SnapshotPolicy::GeminiStale) {
         return Ok((false, false));
     }
+    let mut raw = serde_json::to_vec(&*incoming).context("could not encode session snapshot")?;
+    let mut snapshot_hash = stable_hash_bytes(&raw);
     let current = transaction
         .query_row(
-            "SELECT d.current_snapshot_version, d.current_snapshot_hash, s.session_json, s.format_version
+            "SELECT d.current_snapshot_version, d.current_snapshot_hash, s.session_json, s.format_version, d.ledger_dirty
              FROM durable_sessions d LEFT JOIN session_snapshots s
                ON s.session_key = d.session_key AND s.version = d.current_snapshot_version
              WHERE d.session_key = ?1",
             [key],
-            |row| Ok((row.get::<_,i64>(0)?, row.get::<_,Option<String>>(1)?, row.get::<_,Option<Vec<u8>>>(2)?, row.get::<_,Option<i64>>(3)?)),
+            |row| Ok((row.get::<_,i64>(0)?, row.get::<_,Option<String>>(1)?, row.get::<_,Option<Vec<u8>>>(2)?, row.get::<_,Option<i64>>(3)?, row.get::<_,bool>(4)?)),
         )
         .optional()?;
-    let Some((version, current_hash, current_raw, prior_format)) = current else {
+    let Some((version, current_hash, current_raw, prior_format, dirty)) = current else {
         bail!("missing durable session {key} while storing snapshot");
     };
-    if current_hash.as_deref() == Some(snapshot_hash) {
-        if matches!(policy, SnapshotPolicy::Source) {
-            let dirty = transaction.query_row(
-                "SELECT ledger_dirty FROM durable_sessions WHERE session_key = ?1",
-                [key],
-                |row| row.get(0),
-            )?;
-            return Ok((dirty, false));
-        }
-        return Ok((false, false));
+    if current_hash.as_deref() == Some(snapshot_hash.as_str()) {
+        return Ok((dirty && matches!(policy, SnapshotPolicy::Source), false));
     }
     let mut cache_durations_changed = false;
     if matches!(
@@ -5771,16 +5753,17 @@ fn store_snapshot(
             } else if !source_snapshot_is_monotonic(incoming, &current) {
                 return Ok((false, false));
             } else if incoming.harness == claude_code_provider_id() {
-                cache_durations_changed = incoming
-                    .tokens_history
-                    .iter()
-                    .zip(&current.tokens_history)
-                    .any(|(incoming, current)| {
-                        incoming.delta.cache_creation_5m_input_tokens
-                            != current.delta.cache_creation_5m_input_tokens
-                            || incoming.delta.cache_creation_1h_input_tokens
-                                != current.delta.cache_creation_1h_input_tokens
-                    });
+                let (restored_evidence, new_evidence) =
+                    merge_claude_cache_write_evidence(incoming, &current)?;
+                cache_durations_changed = new_evidence;
+                if restored_evidence {
+                    raw = serde_json::to_vec(&*incoming)
+                        .context("could not encode session snapshot")?;
+                    snapshot_hash = stable_hash_bytes(&raw);
+                    if current_hash.as_deref() == Some(snapshot_hash.as_str()) {
+                        return Ok((dirty, false));
+                    }
+                }
             }
         }
     }
@@ -5867,6 +5850,106 @@ fn clear_token_events(transaction: &Transaction<'_>, key: &str) -> Result<()> {
     Ok(())
 }
 
+/// Preserve already-recorded classifications when a matching token event is
+/// replayed without its full duration evidence. A replay can classify more
+/// writes, but a conflicting split cannot erase established classifications.
+fn merge_claude_cache_write_evidence(
+    incoming: &mut Session,
+    stored: &Session,
+) -> Result<(bool, bool)> {
+    let durations = |tokens: &TokenTotals| {
+        (
+            tokens.cache_creation_5m_input_tokens,
+            tokens.cache_creation_1h_input_tokens,
+        )
+    };
+    // Claude attributes every request after the first human prompt to a turn.
+    // Cumulative token boundaries preserve that source-order attribution
+    // even when a request's timestamp is missing and it has no history point.
+    let preturn_tokens = incoming.tokens_total.total_tokens.saturating_sub(
+        incoming
+            .turns
+            .iter()
+            .map(|turn| turn.tokens.total_tokens)
+            .sum(),
+    );
+    let mut turns = incoming.turns.iter_mut();
+    let mut turn = turns.next();
+    let mut turn_end = preturn_tokens + turn.as_ref().map_or(0, |turn| turn.tokens.total_tokens);
+    let mut restored_evidence = false;
+    let mut new_evidence = false;
+    for (event, previous) in incoming
+        .tokens_history
+        .iter_mut()
+        .zip(&stored.tokens_history)
+    {
+        let observed = durations(&event.delta);
+        let retained = durations(&previous.delta);
+        let aggregate = event.delta.cache_creation_input_tokens;
+        if observed == retained
+            || aggregate != previous.delta.cache_creation_input_tokens
+            || token_event_signature(event) != token_event_signature(previous)
+        {
+            continue;
+        }
+        let mut merged = (observed.0.max(retained.0), observed.1.max(retained.1));
+        if merged.0.saturating_add(merged.1) > aggregate {
+            merged = retained;
+        }
+        new_evidence |= merged != retained;
+        if merged == observed {
+            continue;
+        }
+        restored_evidence = true;
+        (
+            event.delta.cache_creation_5m_input_tokens,
+            event.delta.cache_creation_1h_input_tokens,
+        ) = merged;
+        replace_cache_write_durations(&mut incoming.tokens_total, observed, merged)?;
+        if let Some(model) = event
+            .model
+            .as_ref()
+            .and_then(|model| incoming.tokens_by_model.get_mut(model))
+        {
+            replace_cache_write_durations(model, observed, merged)?;
+        }
+        if event.total_tokens > preturn_tokens {
+            while event.total_tokens > turn_end && turn.is_some() {
+                turn = turns.next();
+                turn_end += turn.as_ref().map_or(0, |turn| turn.tokens.total_tokens);
+            }
+            if let Some(turn) = turn.as_mut() {
+                replace_cache_write_durations(&mut turn.tokens, observed, merged)?;
+            }
+        }
+    }
+    if restored_evidence {
+        incoming.category_totals = crate::telemetry::category_totals(&incoming.turns);
+    }
+    Ok((restored_evidence, new_evidence))
+}
+
+fn replace_cache_write_durations(
+    total: &mut TokenTotals,
+    observed: (u64, u64),
+    merged: (u64, u64),
+) -> Result<()> {
+    let update = |count: u64, observed: u64, merged: u64| {
+        count
+            .checked_sub(observed)
+            .and_then(|remainder| remainder.checked_add(merged))
+            .context("Claude cache-write evidence does not match its token projection")
+    };
+    let five_minutes = update(total.cache_creation_5m_input_tokens, observed.0, merged.0)?;
+    let one_hour = update(total.cache_creation_1h_input_tokens, observed.1, merged.1)?;
+    if five_minutes.saturating_add(one_hour) > total.cache_creation_input_tokens {
+        bail!("Claude cache-write evidence exceeds its projected total");
+    }
+    total.cache_creation_5m_input_tokens = five_minutes;
+    total.cache_creation_1h_input_tokens = one_hour;
+    Ok(())
+}
+
 fn store_token_events(
     transaction: &Transaction<'_>,
     key: &str,
@@ -5930,8 +6013,10 @@ fn store_token_events(
                AND (delta.value ->> 1) <= input_tokens - cached_input_tokens
                AND ((?3 AND cache_creation_input_tokens = 0)
                  OR (?4 AND cache_creation_input_tokens = delta.value ->> 1
-                   AND (cache_creation_5m_input_tokens != delta.value ->> 2
-                     OR cache_creation_1h_input_tokens != delta.value ->> 3)))
+                   AND cache_creation_5m_input_tokens <= delta.value ->> 2
+                   AND cache_creation_1h_input_tokens <= delta.value ->> 3
+                   AND (cache_creation_5m_input_tokens < delta.value ->> 2
+                     OR cache_creation_1h_input_tokens < delta.value ->> 3)))
              RETURNING timestamp_ms, model, service_tier",
         )?;
         let mut refresh_rollup = transaction.prepare(
@@ -9114,7 +9199,8 @@ mod tests {
         let initialize = |events: &[(u64, u64, u64, &str)]| {
             let mut fixture = session("cache-write-duration-golden", 0);
             fixture.harness = claude_code_provider_id();
-            fixture.storage_id = crate::model::storage_id_for_session(&fixture.harness, &fixture.id);
+            fixture.storage_id =
+                crate::model::storage_id_for_session(&fixture.harness, &fixture.id);
             fixture.model = Some("claude-test".into());
             fixture.tokens_history = events
                 .iter()
@@ -9150,6 +9236,24 @@ mod tests {
                     });
             fixture.tokens_by_model =
                 HashMap::from([(fixture.model.clone().unwrap(), fixture.tokens_total.clone())]);
+            fixture.turns = fixture
+                .tokens_history
+                .chunks(2)
+                .enumerate()
+                .map(|(index, events)| TurnInfo {
+                    turn_id: format!("turn-{index}"),
+                    model: fixture.model.clone(),
+                    tokens: events
+                        .iter()
+                        .fold(TokenTotals::default(), |mut totals, event| {
+                            totals += &event.delta;
+                            totals
+                        }),
+                    ..Default::default()
+                })
+                .collect();
+            fixture.total_turns = fixture.turns.len() as u32;
+            fixture.category_totals = crate::telemetry::category_totals(&fixture.turns);
             fixture
         };
         let windows = [(
@@ -9206,8 +9310,38 @@ mod tests {
         assert!(observed.rollups_deferred);
         assert!(store.rebuild_rollups_if_stale().unwrap());
         assert_window(&complete, (105, 30, 60, 15));
-        assert_eq!(store.observe(file, &complete, 1).unwrap().key, key);
+        let stale_events = events.map(|(total, _, _, at)| (total, 0, 0, at));
+        let stale = store.observe(file, &initialize(&stale_events), 1).unwrap();
+        assert_eq!(stale.key, key);
+        assert_eq!(stale.session.tokens_total, complete.tokens_total);
+        assert_eq!(stale.session.tokens_by_model, complete.tokens_by_model);
+        assert_eq!(stale.session.turns, complete.turns);
         assert_window(&complete, (105, 30, 60, 15));
+
+        let suffix = (5, 1, 2, "2026-01-01T03:49:00Z");
+        let extended = initialize(&[stale_events.as_slice(), &[suffix]].concat());
+        let expected = initialize(&[events.as_slice(), &[suffix]].concat());
+        let observed = store.observe(file, &extended, 1).unwrap();
+        assert_eq!(observed.key, key);
+        assert_eq!(observed.session.tokens_total, expected.tokens_total);
+        assert_eq!(observed.session.tokens_by_model, expected.tokens_by_model);
+        assert_eq!(observed.session.turns, expected.turns);
+        assert_window(&expected, (110, 31, 62, 17));
+
+        let rates = crate::rates::RateCard::load_bundled().unwrap();
+        let now = windows[0].1.unwrap();
+        let detail = crate::query_desktop::price_session_details(observed.session, &rates, now);
+        let range = store
+            .range_totals_multi(std::slice::from_ref(&key), &windows)
+            .unwrap();
+        let (price, _) = crate::query::price_range_totals(
+            &rates,
+            "claude_code",
+            &range[0][&key],
+            crate::query::RateTable::Plan,
+            now,
+        );
+        assert_eq!(price, Some(detail.pricing.plan.total));
     }
 
     #[test]
