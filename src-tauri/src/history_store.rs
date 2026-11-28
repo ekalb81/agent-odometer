@@ -68,7 +68,7 @@ pub use organization::{
     RecordBookmarkList, SavedSearch, SavedSearchDefinition, SessionAnnotation,
 };
 
-const SCHEMA_VERSION: i64 = 19;
+pub(crate) const SCHEMA_VERSION: i64 = 19;
 const SNAPSHOT_FORMAT_VERSION: i64 = 2;
 const CODEX_RESPONSE_SNAPSHOT_FORMAT: i64 = 3;
 /// Rollup grain for the durable-ledger read path (#107): every hour bucket
@@ -12570,7 +12570,19 @@ mod tests {
         let (_directory, store) = store();
         let connection = store.connection().unwrap();
 
-        let fields: BTreeSet<String> = serde_json::to_value(TokenTotals::default())
+        // Populate every field explicitly so Serde includes zero-omitted dimensions
+        // and the compiler requires this guard to cover future dimensions.
+        let totals = TokenTotals {
+            input_tokens: 4,
+            cached_input_tokens: 1,
+            cache_creation_input_tokens: 2,
+            cache_creation_5m_input_tokens: 1,
+            cache_creation_1h_input_tokens: 1,
+            output_tokens: 1,
+            reasoning_output_tokens: 1,
+            total_tokens: 5,
+        };
+        let fields: BTreeSet<String> = serde_json::to_value(totals)
             .unwrap()
             .as_object()
             .unwrap()
