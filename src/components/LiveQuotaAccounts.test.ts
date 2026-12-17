@@ -5,6 +5,10 @@ import { tick } from 'svelte';
 import LiveQuotaAccounts from './LiveQuotaAccounts.svelte';
 import type { LiveQuotaStatus } from '../lib/liveQuota';
 const mocks = vi.hoisted(() => ({ status: vi.fn(), identify: vi.fn(), approve: vi.fn(), change: vi.fn() }));
+vi.mock('../lib/ipc', () => ({
+  getLiveQuotaStatus: mocks.status,
+  onLiveQuotaUpdated: vi.fn(async () => () => {}),
+}));
 vi.mock('../lib/liveQuota', async (original) => ({ ...await original<typeof import('../lib/liveQuota')>(),
   getLiveQuotaStatus: mocks.status, identifyQuotaAccount: mocks.identify, approveQuotaAccount: mocks.approve, changeQuotaAccount: mocks.change }));
 beforeEach(() => {

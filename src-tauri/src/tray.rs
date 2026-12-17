@@ -11,6 +11,7 @@ pub struct TrayState {
     pub codex_api: MenuItem<tauri::Wry>,
     pub claude_usd: MenuItem<tauri::Wry>,
     pub gemini_plan: MenuItem<tauri::Wry>,
+    pub antigravity_usd: MenuItem<tauri::Wry>,
     pub quota: MenuItem<tauri::Wry>,
     pub recent: MenuItem<tauri::Wry>,
     _tray: tauri::tray::TrayIcon<tauri::Wry>,
@@ -24,6 +25,8 @@ pub struct TrayTotals {
     pub claude_usd: String,
     #[serde(default)]
     pub gemini_plan: String,
+    #[serde(default)]
+    pub antigravity_usd: String,
     /// Live-quota headroom label (issue #43), e.g. "codex 5h 37% left".
     /// Empty when nothing is available — the menu item then falls back to
     /// its placeholder text rather than rendering blank. Formatted
@@ -73,6 +76,13 @@ pub fn start(app: &tauri::AppHandle, state: &Arc<AppState>) -> tauri::Result<()>
         false,
         None::<&str>,
     )?;
+    let antigravity_usd = MenuItem::with_id(
+        app,
+        "antigravity_usd",
+        "Antigravity estimate · —",
+        false,
+        None::<&str>,
+    )?;
     let quota = MenuItem::with_id(app, "quota", "Quota · —", false, None::<&str>)?;
     let recent = MenuItem::with_id(
         app,
@@ -103,6 +113,13 @@ pub fn start(app: &tauri::AppHandle, state: &Arc<AppState>) -> tauri::Result<()>
         true,
         None::<&str>,
     )?;
+    let antigravity = MenuItem::with_id(
+        app,
+        "provider_antigravity",
+        "Show Antigravity",
+        true,
+        None::<&str>,
+    )?;
     let show_hide =
         MenuItem::with_id(app, "show_hide", "Show / Hide Odometer", true, None::<&str>)?;
     let settings = MenuItem::with_id(app, "settings", "Settings", true, None::<&str>)?;
@@ -114,11 +131,12 @@ pub fn start(app: &tauri::AppHandle, state: &Arc<AppState>) -> tauri::Result<()>
             &codex_api,
             &claude_usd,
             &gemini_plan,
+            &antigravity_usd,
             &quota,
             &recent,
         ])
         .separator()
-        .items(&[&all, &codex, &claude, &gemini])
+        .items(&[&all, &codex, &claude, &gemini, &antigravity])
         .separator()
         .items(&[&show_hide, &settings, &quit])
         .build()?;
@@ -149,7 +167,8 @@ pub fn start(app: &tauri::AppHandle, state: &Arc<AppState>) -> tauri::Result<()>
                 "provider_all"
                 | "provider_codex"
                 | "provider_claude_code"
-                | "provider_gemini_cli" => {
+                | "provider_gemini_cli"
+                | "provider_antigravity" => {
                     let provider = event
                         .id()
                         .as_ref()
@@ -172,6 +191,7 @@ pub fn start(app: &tauri::AppHandle, state: &Arc<AppState>) -> tauri::Result<()>
         codex_api,
         claude_usd,
         gemini_plan,
+        antigravity_usd,
         quota,
         recent,
         _tray: tray,
@@ -191,6 +211,7 @@ pub fn update(state: &Arc<AppState>, totals: TrayTotals) -> Result<(), String> {
         "codex" => "Codex",
         "claude_code" => "Claude Code",
         "gemini_cli" => "Gemini CLI",
+        "antigravity" => "Antigravity",
         _ => "All providers",
     };
     tray.recent
@@ -209,6 +230,21 @@ pub fn update(state: &Arc<AppState>, totals: TrayTotals) -> Result<(), String> {
     let codex_selected = matches!(totals.provider.as_str(), "codex" | "all" | "");
     let claude_selected = matches!(totals.provider.as_str(), "claude_code" | "all" | "");
     let gemini_selected = matches!(totals.provider.as_str(), "gemini_cli" | "all" | "");
+    let antigravity_selected = matches!(totals.provider.as_str(), "antigravity" | "all" | "");
+    tray.antigravity_usd
+        .set_text(format!(
+            "Antigravity estimate · {}",
+            if antigravity_selected {
+                if totals.antigravity_usd.is_empty() {
+                    "unavailable"
+                } else {
+                    &totals.antigravity_usd
+                }
+            } else {
+                "not selected"
+            }
+        ))
+        .map_err(|error| error.to_string())?;
     tray.gemini_plan
         .set_text(format!(
             "Gemini plan estimate · {}",

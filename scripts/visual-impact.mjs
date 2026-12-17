@@ -24,7 +24,7 @@ export function isVisualImpactPath(value) {
   if (/^\.env(?:\..+)?$/i.test(changedPath)) return true;
   if (/^package(?:-lock)?\.json$/i.test(changedPath)) return true;
   if (/^\.github\/workflows(?:\/|$)/i.test(changedPath)) return true;
-  if (/^scripts\/(?:visual-impact|generate-visual-gallery|generate-doc-screenshots|validate-visual-baselines|assert-visual-baseline-platform)(?:\.|\/)/i.test(changedPath)) {
+  if (/^scripts\/(?:visual-impact|prepare-visual-captures|generate-visual-gallery|generate-doc-screenshots|validate-visual-baselines|assert-visual-baseline-platform)(?:\.|\/)/i.test(changedPath)) {
     return true;
   }
   if (/^tests\/visual(?:\/|$)/i.test(changedPath)) return true;

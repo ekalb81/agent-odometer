@@ -13,10 +13,15 @@ export function normalizeDefenderRoot(path: string): string {
 }
 
 export function configuredDefenderRoots(config: Config): string[] {
+  const providerRoots = Object.values(config.providers ?? {}).flatMap((source) => [
+    ...source.live_roots,
+    ...source.archive_roots,
+  ]);
   return [...new Set([
     ...config.session_roots,
     ...config.archive_roots,
     ...config.claude_session_roots,
+    ...providerRoots,
   ].filter(Boolean).map(normalizeDefenderRoot))].sort();
 }
 

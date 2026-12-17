@@ -60,7 +60,8 @@
   function check(client: IntegrationClient, id: string) { return tests[client]?.checks.find((check) => check.id === id); }
   function latestUse(client: IntegrationClient, fresh = false) {
     const since = fresh ? freshSince[client] : undefined;
-    return report?.activity.filter((entry) => entry.client === client && entry.success && (!since || (entry.timestamp >= since && entry.initialized_at >= since))).at(-1);
+    const sinceMs = since ? Date.parse(since) : Number.NaN;
+    return report?.activity.filter((entry) => entry.client === client && entry.success && (!Number.isFinite(sinceMs) || (Date.parse(entry.timestamp) >= sinceMs && Date.parse(entry.initialized_at) >= sinceMs))).at(-1);
   }
   function freshTask(card: IntegrationClientCard) {
     freshSince = { ...freshSince, [card.client]: new Date().toISOString() };

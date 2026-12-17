@@ -24,14 +24,31 @@ use std::path::{Path, PathBuf};
 /// borrowed; only the UNC conversion allocates.
 pub(crate) fn strip_verbatim_prefix(path: &Path) -> Cow<'_, Path> {
     if let Some(text) = path.to_str() {
-        if let Some(stripped) = text.strip_prefix(r"\\?\UNC\") {
-            return Cow::Owned(PathBuf::from(format!(r"\\{stripped}")));
+        if text.len() >= 8 && text[..8].eq_ignore_ascii_case(r"\\?\unc\") {
+            return Cow::Owned(PathBuf::from(format!(r"\\{}", &text[8..])));
         }
         if let Some(stripped) = text.strip_prefix(r"\\?\") {
             return Cow::Borrowed(Path::new(stripped));
         }
     }
     Cow::Borrowed(path)
+}
+
+/// Returns true for Windows UNC share paths (`\\server\share`, `//server/share`,
+/// `\\?\UNC\...`) and device paths (`\\.\...`).
+pub(crate) fn is_unc_or_device_path(path: &Path) -> bool {
+    let text = path.to_string_lossy();
+    let lower = text.to_ascii_lowercase();
+    if lower.starts_with(r"\\?\unc\") || lower.starts_with(r"//?/unc/") {
+        return true;
+    }
+    if lower.starts_with(r"\\.\") || lower.starts_with(r"//./") {
+        return true;
+    }
+    if lower.starts_with(r"\\?\") || lower.starts_with(r"//?/") {
+        return false;
+    }
+    text.starts_with(r"\\") || text.starts_with("//")
 }
 
 /// A case- and separator-insensitive identity key for a path.
@@ -97,6 +114,23 @@ mod tests {
             normalized_path_key(Path::new(r"\\?\UNC\server\share\a\b.jsonl"), false),
             normalized_path_key(Path::new(r"\\server\share\a\b.jsonl"), false)
         );
+        assert_eq!(
+            strip_verbatim_prefix(Path::new(r"\\?\unc\server\share\a\b.jsonl")).as_ref(),
+            Path::new(r"\\server\share\a\b.jsonl")
+        );
+    }
+
+    #[test]
+    fn detects_unc_and_device_paths() {
+        assert!(super::is_unc_or_device_path(Path::new(r"\\server\share\x")));
+        assert!(super::is_unc_or_device_path(Path::new("//server/share/x")));
+        assert!(super::is_unc_or_device_path(Path::new(
+            r"\\?\unc\server\share\x"
+        )));
+        assert!(super::is_unc_or_device_path(Path::new(r"\\.\C:\x")));
+        assert!(!super::is_unc_or_device_path(Path::new(r"\\?\C:\x")));
+        assert!(!super::is_unc_or_device_path(Path::new(r"C:\sessions")));
+        assert!(!super::is_unc_or_device_path(Path::new("/home/dev/x")));
     }
 
     #[test]

@@ -23,17 +23,25 @@ export function calendarDays(from: string | null, to: string | null, zone: Calen
   const end = new Date(to ?? now);
   const start = from ? new Date(from) : new Date(end);
   const utc = zone === 'utc';
-  const midnight = (value: Date) => utc ? value.setUTCHours(0, 0, 0, 0) : value.setHours(0, 0, 0, 0);
-  const advance = (value: Date, days: number) => utc ? value.setUTCDate(value.getUTCDate() + days) : value.setDate(value.getDate() + days);
-  if (!from) { midnight(start); advance(start, -89); }
+  const startOfDay = (year: number, month: number, day: number) =>
+    utc ? new Date(Date.UTC(year, month, day, 0, 0, 0, 0)) : new Date(year, month, day, 0, 0, 0, 0);
+  if (!from) {
+    const endMidnight = utc
+      ? startOfDay(end.getUTCFullYear(), end.getUTCMonth(), end.getUTCDate() - 89)
+      : startOfDay(end.getFullYear(), end.getMonth(), end.getDate() - 89);
+    start.setTime(endMidnight.getTime());
+  }
   if (!Number.isFinite(start.getTime()) || !Number.isFinite(end.getTime()) || start > end) {
     throw new Error('Choose a valid date range with the start before the end.');
   }
-  const cursor = new Date(start); midnight(cursor);
+  let curYear = utc ? start.getUTCFullYear() : start.getFullYear();
+  let curMonth = utc ? start.getUTCMonth() : start.getMonth();
+  let curDay = utc ? start.getUTCDate() : start.getDate();
+  let cursor = startOfDay(curYear, curMonth, curDay);
   const days: CalendarDay[] = [];
   while (cursor <= end) {
     if (days.length === 366) throw new Error('Choose a date range of at most 366 calendar days.');
-    const next = new Date(cursor); advance(next, 1);
+    const next = startOfDay(curYear, curMonth, curDay + 1);
     const year = utc ? cursor.getUTCFullYear() : cursor.getFullYear();
     const month = String((utc ? cursor.getUTCMonth() : cursor.getMonth()) + 1).padStart(2, '0');
     const day = utc ? cursor.getUTCDate() : cursor.getDate();
@@ -41,7 +49,10 @@ export function calendarDays(from: string | null, to: string | null, zone: Calen
       weekday: utc ? cursor.getUTCDay() : cursor.getDay(),
       from: new Date(Math.max(cursor.getTime(), start.getTime())).toISOString(),
       to: new Date(Math.min(next.getTime() - 1, end.getTime())).toISOString() });
-    cursor.setTime(next.getTime());
+    cursor = next;
+    curYear = utc ? cursor.getUTCFullYear() : cursor.getFullYear();
+    curMonth = utc ? cursor.getUTCMonth() : cursor.getMonth();
+    curDay = utc ? cursor.getUTCDate() : cursor.getDate();
   }
   return days;
 }

@@ -40,7 +40,7 @@
   <fieldset disabled={busy || !value} class="space-y-3 text-xs">
     <label class="flex gap-2 items-center"><input type="checkbox" bind:checked={draft.visible} /> Show widget now and on startup</label>
     <div class="flex gap-4 flex-wrap">
-      <label>Widget provider <select class="ml-2 bg-card border border-edge rounded-md px-2 py-1" bind:value={draft.provider}><option value="codex">Codex</option><option value="claude_code">Claude Code</option><option value="gemini_cli">Gemini CLI</option></select></label>
+      <label>Widget provider <select class="ml-2 bg-card border border-edge rounded-md px-2 py-1" bind:value={draft.provider}><option value="codex">Codex</option><option value="claude_code">Claude Code</option><option value="gemini_cli">Gemini CLI</option><option value="antigravity">Antigravity</option></select></label>
       <label>Widget summary <select class="ml-2 bg-card border border-edge rounded-md px-2 py-1" bind:value={draft.kind}><option value="quota">Quota observations</option><option value="usage">Local session cumulative usage</option></select></label>
     </div>
     <label class="flex gap-2 items-center"><input type="checkbox" bind:checked={draft.always_on_top} /> Keep widget above other app windows</label>

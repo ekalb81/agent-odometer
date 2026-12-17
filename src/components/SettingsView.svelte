@@ -1,6 +1,7 @@
 <script lang="ts">
   import AttentionSettings from './AttentionSettings.svelte';
   import AmbientSettings from './AmbientSettings.svelte';
+  import BackupSessionDiscovery from './BackupSessionDiscovery.svelte';
   import { config } from '../lib/stores/config';
   import { defenderActionStore } from '../lib/stores/defender.svelte';
   import { rates } from '../lib/stores/rates';
@@ -27,8 +28,9 @@
   import { isTauri } from '@tauri-apps/api/core';
   import { formatBytes } from '../lib/format';
   import { openUrl } from '@tauri-apps/plugin-opener';
+  import { safeHttpsUrl } from '../lib/format';
   import { onMount, tick, untrack } from 'svelte';
-  import type { RateCard, ModelRate, PerformanceStatus, InstructionRoot, HarnessIntegrationStatus, TurnReceiptIntegrationStatus, PricingCatalog, HistoryRebuildStatus } from '../lib/types';
+  import type { RateCard, ModelRate, PerformanceStatus, InstructionRoot, HarnessIntegrationStatus, TurnReceiptIntegrationStatus, PricingCatalog, HistoryRebuildStatus, BackupRoot } from '../lib/types';
   import { configurePerformanceTracking } from '../lib/performance';
   import { defenderReceiptStatus, isWindowsDefenderSurface } from '../lib/defenderStatus';
 
@@ -92,11 +94,13 @@
   // this reads and writes that map directly rather than a top-level field
   // (issue #40).
   let editedGeminiRoots = $state<string[]>([]);
+  let editedAntigravityRoots = $state<string[]>([]);
   let editedIndexPath = $state('');
   let newSessionRoot = $state('');
   let newArchiveRoot = $state('');
   let newClaudeRoot = $state('');
   let newGeminiRoot = $state('');
+  let newAntigravityRoot = $state('');
 
   let rootsDirty = $state(false);
   let rootsSaving = $state(false);
@@ -112,6 +116,7 @@
       editedArchiveRoots = [...c.archive_roots];
       editedClaudeRoots = [...(c.claude_session_roots ?? [])];
       editedGeminiRoots = [...(c.providers?.[GEMINI_CLI_PROVIDER_ID]?.live_roots ?? [])];
+      editedAntigravityRoots = [...(c.providers?.antigravity?.live_roots ?? [])];
       editedIndexPath = c.session_index_path ?? '';
     }
   });
@@ -120,7 +125,8 @@
     new Set(editedSessionRoots).size !== editedSessionRoots.length ||
     new Set(editedArchiveRoots).size !== editedArchiveRoots.length ||
     new Set(editedClaudeRoots).size !== editedClaudeRoots.length ||
-    new Set(editedGeminiRoots).size !== editedGeminiRoots.length,
+    new Set(editedGeminiRoots).size !== editedGeminiRoots.length ||
+    new Set(editedAntigravityRoots).size !== editedAntigravityRoots.length,
   );
 
   function markRootsDirty() {
@@ -181,11 +187,54 @@
     markRootsDirty();
   }
 
+  function addAntigravityRoot() {
+    const path = newAntigravityRoot.trim();
+    if (!path) return;
+    editedAntigravityRoots = [...editedAntigravityRoots, path];
+    newAntigravityRoot = '';
+    markRootsDirty();
+  }
+
+  function removeAntigravityRoot(index: number) {
+    editedAntigravityRoots = editedAntigravityRoots.filter((_, i) => i !== index);
+    markRootsDirty();
+  }
+
   function resetRoots() {
     rootsDirty = false;
     rootsSavedAt = null;
     rootsSaveError = null;
     // Let the $effect above re-sync from the store.
+  }
+
+  const backupWatchedRoots = $derived({
+    codex_sessions: editedSessionRoots,
+    codex_archive: editedArchiveRoots,
+    claude_code: editedClaudeRoots,
+    gemini_cli: editedGeminiRoots,
+    antigravity: editedAntigravityRoots,
+  });
+
+  function addBackupRoot({ kind, path }: BackupRoot) {
+    if (rootsSaving || backupWatchedRoots[kind].includes(path)) return;
+    switch (kind) {
+      case 'codex_sessions':
+        editedSessionRoots = [...editedSessionRoots, path];
+        break;
+      case 'codex_archive':
+        editedArchiveRoots = [...editedArchiveRoots, path];
+        break;
+      case 'claude_code':
+        editedClaudeRoots = [...editedClaudeRoots, path];
+        break;
+      case 'gemini_cli':
+        editedGeminiRoots = [...editedGeminiRoots, path];
+        break;
+      case 'antigravity':
+        editedAntigravityRoots = [...editedAntigravityRoots, path];
+        break;
+    }
+    markRootsDirty();
   }
 
   // ---------------------------------------------------------------------------
@@ -227,6 +276,10 @@
           [GEMINI_CLI_PROVIDER_ID]: {
             ...($config.providers?.[GEMINI_CLI_PROVIDER_ID] ?? { live_roots: [], archive_roots: [] }),
             live_roots: editedGeminiRoots,
+          },
+          antigravity: {
+            ...($config.providers?.antigravity ?? { archive_roots: [], session_index_path: null }),
+            live_roots: editedAntigravityRoots,
           },
         },
       });
@@ -305,14 +358,15 @@
     instructionsSaving = true;
     instructionsError = null;
     try {
+      const beforeConfig = $config;
       const updated = {
-        ...$config,
+        ...beforeConfig,
         instructions_enabled: instructionsEnabled,
         instructions_tab_visible: instructionsTabVisible,
         instruction_roots: editedInstructionRoots,
       };
       await setConfig(updated);
-      config.set(updated);
+      if ($config === beforeConfig) config.set(updated);
       instructionsDirty = false;
       instructionsSavedAt = new Date().toLocaleTimeString();
     } catch (reason) {
@@ -561,16 +615,20 @@
   );
 
   onMount(() => {
+    let disposed = false;
+    let rebuildEventSeen = false;
     let unlisten: (() => void) | undefined;
     void getHistoryRebuildStatus()
-      .then((status) => (rebuildStatus = status))
+      .then((status) => { if (!disposed && !rebuildEventSeen) rebuildStatus = status; })
       .catch(() => {});
     void onHistoryRebuildProgress((status) => {
+      rebuildEventSeen = true;
       rebuildStatus = status;
     }).then((fn) => {
-      unlisten = fn;
-    });
-    return () => unlisten?.();
+      if (disposed) fn();
+      else unlisten = fn;
+    }).catch(() => {});
+    return () => { disposed = true; unlisten?.(); };
   });
 
   async function confirmAndStartRebuild() {
@@ -886,7 +944,9 @@
       const saved = await setRates(card);
       // The command and event carry the same validated backend provenance.
       dirty = false;
-      rates.set(saved);
+      ratesConflict = false;
+      loadedRates = saved;
+      if ($rates !== saved) rates.set(saved);
       const now = new Date();
       savedAt = now.toLocaleTimeString();
     } catch (e) {
@@ -904,7 +964,9 @@
       const bundled = await getBundledRates();
       const saved = await setRates(bundled);
       dirty = false;
-      rates.set(saved);
+      ratesConflict = false;
+      loadedRates = saved;
+      if ($rates !== saved) rates.set(saved);
       const now = new Date();
       savedAt = now.toLocaleTimeString();
     } catch (e) {
@@ -1068,6 +1130,8 @@
       {/if}
     </div>
 
+    <BackupSessionDiscovery watchedRoots={backupWatchedRoots} onadd={addBackupRoot} disabled={rootsSaving} />
+
     <!-- Session roots -->
     <h3 class="text-xs text-ink-faint uppercase tracking-wider mb-1">Session roots</h3>
     <ul class="bg-card border border-edge rounded-lg divide-y divide-edge overflow-hidden mb-2">
@@ -1206,6 +1270,31 @@
           onclick={addGeminiRoot}
           class="shrink-0 text-xs px-2 py-0.5 rounded-sm bg-accent-tab hover:opacity-90 text-white transition-colors"
         >Add</button>
+      </li>
+    </ul>
+
+    <h3 class="text-xs text-ink-faint uppercase tracking-wider mb-1">Antigravity session roots</h3>
+    <p class="text-xs text-ink-faint mb-1">
+      Choose the CLI or desktop data folder containing <span class="font-mono">brain</span>
+      and <span class="font-mono">conversations</span>.
+    </p>
+    <ul class="bg-card border border-edge rounded-lg divide-y divide-edge overflow-hidden mb-2">
+      {#if editedAntigravityRoots.length === 0}
+        <li class="px-4 py-2 text-xs text-ink-faint italic">None configured</li>
+      {/if}
+      {#each editedAntigravityRoots as root, index}
+        <li class="flex items-center justify-between gap-2 px-4 py-2">
+          <span class="font-mono text-xs text-ink-2 break-all">{root}</span>
+          <button onclick={() => removeAntigravityRoot(index)} aria-label="Remove {root}"
+            class="shrink-0 text-ink-faint hover:text-red-500 transition-colors text-xs px-1.5 py-0.5 rounded-sm hover:bg-(--row-hover)">Remove</button>
+        </li>
+      {/each}
+      <li class="flex items-center gap-2 px-4 py-2">
+        <input type="text" aria-label="Antigravity session root" placeholder="/absolute/path/to/.gemini/antigravity"
+          bind:value={newAntigravityRoot} onkeydown={(event) => { if (event.key === 'Enter') addAntigravityRoot(); }}
+          class="flex-1 min-w-0 bg-app border border-edge rounded-sm px-2 py-0.5 text-xs text-ink placeholder-ink-faint focus:outline-hidden focus:ring-1 focus:ring-(--accent) font-mono" />
+        <button onclick={addAntigravityRoot}
+          class="shrink-0 text-xs px-2 py-0.5 rounded-sm bg-accent-tab hover:opacity-90 text-white transition-colors">Add</button>
       </li>
     </ul>
 
@@ -1622,11 +1711,13 @@
         {#if fetchedAt}
           <span>card reference {fetchedAt}</span>
         {/if}
-        {#if sourceUrl}
+        {#if safeHttpsUrl(sourceUrl)}
+          {@const safeCardUrl = safeHttpsUrl(sourceUrl)!}
           <a
-            href={sourceUrl}
+            href={safeCardUrl}
             target="_blank"
             rel="noopener noreferrer"
+            onclick={(event) => { event.preventDefault(); void openUrl(safeCardUrl).catch(() => {}); }}
             class="text-accent-chipfg hover:opacity-80 underline underline-offset-2 transition-colors"
           >{sourceUrl}</a>
         {/if}
@@ -1719,13 +1810,14 @@
             </tr>
           </thead>
           <tbody>
-            {#each rows as row, i (row.name + i)}
+              {#each rows as row, i (row.name)}
               <tr class="border-b border-edgerow" hidden={!!pricingSearch.trim() && !row.name.toLowerCase().includes(pricingSearch.trim().toLowerCase())}>
                 <td class="px-3 py-1.5 font-mono text-ink-2">{row.name}
                   {#if upgradeReview.includes(`models/${row.name}`)}
                     <span class="block text-xs font-sans text-amber-600">Retained · review needed</span>
-                  {:else if rateProvenance[`models/${row.name}`]}
-                    <a class="block text-xs font-sans text-ink-faint underline" href={rateProvenance[`models/${row.name}`].source_url} target="_blank" rel="noopener noreferrer" title={rateProvenance[`models/${row.name}`].evidence}>Evidence {rateProvenance[`models/${row.name}`].verified_at.slice(0, 10)}</a>
+                  {:else if rateProvenance[`models/${row.name}`] && safeHttpsUrl(rateProvenance[`models/${row.name}`].source_url)}
+                    {@const safeProvUrl = safeHttpsUrl(rateProvenance[`models/${row.name}`].source_url)!}
+                    <a class="block text-xs font-sans text-ink-faint underline" href={safeProvUrl} target="_blank" rel="noopener noreferrer" onclick={(event) => { event.preventDefault(); void openUrl(safeProvUrl).catch(() => {}); }} title={rateProvenance[`models/${row.name}`].evidence}>Evidence {rateProvenance[`models/${row.name}`].verified_at.slice(0, 10)}</a>
                   {/if}
                 </td>
                 <td class="px-3 py-1.5">
@@ -1915,7 +2007,12 @@
                 <div class="mt-0.5 font-mono text-ink-faint break-all">{period.id}</div>
                 <div class="mt-0.5 text-ink-faint">Applies {fmtPricingWindow(period.from, period.to)} · verified {period.provenance.verified_at.slice(0, 10)} UTC</div>
                 <div class="mt-0.5">
-                  <a class="text-accent hover:underline" href={period.provenance.source_url} target="_blank" rel="noreferrer">{period.label} · source</a>
+                  {#if safeHttpsUrl(period.provenance.source_url)}
+                    {@const safePeriodUrl = safeHttpsUrl(period.provenance.source_url)!}
+                    <a class="text-accent hover:underline" href={safePeriodUrl} target="_blank" rel="noopener noreferrer" onclick={(event) => { event.preventDefault(); void openUrl(safePeriodUrl).catch(() => {}); }}>{period.label} · source</a>
+                  {:else}
+                    <span>{period.label}</span>
+                  {/if}
                   {#if period.cache_write_input_multiplier !== null && period.cache_write_input_multiplier !== undefined}
                     <span class="text-ink-faint"> · {period.cache_write_input_multiplier}× cache-write input (unobserved)</span>
                   {/if}
@@ -1928,7 +2025,14 @@
                 <div class="mt-0.5 font-mono text-ink-faint break-all">{modifier.id}</div>
                 <div class="mt-0.5 text-ink-faint">Applies {fmtPricingWindow(modifier.from, modifier.to)} · verified {modifier.provenance.verified_at.slice(0, 10)} UTC</div>
                 <div class="mt-0.5 text-ink-faint">{#if modifier.condition.kind === 'request_input_token_threshold'}When request input exceeds {modifier.condition.greater_than.toLocaleString()} tokens{:else}Service tier: {modifier.condition.tier}{/if} · input {modifier.multipliers.input}× · output {modifier.multipliers.output}×</div>
-                <div class="mt-0.5"><a class="text-accent hover:underline" href={modifier.provenance.source_url} target="_blank" rel="noreferrer">{modifier.label} · source</a></div>
+                <div class="mt-0.5">
+                  {#if safeHttpsUrl(modifier.provenance.source_url)}
+                    {@const safeModUrl = safeHttpsUrl(modifier.provenance.source_url)!}
+                    <a class="text-accent hover:underline" href={safeModUrl} target="_blank" rel="noopener noreferrer" onclick={(event) => { event.preventDefault(); void openUrl(safeModUrl).catch(() => {}); }}>{modifier.label} · source</a>
+                  {:else}
+                    <span>{modifier.label}</span>
+                  {/if}
+                </div>
               </div>
             {/each}
             </details>

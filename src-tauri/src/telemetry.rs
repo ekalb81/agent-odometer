@@ -16,26 +16,42 @@ pub const EXCESSIVE_OUTPUT_BYTES_THRESHOLD: u64 = 1024 * 1024;
 
 pub fn classify_tool(name: &str) -> ToolKind {
     let value = name.to_ascii_lowercase();
-    if ["read", "get", "open", "view"]
-        .iter()
-        .any(|part| value.contains(part))
+    if value == "glob" {
+        return ToolKind::Search;
+    }
+    if value == "ls" {
+        return ToolKind::Read;
+    }
+    if [
+        "edit", "write", "patch", "create", "delete", "remove", "rename", "move", "replace",
+    ]
+    .iter()
+    .any(|part| value.contains(part))
     {
-        ToolKind::Read
+        ToolKind::Mutation
+    } else if [
+        "shell",
+        "exec",
+        "command",
+        "bash",
+        "powershell",
+        "terminal",
+        "cmd",
+    ]
+    .iter()
+    .any(|part| value.contains(part))
+    {
+        ToolKind::Command
     } else if ["search", "find", "grep", "query"]
         .iter()
         .any(|part| value.contains(part))
     {
         ToolKind::Search
-    } else if ["edit", "write", "patch", "create", "delete", "move"]
+    } else if ["read", "get", "open", "view"]
         .iter()
         .any(|part| value.contains(part))
     {
-        ToolKind::Mutation
-    } else if ["shell", "exec", "command", "bash", "powershell"]
-        .iter()
-        .any(|part| value.contains(part))
-    {
-        ToolKind::Command
+        ToolKind::Read
     } else {
         ToolKind::Other
     }
@@ -319,8 +335,8 @@ pub fn classify_shell_family(command: &str) -> Option<String> {
             .find(|token| !token.is_empty())?
     };
     let base = first.rsplit(['/', '\\']).next().unwrap_or(first);
-    let base = base.strip_suffix(".exe").unwrap_or(base);
     let lower = base.to_ascii_lowercase();
+    let lower = lower.strip_suffix(".exe").unwrap_or(&lower).to_owned();
     if lower.is_empty() {
         return None;
     }

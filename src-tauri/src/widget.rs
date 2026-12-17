@@ -17,6 +17,7 @@ pub enum WidgetProvider {
     Codex,
     ClaudeCode,
     GeminiCli,
+    Antigravity,
 }
 impl WidgetProvider {
     pub fn id(self) -> &'static str {
@@ -24,6 +25,7 @@ impl WidgetProvider {
             Self::Codex => "codex",
             Self::ClaudeCode => "claude_code",
             Self::GeminiCli => "gemini_cli",
+            Self::Antigravity => "antigravity",
         }
     }
 }

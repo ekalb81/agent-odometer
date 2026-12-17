@@ -98,10 +98,12 @@ function createSessionGridStore() {
   let flattenSubagents = $state(saved.flattenSubagents);
 
   function persist() {
-    localStorage.setItem(
-      STORAGE_KEY,
-      JSON.stringify({ columns: columnIds, groupByRepository, colorByModelProvider, flattenSubagents }),
-    );
+    try {
+      localStorage.setItem(
+        STORAGE_KEY,
+        JSON.stringify({ columns: columnIds, groupByRepository, colorByModelProvider, flattenSubagents }),
+      );
+    } catch { /* ignore storage errors */ }
   }
 
   function setVisible(id: SessionGridColumnId, visible: boolean) {

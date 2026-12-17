@@ -370,38 +370,103 @@ impl HistoryStore {
         if keys.len() > 10_000 || keys.iter().any(|k| k.len() > 1024) {
             bail!("Organization batch is too large");
         }
+        if keys.is_empty() {
+            return Ok(Vec::new());
+        }
         let conn = self.open_reader()?;
-        let mut output = Vec::new();
-        for key in keys {
-            let identity = conn
-                .query_row(
-                    "SELECT first_event_fingerprint FROM durable_sessions WHERE session_key=?1",
-                    [key],
-                    |r| r.get::<_, String>(0),
-                )
-                .optional()?;
-            let Some(fingerprint) = identity else {
+        let mut output = Vec::with_capacity(keys.len());
+        for chunk in keys.chunks(200) {
+            let placeholders = (1..=chunk.len())
+                .map(|i| format!("?{i}"))
+                .collect::<Vec<_>>()
+                .join(",");
+            let params_refs: Vec<&dyn rusqlite::ToSql> =
+                chunk.iter().map(|k| k as &dyn rusqlite::ToSql).collect();
+
+            let mut fingerprints =
+                std::collections::HashMap::<String, String>::with_capacity(chunk.len());
+            {
+                let mut stmt = conn.prepare(&format!(
+                    "SELECT session_key, first_event_fingerprint FROM durable_sessions WHERE session_key IN ({placeholders})"
+                ))?;
+                let rows = stmt.query_map(params_refs.as_slice(), |r| {
+                    Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+                })?;
+                for row in rows {
+                    let (k, fp) = row?;
+                    fingerprints.insert(k, fp);
+                }
+            }
+            if fingerprints.is_empty() {
                 continue;
-            };
-            let identity = AnnotationIdentity {
-                session_key: key.clone(),
-                fingerprint,
-                anchor: String::new(),
-            };
+            }
+
             // Do not load note bodies for list/filter operations.
-            let (revision,pinned,has_note) = conn.query_row("SELECT revision,pinned,length(note)>0 FROM session_annotations WHERE session_key=?1 AND anchor=''", [key], |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?))).optional()?.unwrap_or((0,false,false));
-            let mut statement = conn.prepare("SELECT label FROM annotation_tags WHERE session_key=?1 AND anchor='' ORDER BY label")?;
-            let tags = statement
-                .query_map([key], |r| r.get(0))?
-                .collect::<rusqlite::Result<Vec<String>>>()?;
-            output.push(OrganizationSummary {
-                outcome: read_outcome(&conn, &identity)?,
-                identity,
-                revision,
-                pinned,
-                has_note,
-                tags,
-            });
+            type AnnRow = (i64, bool, bool, Option<HumanOutcome>);
+            let mut annotations = std::collections::HashMap::<String, AnnRow>::new();
+            {
+                let mut stmt = conn.prepare(&format!(
+                    "SELECT session_key, revision, pinned, length(note)>0, outcome_label, repair_minutes, first_pass_accepted \
+                     FROM session_annotations WHERE anchor='' AND session_key IN ({placeholders})"
+                ))?;
+                let rows = stmt.query_map(params_refs.as_slice(), |r| {
+                    let key: String = r.get(0)?;
+                    let revision: i64 = r.get(1)?;
+                    let pinned: bool = r.get(2)?;
+                    let has_note: bool = r.get(3)?;
+                    let label: Option<String> = r.get(4)?;
+                    let repair_minutes = r.get(5)?;
+                    let first_pass_accepted = r.get(6)?;
+                    let outcome = label.map(|label| HumanOutcome {
+                        label,
+                        repair_minutes,
+                        first_pass_accepted,
+                    });
+                    Ok((key, (revision, pinned, has_note, outcome)))
+                })?;
+                for row in rows {
+                    let (k, ann) = row?;
+                    if let Some(outcome) = &ann.3 {
+                        outcome.validate()?;
+                    }
+                    annotations.insert(k, ann);
+                }
+            }
+
+            let mut tags_by_key = std::collections::HashMap::<String, Vec<String>>::new();
+            {
+                let mut stmt = conn.prepare(&format!(
+                    "SELECT session_key, label FROM annotation_tags WHERE anchor='' AND session_key IN ({placeholders}) ORDER BY label"
+                ))?;
+                let rows = stmt.query_map(params_refs.as_slice(), |r| {
+                    Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+                })?;
+                for row in rows {
+                    let (k, label) = row?;
+                    tags_by_key.entry(k).or_default().push(label);
+                }
+            }
+
+            for key in chunk {
+                let Some(fingerprint) = fingerprints.get(key) else {
+                    continue;
+                };
+                let (revision, pinned, has_note, outcome) =
+                    annotations.remove(key).unwrap_or((0, false, false, None));
+                let tags = tags_by_key.remove(key).unwrap_or_default();
+                output.push(OrganizationSummary {
+                    identity: AnnotationIdentity {
+                        session_key: key.clone(),
+                        fingerprint: fingerprint.clone(),
+                        anchor: String::new(),
+                    },
+                    revision,
+                    pinned,
+                    has_note,
+                    tags,
+                    outcome,
+                });
+            }
         }
         Ok(output)
     }

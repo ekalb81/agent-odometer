@@ -149,8 +149,8 @@ impl Drop for ScanWriteLockHold<'_> {
 /// check-then-set is a single atomic step.
 #[derive(Debug, Default, Clone, Copy)]
 struct DurableWriters {
-    /// A bulk scan (`commands::spawn_scan`) is writing session snapshots.
-    scan: bool,
+    /// Count of active bulk scans (`commands::spawn_scan`) writing session snapshots.
+    active_scans: usize,
     /// Issue #162's history rebuild is re-parsing and rewriting the archive.
     rebuild: bool,
 }
@@ -447,6 +447,7 @@ pub struct AppState {
     pub scan_generation: AtomicU64,
     /// Identifies the instruction-inventory scan allowed to publish results.
     instruction_scan_generation: AtomicU64,
+    pub(crate) backup_search: Arc<crate::backup_discovery::BackupSearch>,
     /// Serializes configuration transitions so watcher/scan generations cannot interleave.
     pub config_transition: Mutex<()>,
     /// Serializes confirmed purge with resident publication. SQL tombstones
@@ -537,6 +538,7 @@ impl AppState {
             // Startup watcher events and the initial bulk scan share generation 1.
             scan_generation: AtomicU64::new(1),
             instruction_scan_generation: AtomicU64::new(0),
+            backup_search: Arc::new(crate::backup_discovery::BackupSearch::default()),
             config_transition: Mutex::new(()),
             history_publication: Mutex::new(()),
             history_exclusions: Mutex::new(
@@ -627,7 +629,7 @@ impl AppState {
         if writers.rebuild {
             return Err("a history rebuild is already running".into());
         }
-        if writers.scan {
+        if writers.active_scans > 0 {
             return Err(
                 "a session scan is running; wait for it to finish, then start the rebuild".into(),
             );
@@ -660,7 +662,7 @@ impl AppState {
             .durable_writers_cv
             .wait_while(writers, |writers| writers.rebuild)
             .unwrap();
-        writers.scan = true;
+        writers.active_scans += 1;
         DurableWriteGuard {
             state: Arc::clone(self),
             writer: DurableWriter::Scan,
@@ -670,7 +672,7 @@ impl AppState {
     fn release_durable_writer(&self, writer: DurableWriter) {
         let mut writers = self.durable_writers.lock().unwrap();
         match writer {
-            DurableWriter::Scan => writers.scan = false,
+            DurableWriter::Scan => writers.active_scans = writers.active_scans.saturating_sub(1),
             DurableWriter::Rebuild => writers.rebuild = false,
         }
         drop(writers);
@@ -694,6 +696,13 @@ impl AppState {
                 .unwrap()
                 .bind(store.exclusion_path_identity());
         }
+        let stats = match &store {
+            Some(store) => {
+                let _publication = self.history_publication.lock().unwrap();
+                self.hydrate_history_from(store, true)
+            }
+            None => crate::history_store::HydrationStats::default(),
+        };
         {
             let mut guard = self.history.lock().unwrap();
             *guard = match store {
@@ -702,7 +711,7 @@ impl AppState {
             };
         }
         self.history_ready_cv.notify_all();
-        self.hydrate_history()
+        stats
     }
 
     pub fn prepare_history_open(&self) {
@@ -842,17 +851,27 @@ impl AppState {
         }
     }
 
+    pub(crate) fn contains_session_path(&self, path: &Path) -> bool {
+        let key = path_key(path);
+        self.session_paths.get(&key).is_some_and(|owner| {
+            !owner.removed && owner.generation == self.current_scan_generation()
+        })
+    }
+
     pub(crate) fn transcript_observation(&self, session_id: &str, path: &Path) -> Option<String> {
         let key = path_key(path);
-        let owner = self.session_paths.get(&key)?;
-        if owner.storage_id != session_id
-            || owner.removed
-            || owner.generation != self.current_scan_generation()
-        {
-            return None;
-        }
+        let owner_generation = {
+            let owner = self.session_paths.get(&key)?;
+            if owner.storage_id != session_id
+                || owner.removed
+                || owner.generation != self.current_scan_generation()
+            {
+                return None;
+            }
+            owner.generation
+        };
         let observation = self.transcript_observations.get(&key)?;
-        (observation.0 == owner.generation).then(|| observation.1.clone())
+        (observation.0 == owner_generation).then(|| observation.1.clone())
     }
 
     /// Starts a durable location-observation generation for a bulk scan.
@@ -926,27 +945,34 @@ impl AppState {
         &self,
         session_id: &str,
     ) -> Option<crate::transcript::TranscriptSource> {
-        let resident = self.sessions.get(session_id)?;
-        let path = &resident.summary.file_path;
-        let ownership = self.session_paths.get(&path_key(Path::new(path)))?;
-        (ownership.storage_id == session_id
-            && !ownership.removed
-            && ownership.generation == self.current_scan_generation())
-        .then(|| {
+        let (path, source, parent_thread_id, id, harness) = {
+            let resident = self.sessions.get(session_id)?;
             let summary = &resident.summary;
-            let identity = if summary.source.as_deref() == Some("subagent") {
-                summary
-                    .parent_thread_id
+            (
+                summary.file_path.clone(),
+                summary.source.clone(),
+                summary.parent_thread_id.clone(),
+                summary.id.clone(),
+                summary.harness.clone(),
+            )
+        };
+        let owned = {
+            let ownership = self.session_paths.get(&path_key(Path::new(&path)))?;
+            ownership.storage_id == session_id
+                && !ownership.removed
+                && ownership.generation == self.current_scan_generation()
+        };
+        owned.then(|| {
+            let identity = if source.as_deref() == Some("subagent") {
+                parent_thread_id
                     .as_ref()
-                    .map(|parent| crate::model::storage_id_for_claude_subagent(parent, &summary.id))
-                    .unwrap_or_else(|| {
-                        crate::model::storage_id_for_session(&summary.harness, &summary.id)
-                    })
+                    .map(|parent| crate::model::storage_id_for_claude_subagent(parent, &id))
+                    .unwrap_or_else(|| crate::model::storage_id_for_session(&harness, &id))
             } else {
-                crate::model::storage_id_for_session(&summary.harness, &summary.id)
+                crate::model::storage_id_for_session(&harness, &id)
             };
             crate::transcript::TranscriptSource {
-                path: path.clone(),
+                path,
                 source_id: session_id.to_owned(),
                 identity,
             }
@@ -1645,6 +1671,14 @@ impl AppState {
         let Some(history) = self.history_ready() else {
             return crate::history_store::HydrationStats::default();
         };
+        self.hydrate_history_from(&history, publication_held)
+    }
+
+    fn hydrate_history_from(
+        &self,
+        history: &HistoryStore,
+        publication_held: bool,
+    ) -> crate::history_store::HydrationStats {
         // Dirty markings survive restarts in the store itself; rebuild the
         // in-process stale set so ledger-backed aggregation keeps routing
         // these sessions through in-memory history. Populated before the
@@ -1924,13 +1958,13 @@ impl AppState {
             watcher_touched: false,
             removed: false,
         };
+        drop(path_state);
         self.attention.observe(&session, Utc::now(), false);
         self.quota_points_index
             .update_session(&storage_id, &session);
         self.sessions
             .insert(storage_id, self.resident_from_live_parse(&session));
         self.touch_sessions_generation();
-        drop(path_state);
         let _ = replaced;
         true
     }
@@ -1961,13 +1995,13 @@ impl AppState {
             watcher_touched: true,
             removed: false,
         };
+        drop(path_state);
         self.attention.observe(&session, Utc::now(), true);
         self.quota_points_index
             .update_session(&storage_id, &session);
         self.sessions
             .insert(storage_id, self.resident_from_live_parse(&session));
         self.touch_sessions_generation();
-        drop(path_state);
         let _ = replaced;
         true
     }
@@ -2061,8 +2095,13 @@ impl AppState {
         }
         self.session_paths
             .retain(|_, value| !removed.contains(value.storage_id.as_str()));
+        let active_paths: HashSet<String> = self
+            .session_paths
+            .iter()
+            .map(|entry| entry.key().clone())
+            .collect();
         self.transcript_observations
-            .retain(|path, _| self.session_paths.contains_key(path));
+            .retain(|path, _| active_paths.contains(path));
         self.touch_sessions_generation();
         for key in &result.removed_keys {
             on_removed(key);
@@ -2304,6 +2343,7 @@ pub(crate) fn isolated_test_state() -> AppState {
         external_events: Mutex::new(ExternalEventStore::new(Vec::new())),
         performance: crate::performance::PerformanceRecorder::default(),
         tray: Mutex::new(None),
+        backup_search: Arc::new(crate::backup_discovery::BackupSearch::default()),
         tray_available: AtomicBool::new(false),
         last_scan_report: Mutex::new(None),
         sessions_generation: AtomicU64::new(0),
@@ -3962,5 +4002,51 @@ mod tests {
         }
         state.set_history_ready(None);
         assert_eq!(evaluate(&budget).unavailable, Some("history_unavailable"));
+    }
+
+    #[test]
+    fn overlapping_scans_keep_rebuild_blocked_until_all_finish() {
+        let state = Arc::new(AppState::new());
+        let scan1 = state.begin_scan_after_any_rebuild();
+        let scan2 = state.begin_scan_after_any_rebuild();
+        drop(scan1);
+        assert!(
+            state.try_begin_rebuild().is_err(),
+            "rebuild must stay blocked while scan2 is still active"
+        );
+        drop(scan2);
+        assert!(state.try_begin_rebuild().is_ok());
+    }
+
+    #[test]
+    fn registered_transcript_source_does_not_deadlock_with_publish() {
+        use std::sync::atomic::AtomicBool;
+        let state = Arc::new(AppState::new());
+        let path = PathBuf::from("synthetic/codex/session.jsonl");
+        let mut parser = crate::parser::SessionParser::new(path.clone(), false);
+        parser
+            .apply_line(r#"{"type":"session_meta","timestamp":"2026-01-01T00:00:00Z","payload":{"id":"deadlock-test","timestamp":"2026-01-01T00:00:00Z"}}"#)
+            .unwrap();
+        let session = parser.session.unwrap();
+        let storage_id = session.effective_storage_id();
+        state.publish_watched_session(&path, session.clone());
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let reader_state = Arc::clone(&state);
+        let reader_stop = Arc::clone(&stop);
+        let reader_id = storage_id.clone();
+        let reader = std::thread::spawn(move || {
+            for _ in 0..2000 {
+                if reader_stop.load(Ordering::Relaxed) {
+                    break;
+                }
+                let _ = reader_state.registered_transcript_source(&reader_id);
+            }
+        });
+        for _ in 0..2000 {
+            state.publish_watched_session(&path, session.clone());
+        }
+        stop.store(true, Ordering::Relaxed);
+        reader.join().unwrap();
     }
 }

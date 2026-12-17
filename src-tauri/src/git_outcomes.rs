@@ -45,6 +45,9 @@ fn repository_scope(repo: &gix::Repository) -> PathBuf {
 /// Three call sites previously each open-coded `gix::discover` followed by the
 /// same workdir/git-dir fallback; they now share this one.
 pub(crate) fn discover_repository_root(path: &Path) -> Option<PathBuf> {
+    if crate::paths::is_unc_or_device_path(path) {
+        return None;
+    }
     gix::discover(path).ok().map(|repo| repository_scope(&repo))
 }
 
@@ -62,6 +65,9 @@ pub(crate) struct RepositoryIdentity {
 /// Resolves the repository containing `path`, if any, exposing the
 /// worktree-shared `common_root` used for project-identity grouping.
 pub(crate) fn discover_repository_identity(path: &Path) -> Option<RepositoryIdentity> {
+    if crate::paths::is_unc_or_device_path(path) {
+        return None;
+    }
     let repo = gix::discover(path).ok()?;
     let common_dir = repo.common_dir();
     // A linked worktree's `commondir` file is conventionally a *relative*
@@ -138,7 +144,18 @@ pub fn evaluate<S: Borrow<Session>>(
             });
             continue;
         };
-        let repo = match gix::discover(Path::new(cwd)) {
+        let cwd_path = Path::new(cwd);
+        if crate::paths::is_unc_or_device_path(cwd_path) {
+            outcomes.push(GitOutcome {
+                session_id,
+                repository_scope: None,
+                kind: GitOutcomeKind::NotEvaluated,
+                commit_ids: Vec::new(),
+                evidence: "remote or device working directory is not evaluated".into(),
+            });
+            continue;
+        }
+        let repo = match gix::discover(cwd_path) {
             Ok(repo) => repo,
             Err(_) => {
                 outcomes.push(GitOutcome {

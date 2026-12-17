@@ -724,7 +724,19 @@ fn integrity_activity_export_preserves_empty_scope_and_rejects_changed_facts_or_
             Ok(())
         })
         .unwrap();
-    assert_eq!(content.as_deref(), Some(request.svg.as_str()));
+    let rendered = content.as_deref().unwrap();
+    assert!(rendered.starts_with("<svg "));
+    assert!(rendered.contains("30 tokens"));
+    assert!(!rendered.contains("<script"));
+    request.svg = "<svg><script>alert(1)</script></svg>".into();
+    let mut sanitized = None;
+    store
+        .publish_activity_summary_export(&request, true, |svg| {
+            sanitized = Some(svg.to_owned());
+            Ok(())
+        })
+        .unwrap();
+    assert!(!sanitized.as_deref().unwrap().contains("<script"));
     request.days[0].tokens += 1;
     assert!(store
         .publish_activity_summary_export(&request, true, |_| panic!("changed bytes cannot publish"))

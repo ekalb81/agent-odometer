@@ -677,6 +677,29 @@ export interface ProviderSourceConfig {
   session_index_path: string | null;
 }
 
+export type BackupRootKind =
+  | 'codex_sessions'
+  | 'codex_archive'
+  | 'claude_code'
+  | 'gemini_cli'
+  | 'antigravity';
+
+export interface BackupRoot {
+  kind: BackupRootKind;
+  path: string;
+}
+
+export interface BackupDiscovery {
+  roots: BackupRoot[];
+  incomplete: boolean;
+  cancelled: boolean;
+}
+
+export interface BackupDiscoveryProgress {
+  entries_checked: number;
+  roots_found: number;
+}
+
 export interface Config {
   /** Public, unauthenticated service status; disabled unless explicitly enabled. */
   provider_status_enabled?: boolean;

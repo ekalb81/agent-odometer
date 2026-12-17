@@ -3,8 +3,12 @@ export type ThemePreference = 'system' | 'dark' | 'light';
 const STORAGE_KEY = 'themePreference';
 
 function loadPreference(): ThemePreference {
-  const v = localStorage.getItem(STORAGE_KEY);
-  return v === 'dark' || v === 'light' || v === 'system' ? v : 'system';
+  try {
+    const v = localStorage.getItem(STORAGE_KEY);
+    return v === 'dark' || v === 'light' || v === 'system' ? v : 'system';
+  } catch {
+    return 'system';
+  }
 }
 
 /** Theme preference: follows the OS by default, manual override in Settings. */
@@ -39,7 +43,7 @@ function createThemeStore() {
     },
     set(next: ThemePreference) {
       preference = next;
-      localStorage.setItem(STORAGE_KEY, next);
+      try { localStorage.setItem(STORAGE_KEY, next); } catch { /* ignore storage errors */ }
       apply();
     },
   };

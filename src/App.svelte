@@ -9,7 +9,7 @@
   import { organizationStore } from './lib/stores/organization.svelte';
   import type { FilterState } from './components/Filters.svelte';
   import { defaultFilters, type ViewScope } from './lib/sessionProjection';
-  import { listSessions, onSessionUpdated, onSessionRemoved, getRates, getConfig, onRatesUpdated, onConfigUpdated, getScanStatus, onScanProgress, getHistoryStatus, onHistoryProgress, onInstructionScanProgress, sessionsInRanges, getQuotaSnapshots, setTrayTotals, onOpenSettings, onTrayProviderSelected, setConfig } from './lib/ipc';
+  import { listSessions, onSessionUpdated, onSessionRemoved, getRates, getConfig, onRatesUpdated, onConfigUpdated, getScanStatus, onScanProgress, getHistoryStatus, onHistoryProgress, onInstructionScanProgress, sessionsInRanges, getQuotaSnapshots, setTrayTotals, onOpenSettings, onTrayProviderSelected, setConfig, getLiveQuotaStatus, onLiveQuotaUpdated } from './lib/ipc';
   import { sessionsStore } from './lib/stores/sessions.svelte';
   import { scanStore } from './lib/stores/scan.svelte';
   import { projectStore } from './lib/stores/projects.svelte';
@@ -27,7 +27,6 @@
   import { computeScopedTrayTotals } from './lib/trayTotals';
   import { ambientQuotaLabel } from './lib/ambientTray';
   import { ambient, ambientLabels } from './lib/stores/ambient';
-  import { getLiveQuotaStatus, onLiveQuotaUpdated } from './lib/liveQuota';
   import { MutationAccumulator, RangeDataCache } from './lib/rangeData';
   import { computeFlushDelay, recordFlush } from './lib/flushCadence';
   import { configurePerformanceTracking, measureAsync, measureNextPaint, measureSync } from './lib/performance';
@@ -73,7 +72,7 @@
     const readiness = historyStore.status.status;
     const keys = [...sessionsStore.map.values()].map(session => session.storage_id);
     untrack(() => {
-      if (readiness === 'ready') void organizationStore.load(keys);
+      if (readiness === 'ready') void organizationStore.syncKeys(keys);
       else organizationStore.invalidate('Private organization requires ready durable history.');
     });
   });
@@ -111,9 +110,10 @@
   });
 
   async function hideInstructionsTab() {
-    const updated = { ...$config, instructions_tab_visible: false };
+    const beforeConfig = $config;
+    const updated = { ...beforeConfig, instructions_tab_visible: false };
     await setConfig(updated);
-    config.set(updated);
+    if ($config === beforeConfig) config.set(updated);
     activeView = 'all';
   }
 
@@ -202,7 +202,9 @@
       let quota = 'unavailable';
       try { const [snapshots, live] = await Promise.all([getQuotaSnapshots(), getLiveQuotaStatus()]); quota = ambientQuotaLabel(provider, snapshots, live, Date.now()) ?? 'unavailable'; } catch { /* Cached external observations remain independent of accounting. */ }
       if (!valid()) return;
-      await setTrayTotals({ tokens: 'unavailable', codex_credits: 'unavailable', codex_api_usd: 'unavailable', claude_usd: 'unavailable', gemini_plan: 'unavailable', quota, provider });
+      const latest = $ambient?.recent[0];
+      const recent = latest ? `${latest.provider}: ${ambientLabels[latest.code] ?? "Local alert"}` : "none";
+      await setTrayTotals({ tokens: 'unavailable', codex_credits: 'unavailable', codex_api_usd: 'unavailable', claude_usd: 'unavailable', gemini_plan: 'unavailable', antigravity_usd: 'unavailable', quota, provider, recent });
       console.error('tray totals refresh failed:', error);
     }
   }
@@ -238,13 +240,17 @@
       if (previous && rateCard && retainRaw) {
         const raw = Object.fromEntries(Object.entries(previous[0]).map(([id, totals]) => [id, { ...totals, pricing: undefined }]));
         const epoch = trayEpoch;
-        void setTrayTotals(computeScopedTrayTotals(sessionsStore.map.values(), raw, rateCard, trayProvider))
+        const latest = $ambient?.recent[0];
+        const recent = latest ? `${latest.provider}: ${ambientLabels[latest.code] ?? "Local alert"}` : "none";
+        void setTrayTotals({ ...computeScopedTrayTotals(sessionsStore.map.values(), raw, rateCard, trayProvider), provider: trayProvider, recent })
           .catch((error) => { if (epoch === trayEpoch) console.error('tray pricing invalidation failed:', error); });
       }
     }
     if (!rateCard) return;
     const requestEpoch = trayEpoch;
-    if (!retainRaw) void setTrayTotals({ tokens: 'verifying', codex_credits: 'verifying', codex_api_usd: 'verifying', claude_usd: 'verifying', gemini_plan: 'verifying', quota: '', provider: trayProvider }).catch(() => {});
+    const latestRecent = $ambient?.recent[0];
+    const recentLabel = latestRecent ? `${latestRecent.provider}: ${ambientLabels[latestRecent.code] ?? "Local alert"}` : "none";
+    if (!retainRaw) void setTrayTotals({ tokens: 'verifying', codex_credits: 'verifying', codex_api_usd: 'verifying', claude_usd: 'verifying', gemini_plan: 'verifying', antigravity_usd: 'verifying', quota: '', provider: trayProvider, recent: recentLabel }).catch(() => {});
     if (trayTimer !== null) clearTimeout(trayTimer);
     trayTimer = setTimeout(() => {
       trayTimer = null;
@@ -252,7 +258,7 @@
         .then(() => runTrayRefresh(generation, requestEpoch, rateCard))
         .catch(() => {});
     }, ratesChanged ? 0 : 250);
-    const now = new Date(); const next = new Date(now); next.setDate(next.getDate() + 1); next.setHours(0, 0, 1, 0);
+    const now = new Date(); const next = new Date(now.getFullYear(), now.getMonth(), now.getDate() + 1, 0, 0, 1, 0);
     const boundary = setTimeout(() => { trayRefreshGeneration += 1; }, next.getTime() - now.getTime());
     return () => { if (generation === trayJobGeneration) trayJobGeneration++; clearTimeout(boundary); if (trayTimer !== null) clearTimeout(trayTimer); };
   });
@@ -288,7 +294,9 @@
   const DEFENDER_DISMISSED_KEY = 'defenderPromptDismissed';
   const visualScenario = document.documentElement.dataset.visualScenario ?? null;
   const isWindows = isWindowsDefenderSurface(navigator.userAgent, visualScenario);
-  let defenderDismissed = $state(localStorage.getItem(DEFENDER_DISMISSED_KEY) === '1');
+  let defenderDismissed = $state((() => {
+    try { return localStorage.getItem(DEFENDER_DISMISSED_KEY) === '1'; } catch { return false; }
+  })());
   const defenderStatus = $derived(defenderReceiptStatus($config));
   const showDefenderConfirmation = $derived(
     defenderActionStore.phase === 'success' && defenderActionStore.origin === 'banner',
@@ -308,7 +316,7 @@
 
   function dismissDefenderBanner() {
     defenderDismissed = true;
-    localStorage.setItem(DEFENDER_DISMISSED_KEY, '1');
+    try { localStorage.setItem(DEFENDER_DISMISSED_KEY, '1'); } catch { /* ignore storage errors */ }
     defenderActionStore.clearFeedback();
   }
 
@@ -382,9 +390,15 @@
   // Status bar: watched-root count, freshness of the newest event, rate card.
   // ---------------------------------------------------------------------------
   const watchedRoots = $derived(
-    $config.session_roots.length +
-      $config.archive_roots.length +
-      ($config.claude_session_roots?.length ?? 0),
+    new Set([
+      ...$config.session_roots,
+      ...$config.archive_roots,
+      ...($config.claude_session_roots ?? []),
+      ...Object.values($config.providers ?? {}).flatMap((source) => [
+        ...source.live_roots,
+        ...source.archive_roots,
+      ]),
+    ].filter(Boolean)).size,
   );
 
   // A parser-version bump forces one cold rescan of every transcript; say so
@@ -564,13 +578,13 @@
             previous.archive_roots,
             previous.session_index_path,
             previous.claude_session_roots,
-            previous.providers,
+            previous.providers ?? {},
           ]) !== JSON.stringify([
             newConfig.session_roots,
             newConfig.archive_roots,
             newConfig.session_index_path,
             newConfig.claude_session_roots,
-            newConfig.providers,
+            newConfig.providers ?? {},
           ]);
           const instructionSourcesChanged =
             previous.instructions_enabled !== newConfig.instructions_enabled ||
@@ -581,7 +595,8 @@
           if (sourcesChanged) void reloadSessions('frontend.config_list_sessions');
         })),
         attach('tray-provider-selected', onTrayProviderSelected(provider => {
-          if (!disposed && ['all', 'codex', 'claude_code', 'gemini_cli'].includes(provider)) { trayProvider = provider; trayEpoch++; trayRefreshGeneration++; }
+          const allowed = new Set(['all', 'codex', 'claude_code', 'gemini_cli', 'antigravity', ...providersStore.descriptors.map(d => d.id)]);
+          if (!disposed && allowed.has(provider)) { trayProvider = provider; trayEpoch++; trayRefreshGeneration++; }
         })),
         attach('open-settings', onOpenSettings(() => {
           if (!disposed) openSettings('general');
@@ -652,7 +667,7 @@
 </script>
 
 <div
-  class="flex flex-col h-screen bg-app text-ink text-[13px] {activeScope === 'claude_code' ? 'accent-claude' : 'accent-codex'}"
+  class="flex flex-col h-screen bg-app text-ink text-[13px] {providerAccent(activeScope ?? 'codex').accentClass ?? 'accent-codex'}"
   data-visual-scenario={visualScenario ?? undefined}
 >
   <!-- Update banner -->
@@ -726,7 +741,7 @@
     <nav class="flex shrink-0 max-w-full overflow-x-auto bg-app rounded-lg p-[2px] gap-[2px] border border-edge" aria-label="Views">
       {#each appViews(providersStore.descriptors) as view (view.id)}
         {#if view.id !== 'instructions' || ($config.instructions_enabled && $config.instructions_tab_visible)}
-          <button class={tabClass(activeView === view.id, providerAccent(providerIdForTab(view.id)).tabFill)} onclick={() => (activeView = view.id)}>
+          <button class={tabClass(activeView === view.id, providerAccent(providerIdForTab(view.id)).tabFill)} aria-current={activeView === view.id ? 'page' : undefined} onclick={() => (activeView = view.id)}>
             {view.label}
           </button>
         {/if}

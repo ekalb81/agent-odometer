@@ -1,7 +1,5 @@
 <script lang="ts">
-  import { listen } from '@tauri-apps/api/event';
-  import { getQuotaConfig, setQuotaConfig } from '../lib/ipc';
-  import { getLiveQuotaStatus, onLiveQuotaUpdated } from '../lib/liveQuota';
+  import { getQuotaConfig, setQuotaConfig, onQuotaPolicyUpdated, getLiveQuotaStatus, onLiveQuotaUpdated } from '../lib/ipc';
   import type { LiveQuotaStatus } from '../lib/liveQuota';
   import { liveAlertScopes } from '../lib/liveAccountAlerts';
   import type { QuotaConfigWire, LiveAccountBudget } from '../lib/types';
@@ -29,7 +27,7 @@
     void load();
     let cancelled = false;
     const unlisten: (() => void)[] = [];
-    for (const subscription of [listen('quota-policy-updated', () => void load()), onLiveQuotaUpdated(() => void load())]) {
+    for (const subscription of [onQuotaPolicyUpdated(() => void load()), onLiveQuotaUpdated(() => void load())]) {
       void subscription.then(stop => { if (cancelled) stop(); else unlisten.push(stop); }).catch(() => {});
     }
     const timer = setInterval(() => { now = Date.now(); }, 15_000);

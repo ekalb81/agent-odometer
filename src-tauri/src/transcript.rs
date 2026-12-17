@@ -12,6 +12,24 @@ const MAX_PAGE_BYTES: usize = 256 * 1024;
 pub(crate) const MAX_RECORD_BYTES: usize = 64 * 1024;
 pub(crate) const MAX_SCAN_BYTES: usize = 1024 * 1024;
 const MAX_RECORDS: usize = 100;
+const MAX_ZST_TRANSCRIPT_BYTES: u64 = 128 * 1024 * 1024;
+const MAX_ZST_SKIP_BYTES: u64 = 64 * 1024 * 1024;
+
+fn open_buffered_stream<'a>(
+    file: &'a mut File,
+    is_zst: bool,
+) -> std::io::Result<Box<dyn BufRead + 'a>> {
+    if is_zst {
+        let decoder = ruzstd::decoding::StreamingDecoder::new(file)
+            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+        Ok(Box::new(BufReader::with_capacity(
+            8192,
+            decoder.take(MAX_ZST_TRANSCRIPT_BYTES),
+        )))
+    } else {
+        Ok(Box::new(BufReader::with_capacity(8192, file)))
+    }
+}
 
 pub(crate) struct TranscriptSource {
     pub path: String,
@@ -169,8 +187,8 @@ pub fn read_for_session(state: &AppState, request: TranscriptRequest) -> Transcr
         state,
         &request.session_id,
         source_id,
-        |file, id, observed, provider, limited| {
-            let mut page = read_page(file, id, &request, Some(observed));
+        |file, id, observed, provider, limited, is_zst| {
+            let mut page = read_page(file, is_zst, id, &request, Some(observed));
             page.provider = Some(provider.to_owned());
             if limited {
                 page.issues.push("source_location_limit".into());
@@ -190,7 +208,7 @@ pub(crate) fn with_verified_source<T>(
     state: &AppState,
     session_id: &str,
     pinned_source_id: Option<&str>,
-    read: impl FnOnce(File, &str, &str, &str, bool) -> T,
+    read: impl FnOnce(File, &str, &str, &str, bool, bool) -> T,
 ) -> Result<T, (TranscriptAvailability, &'static str)> {
     if session_id.len() > 256 {
         return Err((TranscriptAvailability::UnknownSession, "invalid_session_id"));
@@ -281,8 +299,9 @@ pub(crate) fn with_verified_source<T>(
         }
         if !matches!(
             source.provider_id().as_str(),
-            "codex" | "claude_code" | "gemini_cli"
-        ) || path.extension().and_then(|ext| ext.to_str()) != Some("jsonl")
+            "codex" | "claude_code" | "gemini_cli" | "antigravity"
+        ) || !(path.extension().and_then(|ext| ext.to_str()) == Some("jsonl")
+            || (source.provider_id().as_str() == "codex" && crate::parser::is_zst_jsonl_path(path)))
         {
             failure = (TranscriptAvailability::Unsupported, "unsupported_format");
             continue;
@@ -312,12 +331,14 @@ pub(crate) fn with_verified_source<T>(
                     );
                     continue;
                 }
+                let is_zst = crate::parser::is_zst_jsonl_path(path);
                 return Ok(read(
                     file,
                     &source_id,
                     &observed,
                     source.provider_id().as_str(),
                     sources.limited,
+                    is_zst,
                 ));
             }
             Err(error) => {
@@ -352,7 +373,7 @@ fn matches_source_identity(
 ) -> bool {
     let result = (|| -> std::io::Result<bool> {
         file.seek(SeekFrom::Start(0))?;
-        let mut reader = BufReader::with_capacity(8192, &mut *file);
+        let mut reader = open_buffered_stream(&mut *file, crate::parser::is_zst_jsonl_path(path))?;
         let mut scanned = 0;
         while scanned < MAX_SCAN_BYTES {
             let mut raw = Vec::new();
@@ -388,6 +409,25 @@ fn matches_source_identity(
                         continue;
                     };
                     (format!("gemini_cli:session:{id}"), value.get("startTime"))
+                }
+                "antigravity" => {
+                    let Some((_, id)) = crate::antigravity_parser::conversation(path) else {
+                        return Ok(false);
+                    };
+                    if value
+                        .get("step_index")
+                        .and_then(|step| step.as_u64())
+                        .is_none()
+                        || value.get("type").and_then(|kind| kind.as_str()).is_none()
+                        || value
+                            .get("created_at")
+                            .and_then(|ts| ts.as_str())
+                            .and_then(|ts| chrono::DateTime::parse_from_rfc3339(ts).ok())
+                            .is_none()
+                    {
+                        continue;
+                    }
+                    (format!("antigravity:session:{id}"), value.get("created_at"))
                 }
                 "claude_code" => {
                     if value
@@ -437,7 +477,7 @@ fn matches_source_identity(
     result && reset
 }
 
-fn open_source(path: &Path, root: &Path) -> std::io::Result<File> {
+pub(crate) fn open_source(path: &Path, root: &Path) -> std::io::Result<File> {
     if path
         .components()
         .any(|part| matches!(part, Component::ParentDir))
@@ -469,7 +509,7 @@ fn open_source(path: &Path, root: &Path) -> std::io::Result<File> {
     Ok(file)
 }
 
-fn open_regular(path: &Path) -> std::io::Result<File> {
+pub(crate) fn open_regular(path: &Path) -> std::io::Result<File> {
     let mut options = OpenOptions::new();
     options.read(true);
     #[cfg(unix)]
@@ -530,11 +570,12 @@ pub(crate) fn generation(file: &File) -> std::io::Result<String> {
 
 fn read_page(
     mut file: File,
+    is_zst: bool,
     source_id: &str,
     request: &TranscriptRequest,
     expected_generation: Option<&str>,
 ) -> TranscriptPage {
-    match read_page_inner(&mut file, source_id, request, expected_generation) {
+    match read_page_inner(&mut file, is_zst, source_id, request, expected_generation) {
         Ok(page) => page,
         Err(_) => empty(TranscriptAvailability::Unreadable, "source_read_failed"),
     }
@@ -542,6 +583,7 @@ fn read_page(
 
 fn read_page_inner(
     file: &mut File,
+    is_zst: bool,
     source_id: &str,
     request: &TranscriptRequest,
     expected_generation: Option<&str>,
@@ -558,7 +600,11 @@ fn read_page_inner(
         ));
     }
     let identity = file_identity(file)?;
-    let length = file.metadata()?.len();
+    let length = if is_zst {
+        MAX_ZST_TRANSCRIPT_BYTES
+    } else {
+        file.metadata()?.len()
+    };
     let mut offset = 0;
     let mut start = 0;
     if let Some(anchor) = &request.record_id {
@@ -598,19 +644,58 @@ fn read_page_inner(
         offset = cursor.offset;
         start = cursor.record_start;
     }
-    if start > 0 {
-        file.seek(SeekFrom::Start(start - 1))?;
-        let mut previous = [0];
-        file.read_exact(&mut previous)?;
-        if previous[0] != b'\n' {
+    let mut reader: Box<dyn BufRead + '_> = if is_zst {
+        if offset > MAX_ZST_SKIP_BYTES {
             return Ok(empty(
-                TranscriptAvailability::CursorInvalid,
-                "invalid_boundary",
+                TranscriptAvailability::Unsupported,
+                "compressed_seek_limit_exceeded",
             ));
         }
-    }
-    file.seek(SeekFrom::Start(offset))?;
-    let mut reader = BufReader::with_capacity(8192, file);
+        file.seek(SeekFrom::Start(0))?;
+        let mut stream = open_buffered_stream(file, true)?;
+        if start > 0 {
+            let skipped =
+                std::io::copy(&mut stream.by_ref().take(start - 1), &mut std::io::sink())?;
+            if skipped != start - 1 {
+                return Ok(empty(
+                    TranscriptAvailability::CursorInvalid,
+                    "invalid_boundary",
+                ));
+            }
+            let mut previous = [0u8; 1];
+            if stream.read_exact(&mut previous).is_err() || previous[0] != b'\n' {
+                return Ok(empty(
+                    TranscriptAvailability::CursorInvalid,
+                    "invalid_boundary",
+                ));
+            }
+        }
+        let delta = offset - start;
+        if delta > 0 {
+            let skipped = std::io::copy(&mut stream.by_ref().take(delta), &mut std::io::sink())?;
+            if skipped != delta {
+                return Ok(empty(
+                    TranscriptAvailability::CursorInvalid,
+                    "source_changed",
+                ));
+            }
+        }
+        stream
+    } else {
+        if start > 0 {
+            file.seek(SeekFrom::Start(start - 1))?;
+            let mut previous = [0];
+            file.read_exact(&mut previous)?;
+            if previous[0] != b'\n' {
+                return Ok(empty(
+                    TranscriptAvailability::CursorInvalid,
+                    "invalid_boundary",
+                ));
+            }
+        }
+        file.seek(SeekFrom::Start(offset))?;
+        Box::new(BufReader::with_capacity(8192, &mut *file))
+    };
     let max_records = request.max_records.unwrap_or(50).clamp(1, MAX_RECORDS);
     let max_bytes = request
         .max_bytes
@@ -782,7 +867,8 @@ fn read_page_inner(
         start = offset;
         oversized = false;
     }
-    if generation(reader.get_ref())? != source_generation {
+    drop(reader);
+    if generation(file)? != source_generation {
         return Ok(empty(
             TranscriptAvailability::CursorInvalid,
             "source_changed_during_read",
@@ -1401,7 +1487,13 @@ mod tests {
         file
     }
     fn page(file: &tempfile::NamedTempFile, request: &TranscriptRequest) -> TranscriptPage {
-        read_page(file.reopen().unwrap(), "artifact-synthetic", request, None)
+        read_page(
+            file.reopen().unwrap(),
+            false,
+            "artifact-synthetic",
+            request,
+            None,
+        )
     }
 
     #[test]
@@ -1625,7 +1717,7 @@ mod tests {
         request.max_bytes = Some(4096);
         let source = "\"\\".repeat(128);
         loop {
-            let result = read_page(file.reopen().unwrap(), &source, &request, None);
+            let result = read_page(file.reopen().unwrap(), false, &source, &request, None);
             assert!(serde_json::to_vec(&result).unwrap().len() <= 4096);
             match result.next_cursor {
                 Some(cursor) => request.cursor = Some(cursor),

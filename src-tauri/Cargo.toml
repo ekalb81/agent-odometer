@@ -1,6 +1,6 @@
 [package]
 name = "agent-odometer"
-version = "0.9.0"
+version = "0.10.0"
 edition = "2021"
 rust-version = "1.95"
 license = "MIT"
@@ -45,6 +45,8 @@ gix = { version = "0.87", default-features = false, features = ["sha1"] }
 rusqlite = { version = "0.40", default-features = false, features = ["bundled", "hooks"] }
 tauri-plugin-opener = "2"
 tempfile = "3"
+# Pure-Rust streaming Zstandard decoder for compressed Codex `.jsonl.zst` rollouts.
+ruzstd = "0.8"
 
 [target.'cfg(any(target_os = "linux", target_os = "macos"))'.dependencies]
 libc = "0.2"

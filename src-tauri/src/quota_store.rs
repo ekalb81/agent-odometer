@@ -258,10 +258,15 @@ impl QuotaStoreFile {
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent)?;
         }
-        let tmp = path.with_extension("json.tmp");
+        use std::io::Write;
+        let parent = path
+            .parent()
+            .ok_or_else(|| anyhow::anyhow!("quota store path has no parent dir"))?;
         let serialized = serde_json::to_string_pretty(self)?;
-        std::fs::write(&tmp, &serialized)?;
-        std::fs::rename(&tmp, &path)?;
+        let mut tmp = tempfile::NamedTempFile::new_in(parent)?;
+        tmp.write_all(serialized.as_bytes())?;
+        tmp.as_file().sync_all()?;
+        tmp.persist(&path)?;
         Ok(())
     }
 

@@ -4,9 +4,13 @@ import LiveAccountAlerts from './LiveAccountAlerts.svelte';
 import type { QuotaConfigWire } from '../lib/types';
 import type { LiveQuotaStatus } from '../lib/liveQuota';
 const mocks = vi.hoisted(() => ({ config: vi.fn(), status: vi.fn(), save: vi.fn(), policy: null as (() => void) | null }));
-vi.mock('../lib/ipc', () => ({ getQuotaConfig: mocks.config, setQuotaConfig: mocks.save }));
-vi.mock('../lib/liveQuota', () => ({ getLiveQuotaStatus: mocks.status, onLiveQuotaUpdated: vi.fn(async () => () => {}) }));
-vi.mock('@tauri-apps/api/event', () => ({ listen: vi.fn(async (_event, callback) => { mocks.policy = callback; return () => {}; }) }));
+vi.mock('../lib/ipc', () => ({
+  getQuotaConfig: mocks.config,
+  setQuotaConfig: mocks.save,
+  getLiveQuotaStatus: mocks.status,
+  onLiveQuotaUpdated: vi.fn(async () => () => {}),
+  onQuotaPolicyUpdated: vi.fn(async (callback: () => void) => { mocks.policy = callback; return () => {}; }),
+}));
 vi.mock('../lib/stores/ambient', () => ({ invalidateAmbient: vi.fn() }));
 let config: QuotaConfigWire;
 beforeEach(() => {

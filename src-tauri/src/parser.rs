@@ -7,8 +7,73 @@ use anyhow::Context;
 use chrono::{DateTime, Utc};
 use serde_json::Value;
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::io::{BufRead, BufReader, Seek, SeekFrom};
+use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
+
+/// Maximum single JSONL line size buffered by session parsers (32 MiB).
+pub(crate) const MAX_LINE_BYTES: usize = 32 * 1024 * 1024;
+/// Maximum decompressed bytes read from a single `.jsonl.zst` Codex rollout (512 MiB).
+pub(crate) const MAX_ZST_DECOMPRESSED_BYTES: u64 = 512 * 1024 * 1024;
+
+pub(crate) fn is_zst_jsonl_path(path: &Path) -> bool {
+    path.file_name()
+        .and_then(|name| name.to_str())
+        .is_some_and(|name| {
+            let lower = name.to_ascii_lowercase();
+            lower.ends_with(".jsonl.zst")
+        })
+}
+
+pub(crate) enum BoundedLine {
+    Eof,
+    Partial,
+    Complete(usize),
+    Oversized(usize),
+}
+
+/// Reads one newline-terminated line up to `MAX_LINE_BYTES`. If a line exceeds
+/// the cap, drains and discards the remainder through the next `\n` while
+/// returning the total byte count consumed so caller offsets remain exact.
+pub(crate) fn read_bounded_line<R: BufRead>(
+    reader: &mut R,
+    buf: &mut Vec<u8>,
+) -> std::io::Result<BoundedLine> {
+    buf.clear();
+    let mut consumed = 0usize;
+    let mut oversized = false;
+    loop {
+        let available = reader.fill_buf()?;
+        if available.is_empty() {
+            return Ok(if consumed == 0 {
+                BoundedLine::Eof
+            } else {
+                BoundedLine::Partial
+            });
+        }
+        let (take, found_newline) = match available.iter().position(|&b| b == b'\n') {
+            Some(idx) => (idx + 1, true),
+            None => (available.len(), false),
+        };
+        if !oversized {
+            if buf.len() + take <= MAX_LINE_BYTES {
+                buf.extend_from_slice(&available[..take]);
+            } else {
+                oversized = true;
+                buf.clear();
+                buf.shrink_to(64 * 1024);
+            }
+        }
+        reader.consume(take);
+        consumed += take;
+        if found_newline {
+            return Ok(if oversized {
+                BoundedLine::Oversized(consumed)
+            } else {
+                BoundedLine::Complete(consumed)
+            });
+        }
+    }
+}
 
 pub struct SessionParser {
     pub session: Option<Session>,
@@ -23,6 +88,7 @@ pub struct SessionParser {
     legacy_reported: TokenTotals,
     legacy_attributed: TokenTotals,
     response_usage: ResponseAccounting,
+    last_zst_stamp: Option<(u64, u128)>,
 }
 
 /// The public rollout writer persists a response before its legacy token-count
@@ -62,35 +128,71 @@ impl SessionParser {
             legacy_reported: TokenTotals::default(),
             legacy_attributed: TokenTotals::default(),
             response_usage: ResponseAccounting::default(),
+            last_zst_stamp: None,
         }
     }
 
     pub fn parse_to_end(&mut self) -> anyhow::Result<bool> {
         let file = std::fs::File::open(&self.file_path)
             .with_context(|| format!("opening {:?}", self.file_path))?;
-        if file.metadata()?.len() < self.byte_offset {
+        let metadata = file.metadata()?;
+        if is_zst_jsonl_path(&self.file_path) {
+            let modified_nanos = metadata
+                .modified()
+                .ok()
+                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                .map(|d| d.as_nanos())
+                .unwrap_or(0);
+            let stamp = (metadata.len(), modified_nanos);
+            if self.last_zst_stamp == Some(stamp) && self.session.is_some() {
+                return Ok(false);
+            }
+            self.reset_for_replaced_file();
+            let decoder = ruzstd::decoding::StreamingDecoder::new(file).map_err(|e| {
+                anyhow::anyhow!("decoding zstd rollout {:?}: {}", self.file_path, e)
+            })?;
+            let mut reader = BufReader::new(decoder.take(MAX_ZST_DECOMPRESSED_BYTES));
+            let updated = self.parse_reader(&mut reader)?;
+            if self.byte_offset >= MAX_ZST_DECOMPRESSED_BYTES {
+                tracing::warn!(
+                    "zstd rollout {:?} exceeded decompressed cap of {} bytes; stopping cleanly",
+                    self.file_path,
+                    MAX_ZST_DECOMPRESSED_BYTES
+                );
+            }
+            self.last_zst_stamp = Some(stamp);
+            return Ok(updated);
+        }
+        if metadata.len() < self.byte_offset {
             self.reset_for_replaced_file();
         }
         let mut reader = BufReader::new(file);
         reader.seek(SeekFrom::Start(self.byte_offset))?;
+        self.parse_reader(&mut reader)
+    }
 
+    fn parse_reader<R: BufRead>(&mut self, reader: &mut R) -> anyhow::Result<bool> {
         let mut updated = false;
         let mut line = Vec::new();
 
         loop {
             let start = self.byte_offset;
-            line.clear();
-            let n = reader.read_until(b'\n', &mut line)?;
-            if n == 0 {
-                break;
+            match read_bounded_line(reader, &mut line)? {
+                BoundedLine::Eof | BoundedLine::Partial => break,
+                BoundedLine::Oversized(n) => {
+                    self.byte_offset = start + n as u64;
+                    tracing::warn!(
+                        "skipping oversized line ({} bytes) at offset {} in {:?}",
+                        n,
+                        start,
+                        self.file_path
+                    );
+                    continue;
+                }
+                BoundedLine::Complete(n) => {
+                    self.byte_offset = start + n as u64;
+                }
             }
-
-            // A partial trailing line has no terminating newline — leave byte_offset at its start.
-            if !line.ends_with(b"\n") {
-                break;
-            }
-
-            self.byte_offset = start + n as u64;
 
             let trimmed = match std::str::from_utf8(&line) {
                 Ok(line) => line.trim(),
@@ -127,6 +229,7 @@ impl SessionParser {
         self.legacy_reported = TokenTotals::default();
         self.legacy_attributed = TokenTotals::default();
         self.response_usage = ResponseAccounting::default();
+        self.last_zst_stamp = None;
     }
 
     pub fn apply_line(&mut self, line: &str) -> anyhow::Result<()> {
@@ -144,10 +247,11 @@ impl SessionParser {
         // — we can extract the timestamp and skip the full JSON parse entirely.
         // These lines must still advance last_event_at, hence the extraction.
         if let Some(ts) = fast_skip_timestamp(line) {
-            let last_event_at: DateTime<Utc> = ts.parse().unwrap_or_else(|_| Utc::now());
-            if let Some(s) = self.session.as_mut() {
-                if last_event_at > s.last_event_at {
-                    s.last_event_at = last_event_at;
+            if let Ok(last_event_at) = ts.parse::<DateTime<Utc>>() {
+                if let Some(s) = self.session.as_mut() {
+                    if last_event_at > s.last_event_at {
+                        s.last_event_at = last_event_at;
+                    }
                 }
             }
             return Ok(());
@@ -155,18 +259,20 @@ impl SessionParser {
 
         let mut root: Value = serde_json::from_str(line)?;
 
-        let timestamp_str = root
+        let parsed_timestamp: Option<DateTime<Utc>> = root
             .get("timestamp")
             .and_then(Value::as_str)
-            .unwrap_or_default();
-        let timestamp = timestamp_str.parse::<DateTime<Utc>>().ok();
-        let last_event_at = timestamp.unwrap_or_else(Utc::now);
+            .and_then(|s| s.parse().ok());
+        let timestamp = parsed_timestamp;
 
-        if let Some(s) = self.session.as_mut() {
-            if last_event_at > s.last_event_at {
-                s.last_event_at = last_event_at;
+        if let (Some(ts), Some(s)) = (parsed_timestamp, self.session.as_mut()) {
+            if ts > s.last_event_at {
+                s.last_event_at = ts;
             }
         }
+        let last_event_at = parsed_timestamp
+            .or_else(|| self.session.as_ref().map(|s| s.last_event_at))
+            .unwrap_or_else(Utc::now);
 
         let event_type = root
             .get("type")
@@ -1007,7 +1113,8 @@ impl SessionParser {
             // Raw (pre-reconciliation) last call: input already includes
             // cached tokens, so input+output approximates current context fill.
             if let Some(last) = &last_usage {
-                s.latest_context_tokens = Some(last.input_tokens + last.output_tokens);
+                s.latest_context_tokens =
+                    Some(last.input_tokens.saturating_add(last.output_tokens));
             }
         }
 
@@ -1073,6 +1180,12 @@ impl SessionParser {
 /// missing `","type":"` separator, or any other record type. Correctness over
 /// cleverness: the fast path only fires when the line shape is unambiguous.
 fn fast_skip_timestamp(line: &str) -> Option<&str> {
+    if !line.trim_end().ends_with('}')
+        || line.contains("\"type\":\"function_call")
+        || line.contains("\"type\":\"custom_tool_call")
+    {
+        return None;
+    }
     let rest = line.strip_prefix("{\"timestamp\":\"")?;
     let ts_end = rest.find('"')?;
     let ts = &rest[..ts_end];
@@ -1101,12 +1214,24 @@ fn fast_skip_timestamp(line: &str) -> Option<&str> {
 }
 
 fn serialized_len(value: &Value) -> u64 {
+    struct ByteCounter(u64);
+    impl std::io::Write for ByteCounter {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0 = self.0.saturating_add(buf.len() as u64);
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
     match value {
         Value::Null => 0,
         Value::String(text) => text.len() as u64,
-        _ => serde_json::to_vec(value)
-            .map(|bytes| bytes.len() as u64)
-            .unwrap_or(0),
+        _ => {
+            let mut counter = ByteCounter(0);
+            let _ = serde_json::to_writer(&mut counter, value);
+            counter.0
+        }
     }
 }
 
@@ -1410,7 +1535,9 @@ fn parse_token_totals(v: &Value) -> TokenTotals {
     let cached_input_tokens = v
         .get("cached_input_tokens")
         .and_then(Value::as_u64)
-        .unwrap_or(0);
+        .unwrap_or(0)
+        .min(input_tokens);
+    let output_tokens = v.get("output_tokens").and_then(Value::as_u64).unwrap_or(0);
     TokenTotals {
         input_tokens,
         cached_input_tokens,
@@ -1419,11 +1546,12 @@ fn parse_token_totals(v: &Value) -> TokenTotals {
             .and_then(Value::as_u64)
             .unwrap_or(0)
             .min(input_tokens.saturating_sub(cached_input_tokens)),
-        output_tokens: v.get("output_tokens").and_then(Value::as_u64).unwrap_or(0),
+        output_tokens,
         reasoning_output_tokens: v
             .get("reasoning_output_tokens")
             .and_then(Value::as_u64)
-            .unwrap_or(0),
+            .unwrap_or(0)
+            .min(output_tokens),
         total_tokens: v.get("total_tokens").and_then(Value::as_u64).unwrap_or(0),
         ..Default::default()
     }

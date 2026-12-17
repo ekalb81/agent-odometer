@@ -11,7 +11,9 @@ mod action_guard_preflight;
 #[cfg(windows)]
 mod action_windows_privacy;
 mod ambient;
+mod antigravity_parser;
 pub mod attention;
+mod backup_discovery;
 pub mod claude_parser;
 pub mod commands;
 pub mod config;
@@ -188,6 +190,8 @@ pub fn run() {
             get_scan_status,
             get_speed_report,
             get_config,
+            commands::discover_backup_sessions,
+            commands::cancel_backup_search,
             list_providers,
             resolve_working_directories,
             resolve_projects,

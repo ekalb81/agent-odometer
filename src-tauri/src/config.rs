@@ -4,8 +4,8 @@ use std::collections::BTreeMap;
 use std::path::PathBuf;
 
 use crate::provider::{
-    claude_code_provider_id, codex_provider_id, gemini_cli_provider_id, ProviderId,
-    ProviderRegistry, ProviderSource, ProviderSourceKind, ProviderSourceSet,
+    antigravity_provider_id, claude_code_provider_id, codex_provider_id, gemini_cli_provider_id,
+    ProviderId, ProviderRegistry, ProviderSource, ProviderSourceKind, ProviderSourceSet,
 };
 
 pub const DEFENDER_EXCLUSION_RECEIPT_VERSION: u32 = 1;
@@ -169,6 +169,13 @@ pub(crate) fn gemini_cli_tmp_dir() -> PathBuf {
         .join("tmp")
 }
 
+pub(crate) fn antigravity_roots() -> Vec<PathBuf> {
+    let gemini = dirs::home_dir()
+        .unwrap_or_else(|| PathBuf::from("."))
+        .join(".gemini");
+    vec![gemini.join("antigravity-cli"), gemini.join("antigravity")]
+}
+
 impl Default for Config {
     fn default() -> Self {
         let codex_home = codex_home_dir();
@@ -258,6 +265,32 @@ impl Config {
                 live_roots: vec![gemini_cli_tmp_dir()],
                 ..Default::default()
             });
+        let antigravity = antigravity_provider_id();
+        if !self.providers.contains_key(&antigravity) {
+            // A previously configured broad root can already own one of
+            // these directories. Keep existing source ownership valid.
+            let registry = ProviderRegistry::builtin();
+            let live_roots = antigravity_roots()
+                .into_iter()
+                .filter(|root| {
+                    !self
+                        .providers
+                        .iter()
+                        .filter(|(id, _)| registry.adapter(id).is_some())
+                        .flat_map(|(_, source)| {
+                            source.live_roots.iter().chain(&source.archive_roots)
+                        })
+                        .any(|owned| crate::provider::roots_overlap(owned, root))
+                })
+                .collect();
+            self.providers.insert(
+                antigravity,
+                ProviderSourceConfig {
+                    live_roots,
+                    ..Default::default()
+                },
+            );
+        }
         self
     }
 
@@ -368,14 +401,15 @@ impl Config {
 
         // Persist normalized so the versioned map and the downgrade mirror
         // can never drift on disk, whatever shape the caller assembled.
+        use std::io::Write;
         let json = serde_json::to_string_pretty(&self.clone().normalized())?;
-        let tmp = path.with_extension("json.tmp");
-        std::fs::write(&tmp, &json)?;
-        if std::fs::rename(&tmp, &path).is_err() {
-            // Windows cannot rename over an existing destination.
-            std::fs::write(&path, json)?;
-            let _ = std::fs::remove_file(tmp);
-        }
+        let parent = path
+            .parent()
+            .ok_or_else(|| anyhow::anyhow!("config path has no parent directory"))?;
+        let mut tmp = tempfile::NamedTempFile::new_in(parent)?;
+        tmp.write_all(json.as_bytes())?;
+        tmp.as_file().sync_all()?;
+        tmp.persist(&path)?;
         Ok(())
     }
 }
@@ -562,8 +596,8 @@ mod tests {
         );
         let sources = cfg.provider_sources().unwrap();
         assert!(sources.iter().all(|s| s.provider_id() != &cursor));
-        // codex-live, codex-archive, claude-live, plus the seeded Gemini CLI default.
-        assert_eq!(sources.len(), 4);
+        // Three configured roots plus Gemini CLI and both Antigravity defaults.
+        assert_eq!(sources.len(), 6);
     }
 
     #[test]
@@ -713,6 +747,26 @@ mod tests {
     }
 
     #[test]
+    fn antigravity_defaults_preserve_preexisting_roots_and_explicit_removal() {
+        let id = antigravity_provider_id();
+        let mut config = Config::default().normalized();
+        assert_eq!(config.providers[&id].live_roots, antigravity_roots());
+        config.providers.get_mut(&id).unwrap().live_roots.clear();
+        assert!(config.clone().normalized().providers[&id]
+            .live_roots
+            .is_empty());
+        config.providers.remove(&id);
+        config
+            .providers
+            .get_mut(&gemini_cli_provider_id())
+            .unwrap()
+            .live_roots = vec![gemini_cli_tmp_dir().parent().unwrap().to_path_buf()];
+        let upgraded = config.normalized();
+        assert!(upgraded.providers[&id].live_roots.is_empty());
+        assert!(upgraded.provider_sources().is_ok());
+    }
+
+    #[test]
     fn legacy_roots_project_to_provider_sources_without_changing_config() {
         let dir = tempdir().unwrap();
         let config = Config {
@@ -757,6 +811,11 @@ mod tests {
             ),
             ("gemini_cli", gemini_cli_tmp_dir(), ProviderSourceKind::Live),
         ];
+        expected.extend(
+            antigravity_roots()
+                .into_iter()
+                .map(|root| ("antigravity", root, ProviderSourceKind::Live)),
+        );
         expected.sort();
         assert_eq!(projected, expected);
         assert_eq!(serde_json::to_value(&config).unwrap(), original_json);

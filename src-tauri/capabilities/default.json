@@ -8,7 +8,6 @@
     "core:event:default",
     "core:event:allow-listen",
     "core:event:allow-unlisten",
-    "core:webview:allow-internal-toggle-devtools",
     "updater:default",
     "process:allow-restart",
     {

@@ -973,3 +973,117 @@ fn new_turn_marks_stale_in_progress_turn_aborted() {
     let s = p.session.as_ref().unwrap();
     assert_eq!(s.turns[0].status, TurnStatus::Completed);
 }
+
+/// Builds a valid RFC 8878 Zstandard frame using raw (uncompressed) blocks so
+/// tests can exercise `.jsonl.zst` decompression without a C encoder crate.
+fn encode_zstd_raw(payload: &[u8]) -> Vec<u8> {
+    let mut out = Vec::new();
+    // Magic number (little-endian 0xFD2FB528).
+    out.extend_from_slice(&[0x28, 0xB5, 0x2F, 0xFD]);
+    // Frame_Header_Descriptor: Single_Segment_Flag=1 (bit 5), FCS_Field_Size=2 (4 bytes, bits 6..7 = 0b10).
+    out.push(0b1010_0000);
+    // Frame_Content_Size (u32 LE).
+    out.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+    let chunk_size = 128 * 1024;
+    if payload.is_empty() {
+        // Last_Block=1, Block_Type=0 (Raw), Block_Size=0.
+        out.extend_from_slice(&[0x01, 0x00, 0x00]);
+        return out;
+    }
+    let chunks: Vec<&[u8]> = payload.chunks(chunk_size).collect();
+    for (idx, chunk) in chunks.iter().enumerate() {
+        let last = u32::from(idx + 1 == chunks.len());
+        let header = last | ((chunk.len() as u32) << 3);
+        let bytes = header.to_le_bytes();
+        out.extend_from_slice(&bytes[..3]);
+        out.extend_from_slice(chunk);
+    }
+    out
+}
+
+#[test]
+fn parses_zstd_compressed_codex_rollout_identically_to_plain_jsonl() {
+    let dir = tempfile::tempdir().unwrap();
+    let content = concat!(
+        r#"{"timestamp":"2026-09-15T10:00:00Z","type":"session_meta","payload":{"id":"zst-session-1","timestamp":"2026-09-15T10:00:00Z","cwd":"/synthetic"}}"#,
+        "\n",
+        r#"{"timestamp":"2026-09-15T10:00:01Z","type":"turn_context","payload":{"turn_id":"t1","model":"gpt-5.4"}}"#,
+        "\n",
+        r#"{"timestamp":"2026-09-15T10:00:02Z","type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":100,"output_tokens":20,"total_tokens":120},"last_token_usage":{"input_tokens":100,"output_tokens":20,"total_tokens":120}}}}"#,
+        "\n",
+    );
+    let plain_path = dir.path().join("rollout.jsonl");
+    let zst_path = dir.path().join("rollout.jsonl.zst");
+    std::fs::write(&plain_path, content).unwrap();
+    std::fs::write(&zst_path, encode_zstd_raw(content.as_bytes())).unwrap();
+
+    let plain = odometer_lib::parser::parse_file(&plain_path, false)
+        .unwrap()
+        .unwrap();
+    let zst = odometer_lib::parser::parse_file(&zst_path, false)
+        .unwrap()
+        .unwrap();
+    assert_eq!(plain.id, zst.id);
+    assert_eq!(plain.storage_id, zst.storage_id);
+    assert_eq!(plain.tokens_total, zst.tokens_total);
+    assert_eq!(plain.tokens_history.len(), zst.tokens_history.len());
+    assert_eq!(zst.tokens_total.total_tokens, 120);
+
+    // Corrupt zstd file returns an error instead of panicking.
+    let bad_path = dir.path().join("bad.jsonl.zst");
+    std::fs::write(&bad_path, b"not a valid zstd frame").unwrap();
+    assert!(odometer_lib::parser::parse_file(&bad_path, false).is_err());
+
+    // Reconciling plain -> zst in durable history keeps one session and no duplicate events.
+    let history =
+        odometer_lib::history_store::HistoryStore::open(&dir.path().join("history.sqlite3"))
+            .unwrap();
+    history.observe(&plain_path, &plain, 1).unwrap();
+    history.observe(&zst_path, &zst, 2).unwrap();
+    assert_eq!(history.stats().unwrap().sessions, 1);
+    assert_eq!(history.stats().unwrap().token_events, 1);
+}
+
+#[test]
+fn codex_pre_model_and_duplicate_token_counts_do_not_double_count() {
+    let mut p = odometer_lib::parser::SessionParser::new("synthetic.jsonl".into(), false);
+    let mut feed = |line: &str| p.apply_line(line).unwrap();
+    feed(
+        r#"{"timestamp":"2026-01-01T00:00:00Z","type":"session_meta","payload":{"id":"dup-1","timestamp":"2026-01-01T00:00:00Z"}}"#,
+    );
+    // Pre-model token_count (current_model is None).
+    feed(
+        r#"{"timestamp":"2026-01-01T00:00:01Z","type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":50,"output_tokens":10,"total_tokens":60},"last_token_usage":{"input_tokens":50,"output_tokens":10,"total_tokens":60}}}}"#,
+    );
+    // Model arrives, then second call.
+    feed(
+        r#"{"timestamp":"2026-01-01T00:00:02Z","type":"turn_context","payload":{"turn_id":"t1","model":"gpt-5.4"}}"#,
+    );
+    feed(
+        r#"{"timestamp":"2026-01-01T00:00:03Z","type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":150,"output_tokens":30,"total_tokens":180},"last_token_usage":{"input_tokens":100,"output_tokens":20,"total_tokens":120}}}}"#,
+    );
+    // Duplicate token_count with unchanged total_token_usage.
+    feed(
+        r#"{"timestamp":"2026-01-01T00:00:04Z","type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":150,"output_tokens":30,"total_tokens":180},"last_token_usage":{"input_tokens":100,"output_tokens":20,"total_tokens":120}}}}"#,
+    );
+    // Record without timestamp must not poison last_event_at with Utc::now().
+    feed(r#"{"type":"response_item","payload":{"type":"message","role":"assistant"}}"#);
+
+    let s = p.session.as_ref().unwrap();
+    let history_sum: u64 = s.tokens_history.iter().map(|h| h.delta.total_tokens).sum();
+    let bucket_sum: u64 = s.tokens_by_model.values().map(|t| t.total_tokens).sum();
+    assert_eq!(s.tokens_total.total_tokens, 180);
+    assert_eq!(
+        history_sum, 180,
+        "pre-model + duplicate must not double-count history"
+    );
+    assert_eq!(
+        bucket_sum, 180,
+        "duplicate must not inflate tokens_by_model"
+    );
+    assert_eq!(
+        s.last_event_at.to_rfc3339(),
+        "2026-01-01T00:00:04+00:00",
+        "missing timestamp must not poison last_event_at"
+    );
+}

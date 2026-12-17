@@ -54,7 +54,10 @@ pub fn find_tool(state: &AppState, request: ToolLookupRequest) -> ToolLookup {
         state,
         &request.session_id,
         Some(&request.source.source_id),
-        |mut file, source_id, observed, _, limited| {
+        |mut file, source_id, observed, _, limited, is_zst| {
+            if is_zst {
+                return ToolLookup::Unavailable;
+            }
             if observed != request.source.generation {
                 return ToolLookup::SourceChanged;
             }

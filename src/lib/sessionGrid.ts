@@ -7,23 +7,61 @@ import type { SessionSummary } from './types';
  * started column, wrapping every row onto two lines and halving how many
  * sessions fit on screen. The exact instant stays available in the cell's
  * title attribute. */
+const dateFormatters = new Map<string, Intl.DateTimeFormat>();
+const numberFormatters = new Map<string, Intl.NumberFormat>();
+const compactFormatters = new Map<string, Intl.NumberFormat>();
+
+function localeKey(locales?: Intl.LocalesArgument): string {
+  if (!locales) return '';
+  return Array.isArray(locales) ? locales.join(',') : String(locales);
+}
+
+function getDateFormatter(locales?: Intl.LocalesArgument, timeZone?: string): Intl.DateTimeFormat {
+  const key = `${localeKey(locales)}|${timeZone ?? ''}`;
+  let fmt = dateFormatters.get(key);
+  if (!fmt) {
+    fmt = new Intl.DateTimeFormat(locales, { dateStyle: 'medium', timeStyle: 'short', timeZone });
+    if (dateFormatters.size > 32) dateFormatters.clear();
+    dateFormatters.set(key, fmt);
+  }
+  return fmt;
+}
+
+function getNumberFormatter(locales?: Intl.LocalesArgument): Intl.NumberFormat {
+  const key = localeKey(locales);
+  let fmt = numberFormatters.get(key);
+  if (!fmt) {
+    fmt = new Intl.NumberFormat(locales);
+    if (numberFormatters.size > 32) numberFormatters.clear();
+    numberFormatters.set(key, fmt);
+  }
+  return fmt;
+}
+
+function getCompactFormatter(locales?: Intl.LocalesArgument): Intl.NumberFormat {
+  const key = localeKey(locales);
+  let fmt = compactFormatters.get(key);
+  if (!fmt) {
+    fmt = new Intl.NumberFormat(locales, { notation: 'compact', maximumFractionDigits: 2 });
+    if (compactFormatters.size > 32) compactFormatters.clear();
+    compactFormatters.set(key, fmt);
+  }
+  return fmt;
+}
+
 export function formatStartedLocal(
   startedMs: number,
   locales?: Intl.LocalesArgument,
   timeZone?: string,
 ): string {
-  return new Intl.DateTimeFormat(locales, {
-    dateStyle: 'medium',
-    timeStyle: 'short',
-    timeZone,
-  }).format(new Date(startedMs));
+  return getDateFormatter(locales, timeZone).format(new Date(startedMs));
 }
 
 /** Zero is the aggregate wire representation for a category that may be
  * measured as zero, omitted, or not applicable. Keep that ambiguity visible. */
 export function formatTokenCategory(value: number, locales?: Intl.LocalesArgument): string {
   if (!Number.isFinite(value)) return 'unavailable';
-  return value === 0 ? '—' : new Intl.NumberFormat(locales).format(value);
+  return value === 0 ? '—' : getNumberFormatter(locales).format(value);
 }
 
 /** Grouped digits for a per-row value, compact notation once the magnitude
@@ -33,11 +71,8 @@ export function formatTokenCategory(value: number, locales?: Intl.LocalesArgumen
 export function formatTokenTotal(value: number, locales?: Intl.LocalesArgument): string {
   if (!Number.isFinite(value)) return 'unavailable';
   if (value === 0) return '—';
-  if (Math.abs(value) < 1_000_000_000) return new Intl.NumberFormat(locales).format(value);
-  return new Intl.NumberFormat(locales, {
-    notation: 'compact',
-    maximumFractionDigits: 2,
-  }).format(value);
+  if (Math.abs(value) < 1_000_000_000) return getNumberFormatter(locales).format(value);
+  return getCompactFormatter(locales).format(value);
 }
 
 export interface ModelProviderVisual {
@@ -52,7 +87,14 @@ export function modelProviderVisual(
   session: Pick<SessionSummary, 'harness' | 'model_provider'>,
 ): ModelProviderVisual {
   const raw = session.model_provider?.trim();
-  const normalized = (raw || (session.harness === 'codex' ? 'openai' : 'anthropic')).toLowerCase();
+  const defaultProvider = session.harness === 'codex'
+    ? 'openai'
+    : session.harness === 'claude_code'
+      ? 'anthropic'
+      : session.harness === 'gemini_cli' || session.harness === 'antigravity'
+        ? 'google'
+        : 'other';
+  const normalized = (raw || defaultProvider).toLowerCase();
   if (normalized === 'openai' || normalized === 'codex') {
     return { key: 'openai', label: 'OpenAI', tint: 'var(--provider-openai-row)' };
   }

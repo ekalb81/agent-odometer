@@ -15,7 +15,13 @@ function windowText(provider: string, window: QuotaWindow, now: number, source: 
  * one enabled live account is required for an explicit Codex selection. */
 export function ambientQuotaLabel(provider: string, snapshots: QuotaSnapshot[], live: LiveQuotaStatus, now: number): string {
   if (provider === 'all') return 'All providers · select a provider for scoped quota';
-  const label = provider === 'codex' ? 'Codex' : provider === 'claude_code' ? 'Claude Code' : 'Gemini CLI';
+  const label = provider === 'codex'
+    ? 'Codex'
+    : provider === 'claude_code'
+      ? 'Claude Code'
+      : provider === 'antigravity'
+        ? 'Antigravity'
+        : 'Gemini CLI';
   if (provider === 'codex') {
     const accounts = live.accounts.filter(account => account.consent.enabled);
     if (accounts.length > 1) return 'Codex live unavailable · multiple approved accounts';
@@ -24,7 +30,9 @@ export function ambientQuotaLabel(provider: string, snapshots: QuotaSnapshot[], 
       if (live.configuration_error || account.unavailable) return 'Codex live unavailable';
       if (account.ordinary_usage_allowed === false) return 'Codex live · ordinary usage blocked';
       // Multiple buckets are different provider quota limits, never summed.
-      const bucket = account.buckets.find(value => value.spend_control_reached !== true);
+      // Scan all non-spend-control buckets for the first valid percent window.
+      const openBuckets = account.buckets.filter(value => value.spend_control_reached !== true);
+      const bucket = openBuckets.find(value => value.snapshot.windows.some(w => w.unit === 'percent' && !w.unavailable && w.remaining != null)) ?? openBuckets[0];
       const window = bucket?.snapshot.windows.find(value => value.unit === 'percent' && !value.unavailable && value.remaining != null);
       const safe = (value: string | null | undefined) => value && value.length <= 64 && /^[a-zA-Z0-9 ._:/-]+$/.test(value) ? value : null;
       const id = safe(bucket?.limit_id), name = safe(bucket?.limit_name);

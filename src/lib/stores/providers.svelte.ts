@@ -12,14 +12,16 @@ function createProvidersStore() {
 
   function init(): Promise<void> {
     if (inflight) return inflight;
-    inflight = listProviders()
+    const pending = listProviders()
       .then((fetched) => {
         descriptors = fetched;
       })
       .catch((error) => {
+        if (inflight === pending) inflight = null;
         console.error('listProviders failed:', error);
       });
-    return inflight;
+    inflight = pending;
+    return pending;
   }
 
   function byId(id: string): ProviderDescriptor | undefined {

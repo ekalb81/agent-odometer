@@ -9,7 +9,7 @@
   let saving = $state(false), message = $state('');
   let generation = 0;
   let poll = 0;
-  const names: Record<string, string> = { codex: 'OpenAI · Codex', claude_code: 'Claude', gemini_cli: 'Gemini CLI' };
+  const names: Record<string, string> = { codex: 'OpenAI · Codex', claude_code: 'Claude', gemini_cli: 'Gemini CLI', antigravity: 'Antigravity' };
   const labels: Record<ProviderStatusIndicator, string> = {
     operational: 'Operational', minor: 'Minor incident', major: 'Major incident',
     critical: 'Critical incident', maintenance: 'Maintenance',

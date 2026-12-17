@@ -49,6 +49,8 @@ vi.mock('./lib/ipc', async (importOriginal) => ({
   onConfigUpdated: async (callback: (value: Config) => void) => { mocks.configUpdated = callback; return () => { mocks.configUpdated = null; }; },
   onOpenSettings: async () => () => {},
   onQuotaPolicyUpdated: async () => () => {},
+  getLiveQuotaStatus: async () => ({ accounts: [], busy: false, configuration_error: null }),
+  onLiveQuotaUpdated: async () => () => {},
   onTrayProviderSelected: async (callback: (provider: string) => void) => { mocks.trayProvider = callback; return () => { mocks.trayProvider = null; }; },
   onRatesUpdated: async (callback: (card: RateCard) => void) => {
     mocks.ratesUpdated = callback;

@@ -24,6 +24,8 @@
   --color-accent-rowbg: var(--accent-row-bg);
 
   --color-pos: var(--positive);
+  --color-neg: var(--negative);
+  --color-surface: var(--surface);
 
   --font-sans: Spline Sans, system-ui, -apple-system, Segoe UI, sans-serif;
   --font-mono: Spline Sans Mono, ui-monospace, SFMono-Regular, Menlo, monospace;
@@ -101,6 +103,8 @@
   --row-name: #c3c9d4; /* session name in unselected table rows */
 
   --positive: #3ecf8e;
+  --negative: #f26d6d;
+  --surface: #1e2127;
   --positive-chip-bg: rgba(62, 207, 142, 0.14);
   --positive-chip-border: rgba(62, 207, 142, 0.3);
   --subagent-chip-bg: rgba(139, 108, 240, 0.16);
@@ -134,6 +138,8 @@
   --row-name: #1b1d22;
 
   --positive: #2f9e6a;
+  --negative: #c83737;
+  --surface: #ffffff;
   --positive-chip-bg: rgba(47, 158, 106, 0.12);
   --positive-chip-border: rgba(47, 158, 106, 0.3);
   --subagent-chip-bg: #f0e9fb;
@@ -286,7 +292,7 @@ body {
   padding: 0.1rem 0.25rem;
   border-radius: 3px;
   background: var(--bg);
-  border: 1px solid var(--border-row);
+  border: 1px solid var(--row-border);
 }
 .markdown-preview pre {
   overflow-x: auto;

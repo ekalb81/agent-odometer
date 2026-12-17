@@ -6,7 +6,7 @@
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 ![Platforms](https://img.shields.io/badge/platform-Windows%20%7C%20macOS%20%7C%20Linux-lightgrey)
 
-**How far have your AI agents driven?** Odometer is a local desktop dashboard for your AI coding-agent usage. It reads the session files that [Codex](https://openai.com/codex) (OpenAI's coding agent), [Claude Code](https://claude.com/claude-code), and [Gemini CLI](https://github.com/google-gemini/gemini-cli) already write to your machine and turns them into a searchable, sortable view of every session: what you asked, which models ran, how many tokens they consumed, and what that usage costs.
+**How far have your AI agents driven?** Odometer is a local desktop dashboard for your AI coding-agent usage. It reads local session files from [Codex](https://openai.com/codex), [Claude Code](https://claude.com/claude-code), [Gemini CLI](https://github.com/google-gemini/gemini-cli), and [Google Antigravity](https://antigravity.google/) (CLI and desktop). Search and sort sessions by what you asked, which models ran, and the tokens and estimated costs the local records support.
 
 ![Codex tab with the session list, cost overview, and a session open in the detail pane](docs/screenshots/codex-tab.png)
 
@@ -14,7 +14,7 @@ Usage history and pricing stay on your machine. Odometer reads local session fil
 
 ## What you can see
 
-- **Every session, across providers** — Codex, Claude Code, Gemini CLI, and an All tab that keeps credits and USD estimates explicitly separated.
+- **Sessions across providers** - Codex, Claude Code, Gemini CLI, Antigravity, and an All tab for credits and USD estimates.
 - **Focused workspaces** — Sessions and Analytics share provider/filter scope. Analytics groups Usage, Tools & context, Changes & review, and Outcomes. Settings groups General & sources, Projects & history, Pricing, Integrations, Alerts & widget, and Diagnostics; drafts survive section and provider-tab navigation.
 - **Steady startup totals** — session rows appear during the scan, while totals stay at **Preparing complete usage** until the scan and history are ready. Verified usage appears once the complete queries finish; background retries retain a confirmed error until recovery instead of flashing between error and loading messages.
 - **Per-project spend** — working directories resolve to a stable project identity (repository root, workspace root, provider project id, or the path itself), so linked worktrees collapse into one project while nested repos and monorepo subfolders stay distinct. Sort, group, and filter by it. Use **Change project** in session details to move one session, make it standalone, or restore detection; manage project names and merges in Settings.
@@ -24,7 +24,7 @@ Usage history and pricing stay on your machine. Odometer reads local session fil
 - **Compact local widget** — an optional app window for recorded quota observations or cumulative available-source usage, with explicit observation age and partial coverage. It works with live polling disabled. [Widget scope and platform limits](docs/LOCAL_WIDGET.md).
 - **Where tool overhead goes** — calls attributed by origin (core, MCP, provider), MCP server, allowlisted shell-command family, language, and context source, with exportable totals. In session details, compare recorded tool offers with observed calls, including eager or deferred loading when reported.
 - **Tokens where they went** — input, cached, output, and reasoning tokens per session, per model, and per turn.
-- **What it costs** — Codex sessions show plan credits *and* an informational "what would this cost at OpenAI API rates" estimate; Claude Code and Gemini CLI sessions show API-rate estimates in USD. Rates live in an editable rate card, and every priced figure carries its provenance: priced directly, resolved through a model alias, fallback-priced, estimated, or explicitly unpriced.
+- **What it costs** - Codex shows plan credits alongside an OpenAI API reference. Claude Code, Gemini CLI, and Antigravity show API-rate estimates in USD. The editable rate card identifies direct rates, aliases, fallback estimates, and unpriced usage.
 - **Turn-by-turn detail** — click any session for its full story: prompts, replies, per-turn tokens and cost, context-window fill, and a tokens-over-time sparkline.
 - **Source inspection** — select a session and choose **Inspect transcript** for bounded source-order pages, explicit tool links, and recorded edits. See [Transcript inspector](docs/TRANSCRIPT_INSPECTOR.md).
 - **Offline transcript export** — choose **Export transcript**, build a sanitized HTML preview, review it, then save to a local destination. Tool content is excluded by default; optional tool/reasoning content still passes heuristic redaction. Attachments and unknown source records are omitted. Missing or bounded source reads stay labeled incomplete; automatic redaction is not exhaustive.
@@ -77,13 +77,16 @@ The UI follows Tailwind 4's browser floor: Chrome, Edge, and WebView2 111+, Safa
 
 ### First run
 
-If Codex or Claude Code is installed with default paths, there is nothing to configure — Odometer finds your sessions automatically:
+Odometer automatically scans the default paths for supported providers.
 
 - Codex: `$CODEX_HOME` if set, otherwise `~/.codex` (`sessions/`, `archived_sessions/`, `session_index.jsonl`)
 - Claude Code: `$CLAUDE_CONFIG_DIR/projects` if set, otherwise `~/.claude/projects`
 - Gemini CLI: `~/.gemini/tmp`. Gemini CLI documents no environment override for this root, so Odometer honors none rather than inventing one. Only the JSONL session format (CLI 0.39 and later) is read; the older single-JSON-document format is skipped because it cannot be parsed incrementally without risking a partial read.
+- Antigravity CLI and desktop use `~/.gemini/antigravity-cli` and `~/.gemini/antigravity`, respectively. Both appear under **Antigravity**. Keep the `brain` and `conversations` directories together when adding a custom root. The full JSONL transcript provides turns and the matching SQLite database supplies usage. If the database is missing, turns can still appear with usage unavailable. If Antigravity has the database locked, Odometer can pick it up after the file becomes readable.
 
 Custom locations can be added under **Settings → General & sources → Watched roots**.
+
+To bring back sessions from an old installation, open **Find backed-up sessions** in Watched roots and choose any parent folder or a whole drive. Odometer searches subfolders for standard Codex, Claude Code, Gemini CLI, and Antigravity layouts (both dot-prefixed folders like `.codex` / `.claude` / `.gemini` and non-dot backup folders like `codex` / `claude` / `gemini` with standard session layouts). Compressed Codex `.jsonl.zst` rollouts are streamed and indexed automatically alongside plain `.jsonl` files. You can stop a long search and keep the folders found so far. Add the folders you want, then select **Save changes**. For a renamed or standalone transcript folder, add its path directly to the corresponding watched roots list. Odometer reads the transcripts where they are and retains indexed history if the backup drive is disconnected.
 
 Cursor, GitHub Copilot CLI, OpenCode, Cline, Kilo Code, and Goose are **not** currently supported. A source-format review found promising local data for some providers, but it has not yet established stable schemas and accounting semantics that meet Odometer's event-level contracts. In particular, Cursor's published token API is for its SDK rather than desktop history; Copilot's opt-in local OpenTelemetry export needs a verified project/session join; and OpenCode's current SQLite store is internal and versioned with the app. See [additional adapter evidence](docs/ADAPTER_COMPATIBILITY.md) for the reviewed versions, source links, and bounded candidate recommendation. Odometer does not estimate missing usage.
 
@@ -276,12 +279,11 @@ Issues and pull requests welcome — see [CONTRIBUTING.md](CONTRIBUTING.md) for 
 
 The [executable TLA+ model](docs/formal/README.md) specifies Odometer's accounting, concurrency, persistence, and trust boundaries.
 
-## License
-
-[MIT](LICENSE)
+## Additional features
 
 Client setup and verification are available in Settings → Integrations → Integration Center. See [setup, privacy and proof boundaries](docs/INTEGRATION_CENTER.md).
-## Private session organization
+
+### Private session organization
 
 Use **Edit organization** in a session’s detail pane to pin it, add tags, or edit a private note. **Organize** in the toolbar filters pins/tags and saves, restores, renames, replaces, or deletes summary searches. Saved searches keep their provider, model, archive/subagent choices, organization filters, and exact UTC date bounds. Summary text search covers the existing summary fields; it does not search private notes or full transcripts. A stored content search reports unavailable until its explicit content-search service can run it.
 
@@ -291,3 +293,7 @@ Attention alerts are an opt-in local feature with explicit transcript-evidence l
 
 Optional editor surface: [Odometer Local for VS Code](extensions/vscode/README.md) reads the existing local CLI and ships as a separately built VSIX preview.
 Shared quiet hours, recent alerts, and explicit provider tray scope are documented in [Shared ambient controls](docs/AMBIENT_CONTROLS.md).
+
+## License
+
+[MIT](LICENSE)

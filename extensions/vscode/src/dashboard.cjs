@@ -1,5 +1,5 @@
 const { runCli } = require('./client.cjs');
-const labels = { codex: 'Codex', claude_code: 'Claude Code', gemini_cli: 'Gemini CLI' };
+const labels = { codex: 'Codex', claude_code: 'Claude Code', gemini_cli: 'Gemini CLI', antigravity: 'Antigravity' };
 const failures = {
   setup: 'Select the installed agent-odometer executable to read local data.',
   missing: 'The selected executable is missing. Select it again or install Odometer.',

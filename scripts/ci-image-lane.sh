@@ -19,6 +19,7 @@ case "$lane" in
     step frontend-check npm run check
     step frontend-coverage npm run test:coverage
     step updater-manifest npm run check:updater-manifest
+    step terminal-monitor node --test packages/terminal-monitor/monitor.test.mjs
     step frontend-build npm run build
     cd src-tauri
     step rust-format cargo fmt --check

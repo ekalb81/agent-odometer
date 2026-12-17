@@ -12,12 +12,12 @@ import statistics
 LANES = ("check", "msrv", "coverage")
 ARMS = ("apt", "image")
 COMMANDS = {
-    "check": ("npm-ci", "frontend-check", "frontend-coverage", "updater-manifest", "frontend-build", "rust-format", "rust-clippy", "rust-tests"),
+    "check": ("npm-ci", "frontend-check", "frontend-coverage", "updater-manifest", "terminal-monitor", "frontend-build", "rust-format", "rust-clippy", "rust-tests"),
     "msrv": ("msrv-check",),
     "coverage": ("rust-coverage", "coverage-summary"),
 }
 OUT = Path("output/ci-image")
-REVIEWED_CI_SHA256 = "e9f88a9a2eb28a8dd1c0ed835efaf1c6d6d3273583efb079c4bfd62dbc890e1c"
+REVIEWED_CI_SHA256 = "fb5a86c22b25acdfafd372e34478f18d6ca720c09b16a30ed385ec9e8e3ac628"
 
 
 def write(path, value):

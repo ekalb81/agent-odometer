@@ -143,9 +143,44 @@ unsafe impl GlobalAlloc for TrackingAllocator {
             }
         }
     }
-    // `GlobalAlloc::realloc`'s default body calls `self.alloc`/`self.dealloc`
-    // rather than the system allocator directly, so it already routes
-    // through the two overrides above and needs no override of its own.
+    unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
+        let ptr = unsafe { System.alloc_zeroed(layout) };
+        if !ptr.is_null() && HEAP_TRACKING_ENABLED.load(Ordering::Relaxed) {
+            let size = layout.size() as u64;
+            let allocated_now = HEAP_ALLOCATED_BYTES.fetch_add(size, Ordering::Relaxed) + size;
+            let freed_so_far = HEAP_FREED_BYTES.load(Ordering::Relaxed);
+            HEAP_PEAK_BYTES.fetch_max(
+                allocated_now.saturating_sub(freed_so_far),
+                Ordering::Relaxed,
+            );
+        }
+        ptr
+    }
+
+    unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
+        let new_ptr = unsafe { System.realloc(ptr, layout, new_size) };
+        if !new_ptr.is_null() && HEAP_TRACKING_ENABLED.load(Ordering::Relaxed) {
+            let old = layout.size() as u64;
+            let new = new_size as u64;
+            if new > old {
+                let delta = new - old;
+                let allocated_now =
+                    HEAP_ALLOCATED_BYTES.fetch_add(delta, Ordering::Relaxed) + delta;
+                let freed_so_far = HEAP_FREED_BYTES.load(Ordering::Relaxed);
+                HEAP_PEAK_BYTES.fetch_max(
+                    allocated_now.saturating_sub(freed_so_far),
+                    Ordering::Relaxed,
+                );
+            } else if old > new {
+                let delta = old - new;
+                let freed_now = HEAP_FREED_BYTES.fetch_add(delta, Ordering::Relaxed) + delta;
+                if freed_now > HEAP_ALLOCATED_BYTES.load(Ordering::Relaxed) {
+                    HEAP_UNDERCOUNT_DETECTED.store(true, Ordering::Relaxed);
+                }
+            }
+        }
+        new_ptr
+    }
 }
 
 /// Enables or disables heap tracking. Wired to the `memory_heap_tracking_enabled`
@@ -167,12 +202,18 @@ unsafe impl GlobalAlloc for TrackingAllocator {
 /// tracking is already on) deliberately does NOT reset — it must not wipe an
 /// in-progress reading just because the user changed an unrelated field.
 pub fn configure_heap_tracking(enabled: bool) {
-    let was_enabled = HEAP_TRACKING_ENABLED.swap(enabled, Ordering::Relaxed);
-    if !enabled || !was_enabled {
+    if !enabled {
+        HEAP_TRACKING_ENABLED.store(false, Ordering::Release);
         HEAP_ALLOCATED_BYTES.store(0, Ordering::Relaxed);
         HEAP_FREED_BYTES.store(0, Ordering::Relaxed);
         HEAP_PEAK_BYTES.store(0, Ordering::Relaxed);
         HEAP_UNDERCOUNT_DETECTED.store(false, Ordering::Relaxed);
+    } else if !HEAP_TRACKING_ENABLED.load(Ordering::Acquire) {
+        HEAP_ALLOCATED_BYTES.store(0, Ordering::Relaxed);
+        HEAP_FREED_BYTES.store(0, Ordering::Relaxed);
+        HEAP_PEAK_BYTES.store(0, Ordering::Relaxed);
+        HEAP_UNDERCOUNT_DETECTED.store(false, Ordering::Relaxed);
+        HEAP_TRACKING_ENABLED.store(true, Ordering::Release);
     }
 }
 
@@ -1835,5 +1876,35 @@ mod tests {
              \x20 samples emitted: {}",
             recent_phase_samples().len(),
         );
+    }
+
+    #[test]
+    fn tracking_allocator_alloc_zeroed_and_realloc_preserve_data() {
+        let layout = Layout::from_size_align(64, 8).unwrap();
+        let was_enabled = heap_tracking_enabled();
+        for enabled in [false, true] {
+            configure_heap_tracking(enabled);
+            unsafe {
+                let ptr = TrackingAllocator.alloc_zeroed(layout);
+                assert!(!ptr.is_null());
+                let slice = std::slice::from_raw_parts_mut(ptr, 64);
+                assert!(slice.iter().all(|&b| b == 0));
+                slice[0] = 0xAB;
+                slice[63] = 0xCD;
+
+                let grown = TrackingAllocator.realloc(ptr, layout, 256);
+                assert!(!grown.is_null());
+                let grown_slice = std::slice::from_raw_parts(grown, 256);
+                assert_eq!(grown_slice[0], 0xAB);
+                assert_eq!(grown_slice[63], 0xCD);
+
+                let grown_layout = Layout::from_size_align(256, 8).unwrap();
+                let shrunk = TrackingAllocator.realloc(grown, grown_layout, 32);
+                assert!(!shrunk.is_null());
+                assert_eq!(*shrunk, 0xAB);
+                TrackingAllocator.dealloc(shrunk, Layout::from_size_align(32, 8).unwrap());
+            }
+        }
+        configure_heap_tracking(was_enabled);
     }
 }

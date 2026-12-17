@@ -771,7 +771,10 @@ impl HistoryStore {
 
     /// Purged or unrecovered history cannot be treated as complete recorded usage.
     pub fn has_complete_coverage(&self) -> Result<bool> {
-        self.exclusion_cache.lock().unwrap().verify()?;
+        self.exclusion_cache
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .verify()?;
         // A read-only query may arrive after a replacement schema was created
         // but before desktop startup applies its recovery marker to SQL metadata.
         if self.recovery_receipt()?.is_some() {
@@ -792,7 +795,10 @@ impl HistoryStore {
         &self,
         from_ms: i64,
     ) -> Result<Option<AccountingCoverageProof>> {
-        self.exclusion_cache.lock().unwrap().verify()?;
+        self.exclusion_cache
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .verify()?;
         if self.recovery_receipt()?.is_some() {
             return Ok(None);
         }

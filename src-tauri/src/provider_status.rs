@@ -166,18 +166,20 @@ impl ProviderStatusService {
                 failure: row.failure,
             });
         }
-        providers.push(ProviderStatus {
-            provider: "gemini_cli".into(),
-            source_url: None,
-            state: "unsupported",
-            current_indicator: None,
-            last_known_indicator: None,
-            checked_at: None,
-            source_updated_at: None,
-            last_attempt_at: None,
-            next_attempt_at: None,
-            failure: None,
-        });
+        for unsupported in ["gemini_cli", "antigravity"] {
+            providers.push(ProviderStatus {
+                provider: unsupported.into(),
+                source_url: None,
+                state: "unsupported",
+                current_indicator: None,
+                last_known_indicator: None,
+                checked_at: None,
+                source_updated_at: None,
+                last_attempt_at: None,
+                next_attempt_at: None,
+                failure: None,
+            });
+        }
         StatusSnapshot {
             enabled: state.enabled,
             providers,

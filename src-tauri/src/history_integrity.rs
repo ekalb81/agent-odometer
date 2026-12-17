@@ -22,6 +22,7 @@ impl AccountingIntegrityError {
         if error.downcast_ref::<Self>().is_some() {
             error
         } else {
+            tracing::warn!("accounting integrity query error: {}", error);
             Self::Unverified.into()
         }
     }
@@ -30,7 +31,10 @@ impl AccountingIntegrityError {
 #[derive(serde::Deserialize)]
 pub(crate) struct AccountingSummary {
     pub tokens_total: TokenTotals,
+    #[serde(default)]
     pub tokens_by_model: HashMap<String, TokenTotals>,
+    #[serde(default)]
+    pub buckets: Vec<TierBucket>,
     #[serde(default)]
     pub category_totals: BTreeMap<TaskCategory, CategoryMetric>,
 }
@@ -57,7 +61,7 @@ impl HistoryStore {
             .map_err(|_| AccountingIntegrityError::Unverified)?;
         // open_reader already starts a deferred transaction; headless stores
         // reuse their request's transaction. Never begin a second snapshot.
-        connection.busy_timeout(control.remaining().min(Duration::from_millis(50)))?;
+        connection.busy_timeout(control.remaining().min(Duration::from_secs(5)))?;
         let progress = control.clone();
         connection.progress_handler(1000, Some(move || progress.check().is_err()))?;
         Ok((connection, control))
@@ -225,7 +229,14 @@ impl HistoryStore {
             .range_totals_multi_on(connection, control, fetched_keys, &[(None, None)])?
             .pop()
             .unwrap_or_default();
-        let mut statement = connection.prepare(
+        let mut summary_stmt = connection.prepare(
+            "SELECT ss.summary_json,
+                    EXISTS(SELECT 1 FROM durable_token_events e WHERE e.session_key = d.session_key)
+             FROM durable_sessions d
+             LEFT JOIN session_summaries ss ON ss.session_key = d.session_key
+             WHERE d.session_key = ?1",
+        )?;
+        let mut fallback_stmt = connection.prepare(
             "SELECT json_object('tokens_total', json_extract(s.session_json, '$.tokens_total'),
                      'tokens_by_model', json_extract(s.session_json, '$.tokens_by_model'),
                      'category_totals', json(COALESCE(json_extract(s.session_json, '$.category_totals'), '{}'))),
@@ -238,29 +249,47 @@ impl HistoryStore {
         let mut bytes = 0usize;
         for key in fetched_keys {
             control.consume_row()?;
-            let (raw, history_count): (String, i64) = statement
+            let (summary_blob, has_events): (Option<Vec<u8>>, bool) = summary_stmt
                 .query_row([key], |row| Ok((row.get(0)?, row.get(1)?)))
                 .map_err(|_| AccountingIntegrityError::Unverified)?;
-            bytes = bytes.saturating_add(raw.len());
-            if bytes > control.max_output_bytes {
-                return Err(AccountingIntegrityError::Unverified.into());
-            }
-            let fields: AccountingSummary =
-                serde_json::from_str(&raw).map_err(|_| AccountingIntegrityError::Unverified)?;
+            let (fields, has_history) = if let Some(blob) = summary_blob {
+                bytes = bytes.saturating_add(blob.len());
+                if bytes > control.max_output_bytes {
+                    return Err(AccountingIntegrityError::Unverified.into());
+                }
+                let parsed: AccountingSummary = serde_json::from_slice(&blob)
+                    .map_err(|_| AccountingIntegrityError::Unverified)?;
+                (parsed, has_events)
+            } else {
+                let (raw, history_count): (String, i64) = fallback_stmt
+                    .query_row([key], |row| Ok((row.get(0)?, row.get(1)?)))
+                    .map_err(|_| AccountingIntegrityError::Unverified)?;
+                bytes = bytes.saturating_add(raw.len());
+                if bytes > control.max_output_bytes {
+                    return Err(AccountingIntegrityError::Unverified.into());
+                }
+                let parsed: AccountingSummary =
+                    serde_json::from_str(&raw).map_err(|_| AccountingIntegrityError::Unverified)?;
+                (parsed, history_count > 0)
+            };
             let harness =
                 crate::query::provider_for_key(key).ok_or(AccountingIntegrityError::Unverified)?;
-            let buckets = if history_count == 0 {
-                let mut buckets: Vec<_> = fields
-                    .tokens_by_model
-                    .into_iter()
-                    .map(|(model, tokens)| TierBucket {
-                        model,
-                        service_tier: None,
-                        tokens,
-                    })
-                    .collect();
-                buckets.sort_by(|a, b| a.model.cmp(&b.model));
-                buckets
+            let buckets = if !has_history {
+                if !fields.buckets.is_empty() {
+                    fields.buckets
+                } else {
+                    let mut buckets: Vec<_> = fields
+                        .tokens_by_model
+                        .into_iter()
+                        .map(|(model, tokens)| TierBucket {
+                            model,
+                            service_tier: None,
+                            tokens,
+                        })
+                        .collect();
+                    buckets.sort_by(|a, b| a.model.cmp(&b.model));
+                    buckets
+                }
             } else {
                 ranges
                     .get(key)

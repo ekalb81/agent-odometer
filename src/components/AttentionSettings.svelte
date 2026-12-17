@@ -26,7 +26,7 @@
     try { const result = await Notification.requestPermission(); message = result === 'granted' ? 'Desktop notifications allowed for opted-in categories.' : 'Desktop notifications were not allowed; in-app notices remain available.'; }
     catch { message = 'Desktop notifications are unavailable; in-app notices remain available.'; }
   }
-  const providerName = (provider: string) => ({ codex: 'Codex', claude_code: 'Claude Code', gemini_cli: 'Gemini CLI' })[provider] ?? 'Other provider';
+  const providerName = (provider: string) => ({ codex: 'Codex', claude_code: 'Claude Code', gemini_cli: 'Gemini CLI', antigravity: 'Antigravity' })[provider] ?? 'Other provider';
 </script>
 
 <section id="attention-settings" aria-labelledby="attention-heading">
@@ -40,7 +40,7 @@
         <legend>Notify for new events</legend>
         <div class="categories">{#each categories as kind}<label><input type="checkbox" checked={draft.categories.includes(kind)} onchange={event => category(kind, event.currentTarget.checked)} /> {attentionLabels[kind]}</label>{/each}</div>
         <div class="options">
-          <label>Provider <select value={draft.providers[0] ?? ''} onchange={event => { if (draft) draft.providers = event.currentTarget.value ? [event.currentTarget.value] : []; }}><option value="">All providers</option><option value="codex">Codex</option><option value="claude_code">Claude Code</option><option value="gemini_cli">Gemini CLI</option></select></label>
+          <label>Provider <select value={draft.providers[0] ?? ''} onchange={event => { if (draft) draft.providers = event.currentTarget.value ? [event.currentTarget.value] : []; }}><option value="">All providers</option><option value="codex">Codex</option><option value="claude_code">Claude Code</option><option value="gemini_cli">Gemini CLI</option><option value="antigravity">Antigravity</option></select></label>
           <label>Tool category <select bind:value={draft.tool_kind}><option value={null}>Any tool category</option><option value="read">Read</option><option value="search">Search</option><option value="mutation">Mutation</option><option value="command">Command</option><option value="other">Other</option></select></label>
           <label>Evidence expires after <select bind:value={draft.stale_after_seconds}>{#if ![60, 300, 900].includes(draft.stale_after_seconds)}<option value={draft.stale_after_seconds}>{draft.stale_after_seconds} seconds (saved)</option>{/if}<option value={60}>1 minute</option><option value={300}>5 minutes</option><option value={900}>15 minutes</option></select></label>
         </div>

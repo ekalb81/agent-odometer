@@ -44,6 +44,6 @@
   </aside>
 {/if}
 <style>
-  aside { position: fixed; right: 1rem; bottom: 2.5rem; z-index: 70; max-width: min(26rem, calc(100vw - 2rem)); display: flex; align-items: start; gap: .75rem; padding: .75rem; background: var(--bg); color: var(--ink); border: 1px solid var(--border); border-radius: 8px; box-shadow: 0 4px 20px #0002; font-size: .75rem; }
+  aside { position: fixed; right: 1rem; bottom: 2.5rem; z-index: 70; max-width: min(26rem, calc(100vw - 2rem)); display: flex; align-items: start; gap: .75rem; padding: .75rem; background: var(--bg); color: var(--text); border: 1px solid var(--border); border-radius: 8px; box-shadow: 0 4px 20px #0002; font-size: .75rem; }
   button { padding: .2rem .4rem; border: 1px solid var(--border); border-radius: 4px; }
 </style>

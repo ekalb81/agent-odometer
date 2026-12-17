@@ -265,8 +265,9 @@
   let calendarSelection = $state<{ scope: string; ids: string[] } | null>(null);
   const calendarScope = $derived(`${harness}|${JSON.stringify(filters)}`);
   const calendarSelected = $derived(calendarSelection?.scope === calendarScope);
-  const calendarSessions = $derived(calendarSelected
-    ? dateFiltered.filter((session) => calendarSelection!.ids.includes(session.storage_id))
+  const calendarSessionIdSet = $derived(calendarSelected ? new Set(calendarSelection!.ids) : null);
+  const calendarSessions = $derived(calendarSessionIdSet
+    ? dateFiltered.filter((session) => calendarSessionIdSet.has(session.storage_id))
     : dateFiltered);
   const focusedParent = $derived(
     focusedParentId ? (dateFiltered.find((s) => s.storage_id === focusedParentId) ?? null) : null,
@@ -866,14 +867,14 @@
   // Only shown in the default (unsorted) order.
   // ---------------------------------------------------------------------------
   const dayBoundaries = $derived((() => {
-    // pulseGen ticks keep "today" fresh across midnight without a timer.
-    void pulseGen;
-    const today = new Date();
-    today.setHours(0, 0, 0, 0);
+    const now = new Date();
+    const today = new Date(now.getFullYear(), now.getMonth(), now.getDate(), 0, 0, 0, 0);
+    const yesterday = new Date(now.getFullYear(), now.getMonth(), now.getDate() - 1, 0, 0, 0, 0);
+    const weekAgo = new Date(now.getFullYear(), now.getMonth(), now.getDate() - 6, 0, 0, 0, 0);
     return {
       today: today.getTime(),
-      yesterday: today.getTime() - 86_400_000,
-      weekAgo: today.getTime() - 6 * 86_400_000,
+      yesterday: yesterday.getTime(),
+      weekAgo: weekAgo.getTime(),
     };
   })());
 
@@ -1209,14 +1210,19 @@
     // Day-aligned buckets, coalesced so long ranges stay ≤14 chart points.
     const dayStart = (ms: number) => {
       const d = new Date(ms);
-      d.setHours(0, 0, 0, 0);
-      return d.getTime();
+      return new Date(d.getFullYear(), d.getMonth(), d.getDate(), 0, 0, 0, 0).getTime();
     };
     const totalDays = Math.max(1, Math.ceil((effectiveEnd - dayStart(startMs)) / DAY_MS));
     const daysPerBucket = Math.max(1, Math.ceil(totalDays / MAX_CHART_BUCKETS));
     const bounds: { from: number; to: number }[] = [];
-    for (let t = dayStart(startMs); t < effectiveEnd; t += daysPerBucket * DAY_MS) {
-      bounds.push({ from: Math.max(t, startMs), to: Math.min(t + daysPerBucket * DAY_MS - 1, effectiveEnd) });
+    const startDate = new Date(dayStart(startMs));
+    let bucketDayOffset = 0;
+    while (true) {
+      const t = new Date(startDate.getFullYear(), startDate.getMonth(), startDate.getDate() + bucketDayOffset, 0, 0, 0, 0).getTime();
+      if (t >= effectiveEnd) break;
+      const nextT = new Date(startDate.getFullYear(), startDate.getMonth(), startDate.getDate() + bucketDayOffset + daysPerBucket, 0, 0, 0, 0).getTime();
+      bounds.push({ from: Math.max(t, startMs), to: Math.min(nextT - 1, effectiveEnd) });
+      bucketDayOffset += daysPerBucket;
     }
     const prevFrom = startMs - (effectiveEnd - startMs);
     const iso = (ms: number) => new Date(ms).toISOString();
@@ -1442,7 +1448,7 @@
     }
     out.cost = harness === 'codex'
       ? (showApiCost ? out.codexApiUsd : out.codexCredits)
-      : harness === 'claude_code'
+      : harness !== 'all'
         ? out.claudeUsd
         : allUsdAvailable
           ? out.codexApiUsd + out.claudeUsd
@@ -1875,7 +1881,7 @@
   async function refreshSelectedDetails() {
     if (detailsInFlight) { detailsPending = true; return; }
     const id = selectedSessionId;
-    if (!sessionsVisible || id === null) return;
+    if (!sessionsVisible || !detailShown || id === null) return;
     const generation = detailsRequestGeneration;
     detailsInFlight = true;
     detailsPending = false;
@@ -1905,6 +1911,7 @@
       : null,
   );
 
+  let lastDetailsVisible = false;
   $effect(() => {
     ++detailsRequestGeneration;
     const ratesChanged = $rates !== lastDetailsRates;
@@ -1914,7 +1921,9 @@
     }
     void selectedDetailRetry;
     const id = selectedSessionId;
-    if (!sessionsVisible) {
+    const wasVisible = lastDetailsVisible;
+    lastDetailsVisible = sessionsVisible;
+    if (!sessionsVisible || !sessionDetailPaneStore.open) {
       detailsInFlight = false;
       detailsPending = false;
       return;
@@ -1925,6 +1934,15 @@
       return;
     }
     untrack(() => {
+      if (
+        wasVisible
+        && selectedSession?.storage_id === id
+        && !ratesChanged
+        && selectedDetailState === 'ready'
+        && lastDetailsSummary === selectedSummary
+      ) {
+        return;
+      }
       if (selectedSession?.storage_id !== id) selectedSession = null;
       lastDetailsSummary = selectedSummary;
       detailsInFlight = false;
@@ -2492,6 +2510,9 @@
   <SessionGridControls {isWide} {groupByRepository} {flattenSubagents} hasSelection={selectedSessionId !== null}
     ongroupchange={(value) => { groupByRepository = value; sessionGridStore.setGroupByRepository(value); }}
     onflatchange={(value) => { flattenSubagents = value; sessionGridStore.setFlattenSubagents(value); }} />
+  {#if filtered.some(s => s.harness === 'antigravity' && s.tokens_total.total_tokens === 0)}
+    <p class="px-4 pb-1 text-ink-muted">Some Antigravity sessions have no recorded token usage. Totals include recorded usage only.</p>
+  {/if}
   {#if combinedUsage.size > 0}<p class="px-4 pb-1 text-ink-muted">Per-thread values are primary. Σ totals include visible descendants.</p>{/if}
 
   <!-- Main split: table + detail pane -->
@@ -2599,6 +2620,7 @@
                       {#if sub}<span class="text-[10px] font-semibold px-[7px] py-px rounded-full bg-(--subagent-chip-bg) text-(--subagent-chip-fg) ml-1 whitespace-nowrap shrink-0" title={sibling ? `Run ${sibling.ordinal} of ${sibling.total} spawned by this parent, in start order` : undefined}>subagent{#if sibling}&nbsp;{sibling.ordinal}/{sibling.total}{/if}</span>{:else if kids > 0}<button type="button" class="text-[10px] font-semibold px-[7px] py-px rounded-full bg-(--subagent-chip-bg) text-(--subagent-chip-fg) ml-1 whitespace-nowrap shrink-0 hover:ring-1 hover:ring-accent focus:outline-hidden focus:ring-1 focus:ring-accent" onclick={(e) => { e.stopPropagation(); focusedParentId = session.storage_id; }} title="Show only this session and its subagent runs" aria-label="Show only {name} and its {kids} subagent {kids === 1 ? 'run' : 'runs'}">{kids} {kids === 1 ? 'subagent' : 'subagents'}</button>{/if}{#if session.source_availability === 'missing'}<span class="text-[10px] font-semibold px-[7px] py-px rounded-full bg-amber-500/10 text-amber-500 ml-1 whitespace-nowrap shrink-0" title="Local history remains until a confirmed purge; provider archival status is separate">{session.lifecycle === 'superseded' ? 'superseded' : 'retained'}</span>{/if}
                       {#if session.archived}<span class="text-[10px] font-semibold px-[7px] py-px rounded-full bg-(--archived-chip-bg) text-(--archived-chip-fg) ml-1 whitespace-nowrap shrink-0">archived</span>{/if}
                       {#if harness === 'all'}<span class="text-[10px] font-semibold px-[7px] py-px rounded-full bg-panel text-ink-muted ml-1 whitespace-nowrap shrink-0">{providersStore.displayName(session.harness)}</span>{/if}
+                      {#if session.harness === 'antigravity' && session.originator}<span class="text-[10px] font-semibold px-[7px] py-px rounded-full bg-panel text-ink-muted ml-1 whitespace-nowrap shrink-0">{session.originator}</span>{/if}
                     </span>
                   {:else if column.id === 'started'}
                     <span class="text-ink-muted font-mono text-xs truncate" title={`UTC: ${session.started_at}`}>{formatStartedLocal(session.startedMs)}</span>
@@ -2631,6 +2653,8 @@
                       {#if sessionGridStore.colorByModelProvider}<span class="inline-block size-2 rounded-full shrink-0" style:background-color={providerVisual.tint} aria-hidden="true"></span>{/if}
                       <span class="truncate">{session.model ?? '—'}</span>
                     </span>
+                  {:else if session.harness === 'antigravity' && session.tokens_total.total_tokens === 0 && ['input', 'cached', 'output', 'total', 'cost'].includes(column.id)}
+                    <span class="text-right text-xs text-ink-muted" title="No token usage was recorded for this session">unavailable</span>
                   {:else if column.id === 'input'}
                     <span class="text-right font-mono text-xs text-ink" >{rowTokens.input_tokens === 0 ? '0' : formatTokenCategory(rowTokens.input_tokens)}</span>
                   {:else if column.id === 'cached'}

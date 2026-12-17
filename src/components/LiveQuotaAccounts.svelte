@@ -1,6 +1,7 @@
 <script lang="ts">
   import type { ViewScope } from '../lib/sessionProjection';
-  import { getLiveQuotaStatus, identifyQuotaAccount, approveQuotaAccount, changeQuotaAccount, liveQuotaUnavailable,
+  import { getLiveQuotaStatus, onLiveQuotaUpdated } from '../lib/ipc';
+  import { identifyQuotaAccount, approveQuotaAccount, changeQuotaAccount, liveQuotaUnavailable,
     type DiscoveredQuotaAccount, type LiveQuotaStatus } from '../lib/liveQuota';
   import { quotaWindowLabel, quotaResetEvidence, resetCountdown } from '../lib/subscriptionUsage';
   let { active = true, harness = 'all' }: { active?: boolean; harness?: ViewScope } = $props();
@@ -25,9 +26,15 @@
   $effect(() => {
     const token = ++generation;
     if (!visible) return;
+    let disposed = false;
+    let stopLive: (() => void) | null = null;
     void refresh(token);
+    void onLiveQuotaUpdated(() => void refresh(token)).then((stop) => {
+      if (disposed) stop();
+      else stopLive = stop;
+    }).catch(() => {});
     const timer = setInterval(() => void refresh(token), 30_000);
-    return () => { clearInterval(timer); generation++; };
+    return () => { disposed = true; stopLive?.(); clearInterval(timer); generation++; };
   });
   async function identify(): Promise<void> {
     saving = true; error = null; candidate = null;

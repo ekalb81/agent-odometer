@@ -27,13 +27,18 @@
   onMount(() => { void load(); void readAmbient(); return () => { generation++; }; });
   async function save(): Promise<void> {
     if (!draft || saving) return;
+    if (quiet && (!Number.isInteger(start) || !Number.isInteger(end) || start < 0 || start > 23 || end < 0 || end > 23)) {
+      message = 'Quiet hours must be whole hours between 0 and 23.';
+      return;
+    }
     saving = true; message = '';
     const request = ++generation;
     invalidateAmbient();
     try {
       const result = await setQuotaConfig({ ...draft, notifications: { ...draft.notifications, quiet_hours: quiet ? [start, end] : null } });
       if (request !== generation) return;
-      draft = result; message = 'Shared alert policy saved. Suppressed observations never replay.';
+      draft = { ...result, notifications: { ...result.notifications, ambient: { ...defaults, ...result.notifications.ambient } } };
+      message = 'Shared alert policy saved. Suppressed observations never replay.';
       void readAmbient();
     } catch { if (request === generation) message = 'Settings changed or could not be saved. Refresh before retrying.'; }
     finally { if (request === generation) saving = false; }

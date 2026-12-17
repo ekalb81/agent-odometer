@@ -5,8 +5,12 @@
   import { rates } from '../lib/stores/rates';
   import { formatCredits, harnessCurrency } from '../lib/currency';
   import ConvertedCost from './ConvertedCost.svelte';
+  import { onDestroy } from 'svelte';
+  import { openUrl } from '@tauri-apps/plugin-opener';
+  import { safeHttpsUrl } from '../lib/format';
   import { openTaskInChatGPT, revealInFileManager } from '../lib/ipc';
   import { providersStore } from '../lib/stores/providers.svelte';
+  import { projectStore } from '../lib/stores/projects.svelte';
   import {
     findingAvoidableCalls,
     findingConfidence,
@@ -118,6 +122,9 @@
   const findingSummary = $derived(
     summarizeOptimizationFindings(session?.optimization_findings ?? []),
   );
+  const detailProjectLabel = $derived(
+    session ? (projectStore.forSession(session)?.label ?? session.project_label) : null,
+  );
   const turnIndexById = $derived(
     new Map((session?.turns ?? []).map((turn) => [turn.turn_id, turn.index])),
   );
@@ -126,6 +133,11 @@
   function toggleTurn(id: string) {
     expandedTurn = expandedTurn === id ? null : id;
   }
+
+  let copyTimer: ReturnType<typeof setTimeout> | null = null;
+  onDestroy(() => {
+    if (copyTimer !== null) clearTimeout(copyTimer);
+  });
 
   function turnElement(id: string) {
     return Array.from(pane?.querySelectorAll<HTMLElement>('[data-turn-row]') ?? []).find(row => row.id === `turn-${id}`);
@@ -170,10 +182,11 @@
   let copied = $state(false);
   function copyId() {
     if (!session) return;
-    navigator.clipboard.writeText(session.id).then(() => {
+    navigator.clipboard?.writeText(session.id).then(() => {
       copied = true;
-      setTimeout(() => (copied = false), 1500);
-    });
+      if (copyTimer !== null) clearTimeout(copyTimer);
+      copyTimer = setTimeout(() => { copyTimer = null; copied = false; }, 1500);
+    }).catch(() => {});
   }
 
   function handleRevealWorkspace() {
@@ -330,7 +343,7 @@
         {/if}
       </div>
       <p class="mt-2 text-xs text-ink-muted break-words">
-        {session.project_label ? `${session.project_label} · ` : ''}{fmtDatetime(session.started_at)}
+        {detailProjectLabel ? `${detailProjectLabel} · ` : ''}{fmtDatetime(session.started_at)}
         {#if session.agent_nickname || session.agent_path} · {session.agent_nickname ?? session.agent_path}{/if}
       </p>
     </div>
@@ -360,11 +373,11 @@
     <div class="grid grid-cols-2 gap-px bg-edge border-b border-edge shrink-0">
       <div class="bg-panel px-5 py-2.5">
         <div class="section-label">Tokens</div>
-        <div class="font-mono font-semibold mt-0.5 text-ink">{fmt(session.tokens_total.total_tokens)}</div>
+        <div class="font-mono font-semibold mt-0.5 text-ink">{session.harness === 'antigravity' && session.tokens_history.length === 0 ? 'Unavailable' : fmt(session.tokens_total.total_tokens)}</div>
       </div>
       <div class="bg-panel px-5 py-2.5">
         <div class="section-label" title={session.harness === 'codex' ? 'Current rate reference; excludes request-specific long-context premiums. Dated API scenarios appear in More details.' : undefined}>{heroCost?.label ?? 'Cost'}</div>
-        <div class="font-mono font-semibold mt-0.5 text-accent-cost">{heroSurface && !costIsUnmeasured(heroSurface.unpriced_models, heroSurface.total) ? (session.harness === 'codex' && sessionApiCost ? formatCredits(heroSurface.total, 'USD') : fmtCredit(heroSurface.total)) : 'Unavailable'}</div>
+        <div class="font-mono font-semibold mt-0.5 text-accent-cost">{heroSurface && !(session.harness === 'antigravity' && session.tokens_history.length === 0) && !costIsUnmeasured(heroSurface.unpriced_models, heroSurface.total) ? (session.harness === 'codex' && sessionApiCost ? formatCredits(heroSurface.total, 'USD') : fmtCredit(heroSurface.total)) : 'Unavailable'}</div>
         <p class="mt-1 text-xs text-ink-muted">{session.harness === 'codex' && !sessionApiCost ? 'Legacy credit reference; not a billed charge.' : 'API-rate estimate; not an invoice.'}{#if priceQualifications}{' '}{priceQualifications}.{/if}</p>
         {#if session.tokens_by_model['claude-haiku-5-5']}
           <p class="mt-2 text-[13px] text-ink-muted">Haiku 5.5 base reference covers requests up to 100k tokens. Larger requests cost 5×. See More details for request-size pricing.</p>
@@ -719,7 +732,7 @@
             {/if}
             {#if flatApiReference}
               <p class="mt-1.5 text-[11px] text-ink-faint">
-                Flat {session.harness === 'codex' ? 'OpenAI' : session.harness === 'gemini_cli' ? 'Gemini' : 'Anthropic'} API reference: <span class="text-accent-cost">{surfaceMoney(flatApiReference, true)}</span>
+                Flat {session.harness === 'codex' ? 'OpenAI ' : session.harness === 'gemini_cli' ? 'Gemini ' : session.harness === 'claude_code' ? 'Anthropic ' : ''}API reference: <span class="text-accent-cost">{surfaceMoney(flatApiReference, true)}</span>
                 at the legacy rate table{#if session.harness === 'codex' && session.plan_type}&nbsp;— informational on the {session.plan_type} plan{/if}
               </p>
               {#if flatApiReference.unpriced_models.length > 0}
@@ -738,7 +751,10 @@
                   {#each timeAwarePricingRules as rule (rule.id)}
                     <span>
                       {rule.label} · {fmtPricingWindow(rule.from, rule.to)} · verified {rule.provenance.verified_at.slice(0, 10)} UTC
-                      <a class="ml-1 text-accent hover:underline" href={rule.provenance.source_url} target="_blank" rel="noreferrer" title={rule.provenance.note ?? rule.provenance.evidence}>source</a>{#if rule !== timeAwarePricingRules[timeAwarePricingRules.length - 1]}; {/if}
+                      {#if safeHttpsUrl(rule.provenance.source_url)}
+                        {@const safeSourceUrl = safeHttpsUrl(rule.provenance.source_url)!}
+                        <a class="ml-1 text-accent hover:underline" href={safeSourceUrl} target="_blank" rel="noopener noreferrer" onclick={(event) => { event.preventDefault(); void openUrl(safeSourceUrl).catch(() => {}); }} title={rule.provenance.note ?? rule.provenance.evidence}>source</a>
+                      {/if}{#if rule !== timeAwarePricingRules[timeAwarePricingRules.length - 1]}; {/if}
                     </span>
                   {/each}
                 </p>
