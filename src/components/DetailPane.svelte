@@ -122,6 +122,9 @@
   const findingSummary = $derived(
     summarizeOptimizationFindings(session?.optimization_findings ?? []),
   );
+  const detailProjectLabel = $derived(
+    session ? (projectStore.forSession(session)?.label ?? session.project_label) : null,
+  );
   const turnIndexById = $derived(
     new Map((session?.turns ?? []).map((turn) => [turn.turn_id, turn.index])),
   );
@@ -340,7 +343,7 @@
         {/if}
       </div>
       <p class="mt-2 text-xs text-ink-muted break-words">
-        {#if projectStore.forSession(session)?.label ?? session.project_label}{projectStore.forSession(session)?.label ?? session.project_label} · {/if}{fmtDatetime(session.started_at)}
+        {detailProjectLabel ? `${detailProjectLabel} · ` : ''}{fmtDatetime(session.started_at)}
         {#if session.agent_nickname || session.agent_path} · {session.agent_nickname ?? session.agent_path}{/if}
       </p>
     </div>

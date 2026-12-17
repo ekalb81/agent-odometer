@@ -845,7 +845,7 @@ fn codex_hook_command(executable: &Path) -> anyhow::Result<String> {
     shell_hook_command(executable, "codex")
 }
 
-#[cfg(any(windows, test))]
+#[cfg(windows)]
 fn contains_unsafe_windows_hook_char(path: &str) -> bool {
     path.chars().any(|ch| {
         ch.is_control()
