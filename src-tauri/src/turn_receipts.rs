@@ -159,14 +159,14 @@ fn run_hook_input(
         .as_deref()
         .map(expand_home_path)
         .ok_or_else(|| anyhow!("the harness did not provide a transcript"))?;
-    validate_transcript_path(&transcript, &harness, config)?;
+    let canonical = validate_transcript_path(&transcript, &harness, config)?;
 
     let session = if harness == codex_provider_id() {
-        crate::parser::parse_file(&transcript, false)
+        crate::parser::parse_file(&canonical, false)
     } else if harness == claude_code_provider_id() {
-        crate::claude_parser::parse_file(&transcript)
+        crate::claude_parser::parse_file(&canonical)
     } else if harness == gemini_cli_provider_id() {
-        crate::gemini_parser::parse_file(&transcript)
+        crate::gemini_parser::parse_file(&canonical)
     } else {
         // Fail safe: parsing dispatch has no route for an unknown provider.
         Err(anyhow!("unsupported provider for turn receipts"))
@@ -208,7 +208,11 @@ fn expand_home_path(value: &str) -> PathBuf {
     PathBuf::from(value)
 }
 
-fn validate_transcript_path(path: &Path, harness: &Harness, config: &Config) -> anyhow::Result<()> {
+fn validate_transcript_path(
+    path: &Path,
+    harness: &Harness,
+    config: &Config,
+) -> anyhow::Result<PathBuf> {
     if path.extension().and_then(|value| value.to_str()) != Some("jsonl") {
         return Err(anyhow!("the transcript was not a JSONL file"));
     }
@@ -244,7 +248,7 @@ fn validate_transcript_path(path: &Path, harness: &Harness, config: &Config) -> 
     if !allowed {
         return Err(anyhow!("the transcript is outside the watched roots"));
     }
-    Ok(())
+    Ok(canonical)
 }
 
 pub fn build_receipt(session: &Session, turn: &TurnInfo, rates: &RateCard) -> String {
@@ -483,7 +487,17 @@ fn format_optional_amount(amount: Option<f64>, label: &str, usd: bool) -> String
 }
 
 fn format_session_amount(price: &SessionPrice, label: &str, usd: bool) -> String {
-    let omitted = price.omitted_models.join(", ");
+    let omitted = price
+        .omitted_models
+        .iter()
+        .map(|model| {
+            model
+                .chars()
+                .filter(|ch| !ch.is_control())
+                .collect::<String>()
+        })
+        .collect::<Vec<_>>()
+        .join(", ");
     match (price.amount, price.omitted_models.is_empty()) {
         (Some(amount), true) => format_optional_amount(Some(amount), label, usd),
         (Some(amount), false) => format!(

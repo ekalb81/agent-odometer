@@ -1,8 +1,8 @@
 use odometer_lib::model::Harness;
 use odometer_lib::provider::{
-    claude_code_provider_id, codex_provider_id, gemini_cli_provider_id, IncrementalProviderParser,
-    ProviderAdapter, ProviderId, ProviderRegistry, ProviderSource, ProviderSourceKind,
-    ProviderSourceSet,
+    antigravity_provider_id, claude_code_provider_id, codex_provider_id, gemini_cli_provider_id,
+    IncrementalProviderParser, ProviderAdapter, ProviderId, ProviderRegistry, ProviderSource,
+    ProviderSourceKind, ProviderSourceSet,
 };
 use odometer_lib::scanner;
 use std::collections::HashSet;
@@ -51,6 +51,12 @@ fn cases() -> Vec<ProviderCase> {
                     expected_session_id: "77777777-8888-9999-aaaa-bbbbbbbbbbbb",
                     harness: gemini_cli_provider_id(),
                 },
+                "antigravity" => ProviderCase {
+                    id: "antigravity",
+                    fixture: "antigravity-cli/brain/aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee/.system_generated/logs/transcript_full.jsonl",
+                    expected_session_id: "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee",
+                    harness: antigravity_provider_id(),
+                },
                 other => panic!(
                     "provider '{other}' is registered in ProviderRegistry::builtin() but has no \
                      contract-test case in provider_contract_tests.rs::cases(); add a synthetic \
@@ -86,7 +92,10 @@ fn registry_has_unique_stable_ids_and_unknowns_fail_closed() {
         .iter()
         .map(|descriptor| descriptor.id.as_str())
         .collect();
-    assert_eq!(ids, vec!["codex", "claude_code", "gemini_cli"]);
+    assert_eq!(
+        ids,
+        vec!["codex", "claude_code", "gemini_cli", "antigravity"]
+    );
     assert_eq!(ids.iter().copied().collect::<HashSet<_>>().len(), ids.len());
     assert_eq!(registry.adapters().len(), descriptors.len());
     // Every registered adapter must have a matching contract case (issue #40
@@ -221,7 +230,10 @@ fn every_builtin_provider_passes_full_incremental_and_truncation_contracts() {
         assert_eq!(full.id, case.expected_session_id);
         assert_eq!(full.harness, case.harness);
         assert!(!full.archived);
-        assert!(adapter.accepts_cached_session(&full, ProviderSourceKind::Live));
+        assert_eq!(
+            adapter.accepts_cached_session(&full, ProviderSourceKind::Live),
+            adapter.uses_scan_cache()
+        );
 
         let bytes = std::fs::read(&source_path).unwrap();
         let line_ends: Vec<_> = bytes
@@ -235,16 +247,18 @@ fn every_builtin_provider_passes_full_incremental_and_truncation_contracts() {
         let partial_end = complete_end + (third_end - complete_end) / 2;
         assert!(partial_end > complete_end);
 
-        let temp = tempfile::NamedTempFile::new().unwrap();
-        std::fs::write(temp.path(), &bytes[..partial_end]).unwrap();
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join(case.fixture);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, &bytes[..partial_end]).unwrap();
         let mut incremental = adapter
-            .incremental_parser(temp.path().to_path_buf(), ProviderSourceKind::Live)
+            .incremental_parser(path.clone(), ProviderSourceKind::Live)
             .unwrap();
         assert!(incremental.parse_to_end().unwrap());
         let partial = incremental.session().unwrap();
         assert!(partial.tokens_history.is_empty());
 
-        std::fs::write(temp.path(), &bytes).unwrap();
+        std::fs::write(&path, &bytes).unwrap();
         assert!(incremental.parse_to_end().unwrap());
         let parsed = incremental.session().unwrap();
         assert_eq!(parsed.harness, full.harness);
@@ -254,7 +268,7 @@ fn every_builtin_provider_passes_full_incremental_and_truncation_contracts() {
         assert_eq!(parsed.total_turns, full.total_turns);
         assert_eq!(parsed.tool_observations, full.tool_observations);
 
-        std::fs::write(temp.path(), &bytes[..complete_end]).unwrap();
+        std::fs::write(&path, &bytes[..complete_end]).unwrap();
         assert!(incremental.parse_to_end().unwrap());
         let truncated = incremental.session().unwrap();
         assert_eq!(truncated.harness, case.harness);
@@ -285,6 +299,125 @@ fn archived_source_behavior_stays_provider_specific() {
             ProviderSourceKind::Archived
         )
         .is_err());
+}
+
+#[test]
+fn antigravity_reads_both_clients_and_prices_only_recorded_generations() {
+    use odometer_lib::{
+        history_store::HistoryStore, query::price_session_details, rates::RateCard,
+    };
+    use rusqlite::{params, Connection};
+
+    let case = cases()
+        .into_iter()
+        .find(|case| case.id == "antigravity")
+        .unwrap();
+    let fixture = fixture(case.fixture);
+    let relative = case.fixture.strip_prefix("antigravity-cli/").unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let adapter = adapter(case.id);
+    let rates = RateCard::load_bundled().unwrap();
+    let ledger = HistoryStore::open(&dir.path().join("odometer.sqlite")).unwrap();
+
+    for (root_name, client) in [("antigravity-cli", "CLI"), ("antigravity", "Desktop")] {
+        let root = dir.path().join(root_name);
+        let transcript = root.join(relative);
+        std::fs::create_dir_all(transcript.parent().unwrap()).unwrap();
+        std::fs::copy(&fixture, &transcript).unwrap();
+        let compact = transcript.with_file_name("transcript.jsonl");
+        std::fs::copy(&fixture, &compact).unwrap();
+        assert!(!adapter.accepts_path(&compact));
+        let db_dir = root.join("conversations");
+        std::fs::create_dir(&db_dir).unwrap();
+        let db_path = db_dir.join(format!("{}.db", case.expected_session_id));
+        let connection = Connection::open(&db_path).unwrap();
+        connection
+            .execute_batch(
+                "PRAGMA user_version = 1; PRAGMA journal_mode = WAL;
+            CREATE TABLE gen_metadata(idx INTEGER PRIMARY KEY, data BLOB);",
+            )
+            .unwrap();
+        // Generation 1 has 10 uncached + 30 cached + 5 cache-written input,
+        // and 7 output including 4 reasoning. Generation 2 is from the
+        // older format where the transcript itself omitted model and usage.
+        let first: &[u8] = &[
+            0x0a, 12, 0x22, 10, 0x10, 10, 0x18, 7, 0x20, 5, 0x28, 30, 0x48, 4, 0x12, 1, 2,
+        ];
+        let second: &[u8] = &[0x0a, 8, 0x22, 6, 0x10, 12, 0x18, 5, 0x48, 2, 0x12, 1, 3];
+        connection
+            .execute(
+                "INSERT INTO gen_metadata VALUES (1, ?1), (2, ?2)",
+                params![first, second],
+            )
+            .unwrap();
+
+        let wal = db_dir.join(format!("{}.db-wal", case.expected_session_id));
+        assert_eq!(
+            adapter.transcript_for_companion(&wal).as_deref(),
+            Some(transcript.as_path())
+        );
+        let session = adapter
+            .parse_file(&transcript, ProviderSourceKind::Live)
+            .unwrap()
+            .unwrap();
+        assert_eq!(session.originator.as_deref(), Some(client));
+        assert_eq!(
+            session.first_user_message.as_deref(),
+            Some("List the fixture files.")
+        );
+        assert_eq!(session.total_turns, 1);
+        assert_eq!(session.tokens_history.len(), 2);
+        assert_eq!(session.tokens_total.input_tokens, 57);
+        assert_eq!(session.tokens_total.cached_input_tokens, 30);
+        assert_eq!(session.tokens_total.cache_creation_input_tokens, 5);
+        assert_eq!(session.tokens_total.output_tokens, 12);
+        assert_eq!(session.tokens_total.reasoning_output_tokens, 6);
+        assert_eq!(session.tokens_total.total_tokens, 69);
+        assert_eq!(session.turns[0].tokens, session.tokens_total);
+        assert_eq!(session.tool_metrics.calls, 1);
+
+        let detail = price_session_details(session.clone(), &rates, session.last_event_at);
+        assert_eq!(detail.pricing.plan.unpriced_models, ["Unreported model"]);
+        assert!(
+            detail.pricing.turn_prices[&session.turns[0].turn_id]
+                .plan
+                .unpriced
+        );
+        assert!(
+            (detail.pricing.plan.total - (15.0 * 3.0 + 30.0 * 0.15 + 7.0 * 15.0) / 1_000_000.0)
+                .abs()
+                < 1e-12
+        );
+
+        let key = ledger.observe(&transcript, &session, 1).unwrap().key;
+        let from = "2026-11-27T12:35:00Z".parse().unwrap();
+        let to = "2026-11-27T14:30:00Z".parse().unwrap();
+        let range = [(Some(from), Some(to))];
+        let durable = ledger
+            .range_totals_multi(std::slice::from_ref(&key), &range)
+            .unwrap();
+        assert_eq!(
+            durable[0][&key].tokens,
+            session.range_totals(Some(from), Some(to)).tokens
+        );
+        assert_eq!(
+            durable[0][&key].buckets,
+            session.range_totals(Some(from), Some(to)).buckets
+        );
+
+        // After the provider closes, opening the checkpointed DB yields the same facts.
+        drop(connection);
+        let closed = adapter
+            .parse_file(&transcript, ProviderSourceKind::Live)
+            .unwrap()
+            .unwrap();
+        assert_eq!(closed.tokens_history, session.tokens_history);
+    }
+    assert_eq!(
+        ledger.session_count().unwrap(),
+        1,
+        "mirrored data shares one ledger session"
+    );
 }
 
 #[test]

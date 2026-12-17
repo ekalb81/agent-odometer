@@ -46,13 +46,16 @@ export function createProjectStore() {
         }
         byKey = map;
         bySession = overrides;
+        loaded = true;
       })
       .catch((cause: unknown) => {
-        if (request === epoch) error = String(cause);
+        if (request === epoch) {
+          error = String(cause);
+          loaded = false;
+        }
       })
       .finally(() => {
         if (request === epoch) {
-          loaded = true;
           inFlight = null;
         }
       });

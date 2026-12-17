@@ -92,12 +92,16 @@
     if (content === null) return '';
     const html = marked.parse(content, { gfm: true, breaks: false }) as string;
     return DOMPurify.sanitize(html, {
-      FORBID_TAGS: [
-        'script', 'style', 'iframe', 'object', 'embed', 'form', 'input', 'button',
-        'textarea', 'select', 'option', 'img', 'picture', 'video', 'audio', 'source',
-        'svg', 'math',
+      ALLOWED_TAGS: [
+        'h1', 'h2', 'h3', 'h4', 'h5', 'h6',
+        'p', 'br', 'hr', 'blockquote', 'pre', 'code',
+        'ul', 'ol', 'li', 'dl', 'dt', 'dd',
+        'em', 'strong', 'del', 's', 'ins', 'sub', 'sup', 'kbd', 'mark', 'span', 'a',
+        'table', 'thead', 'tbody', 'tfoot', 'tr', 'th', 'td', 'details', 'summary',
       ],
-      FORBID_ATTR: ['style', 'href', 'src', 'srcset', 'formaction', 'xlink:href'],
+      ALLOWED_ATTR: ['colspan', 'rowspan', 'align'],
+      ALLOW_DATA_ATTR: false,
+      SANITIZE_NAMED_PROPS: true,
     });
   })());
 
@@ -387,7 +391,7 @@
             <button
               type="button"
               onclick={() => (selectedId = file.id)}
-              class="w-full flex items-start gap-2 pr-3 py-2 text-left border-b border-edgerow hover:bg-(--row-hover) {selectedId === file.id ? 'bg-(--row-selected)' : ''}"
+              class="w-full flex items-start gap-2 pr-3 py-2 text-left border-b border-edgerow hover:bg-(--row-hover) {selectedId === file.id ? 'bg-accent-rowbg' : ''}"
               style={`padding-left: ${10 + Math.min(6, hierarchyDepth(file)) * 14}px`}
               title={file.path}
             >
@@ -416,9 +420,9 @@
             <div class="flex items-center gap-2 flex-wrap">
               <h2 class="font-mono text-sm font-semibold text-ink">{selected.file_name}</h2>
               {#each selected.harnesses as harness}
-                <span class="px-1.5 py-0.5 rounded-sm bg-chip text-[10px] text-ink-muted">{harnessLabel(harness)}</span>
+                <span class="px-1.5 py-0.5 rounded-sm bg-track text-[10px] text-ink-muted">{harnessLabel(harness)}</span>
               {/each}
-              <span class="px-1.5 py-0.5 rounded-sm bg-chip text-[10px] text-ink-muted">{selected.root_source}</span>
+              <span class="px-1.5 py-0.5 rounded-sm bg-track text-[10px] text-ink-muted">{selected.root_source}</span>
             </div>
             <p class="mt-1 font-mono text-[11px] text-ink-faint break-all">{selected.path}</p>
           </div>

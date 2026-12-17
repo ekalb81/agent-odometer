@@ -223,6 +223,37 @@ fn project(value: &Value, include_payload: bool) -> TranscriptPresentation {
             }
             _ => (),
         }
+    } else if value["step_index"].is_u64() && value["created_at"].is_string() {
+        match record_type {
+            "USER_INPUT" if value["source"] == "USER_EXPLICIT" => {
+                result.role = Some("user".into());
+                if let Some(text) = value["content"].as_str() {
+                    result.blocks.push(block(
+                        "text",
+                        if include_payload {
+                            crate::antigravity_parser::user_request(text).into()
+                        } else {
+                            String::new()
+                        },
+                    ));
+                }
+            }
+            "PLANNER_RESPONSE" => {
+                result.role = Some("assistant".into());
+                content(&value["content"], &mut result.blocks, include_payload);
+                if let Some(calls) = value["tool_calls"].as_array() {
+                    for call in calls {
+                        if let Some(name) = call.get("name").and_then(Value::as_str) {
+                            let mut item = block("tool_use", name.to_owned());
+                            item.name = Some(name.to_owned());
+                            result.blocks.push(item);
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+        result.timestamp = string(&value["created_at"]);
     }
     // Unknown records remain fully inspectable via raw_json; never infer a role.
     result
@@ -364,5 +395,21 @@ mod tests {
         let unknown = present(&json!({"type":"unknown","payload":{"text":"must not be invented"}}));
         assert!(unknown.blocks.is_empty());
         assert!(unknown.role.is_none());
+    }
+    #[test]
+    fn antigravity_planner_response_renders_tool_calls() {
+        let view = present(&json!({
+            "step_index": 2,
+            "type": "PLANNER_RESPONSE",
+            "created_at": "2026-01-01T00:00:02Z",
+            "content": "Checking files.",
+            "tool_calls": [{"name": "list_dir"}]
+        }));
+        assert_eq!(view.role.as_deref(), Some("assistant"));
+        assert!(view.blocks.iter().any(|b| b.kind == "text"));
+        assert!(view
+            .blocks
+            .iter()
+            .any(|b| b.kind == "tool_use" && b.name.as_deref() == Some("list_dir")));
     }
 }

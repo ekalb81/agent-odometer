@@ -20,7 +20,9 @@
     source = conversion?.source ?? '';
   });
   function changed() {
-    const parsed = new Date(`${asOf}Z`);
+    const trimmed = asOf.trim();
+    const normalized = trimmed.endsWith('Z') || trimmed.endsWith('z') ? trimmed : `${trimmed}Z`;
+    const parsed = trimmed ? new Date(normalized) : new Date(Number.NaN);
     const timestamp = Number.isNaN(parsed.getTime()) ? '' : parsed.toISOString();
     conversion = enabled ? { from_currency: from || null, target_currency: target, rate: Number(rate), as_of: timestamp, source } : null;
     lastEmitted = conversion;

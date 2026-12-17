@@ -570,7 +570,23 @@ fn codex_executable() -> Result<PathBuf, LiveQuotaError> {
         .flat_map(|path| std::env::split_paths(&path).collect::<Vec<_>>())
         .filter(|dir| dir.is_absolute())
         .map(|dir| dir.join(name))
-        .find(|path| path.is_file())
+        .find(|path| {
+            let Ok(meta) = std::fs::metadata(path) else {
+                return false;
+            };
+            if !meta.is_file() {
+                return false;
+            }
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                meta.permissions().mode() & 0o111 != 0
+            }
+            #[cfg(not(unix))]
+            {
+                true
+            }
+        })
         .ok_or(LiveQuotaError::Offline)
 }
 

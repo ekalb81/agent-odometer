@@ -66,6 +66,7 @@ fn controlled_surfaces(
     rates: &RateCard,
     now: DateTime<Utc>,
 ) -> Result<RangePricing> {
+    store.check_query()?;
     Ok(RangePricing {
         current: crate::query::current_pricing(buckets, harness, rates, now),
         plan: price_buckets_detailed_controlled(

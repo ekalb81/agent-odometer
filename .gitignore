@@ -2,7 +2,7 @@ node_modules/
 dist/
 coverage/
 .svelte-kit/
-output/playwright/
+output/
 .DS_Store
 
 # Rust / Tauri
@@ -19,6 +19,14 @@ src-tauri/target/
 # Env
 .env
 .env.local
+
+# Local Repowise index, credentials, and agent integration scratch
+.repowise/
+.codex/
+.mcp.json
+.impeccable/live/
+.impeccable/critique/
+.claude/CLAUDE.md
 
 # Agent worktrees created by Claude Code (isolation: worktree).
 # Each is a full checkout; committing one would add the repository to itself.

@@ -277,7 +277,13 @@ where
             let key = path.to_string_lossy().into_owned();
             // The stamp is taken BEFORE parsing so a file that grows mid-parse
             // looks changed on the next launch rather than serving stale data.
-            let mut stamp = scan_cache::file_stamp(path);
+            let stamp_for_cache = || {
+                adapter
+                    .uses_scan_cache()
+                    .then(|| scan_cache::file_stamp(path))
+                    .flatten()
+            };
+            let mut stamp = stamp_for_cache();
             let cache_started = Instant::now();
             // Captured from every database hit, before `accepts_cached_session`
             // can still turn it into a counted miss below (issue #140): these
@@ -287,12 +293,27 @@ where
             let cache_hit = stamp.and_then(|(size, mtime_ms)| {
                 cache.as_ref().and_then(|cache| {
                     transcript_before.as_deref().and_then(|before| {
-                        cache.lookup_observed_with_stats(
-                            &key,
-                            size,
-                            mtime_ms,
-                            crate::transcript::generation_identity(before),
-                        )
+                        let identity = crate::transcript::generation_identity(before);
+                        cache
+                            .lookup_observed_with_stats(&key, size, mtime_ms, identity)
+                            .or_else(|| {
+                                // A Windows history rebuild uses on-disk casing.
+                                // WalkDir preserves the spelling of the configured root.
+                                if !cfg!(windows) || !cache.is_enabled() {
+                                    return None;
+                                }
+                                let canonical = scan_cache::canonical_source_path(path)?;
+                                let canonical_key = canonical.to_string_lossy();
+                                if canonical_key == key {
+                                    return None;
+                                }
+                                cache.lookup_observed_with_stats(
+                                    &canonical_key,
+                                    size,
+                                    mtime_ms,
+                                    identity,
+                                )
+                            })
                     })
                 })
             });
@@ -307,7 +328,7 @@ where
                 crate::transcript::source_generation(path).as_deref(),
             )
             .filter(|session| adapter.accepts_cached_session(session, *kind));
-            if cache.as_ref().is_some_and(ScanCache::is_enabled) {
+            if adapter.uses_scan_cache() && cache.as_ref().is_some_and(ScanCache::is_enabled) {
                 cache_lookup_total_ns.fetch_add(elapsed_ns(cache_started), Ordering::Relaxed);
                 if cached.is_some() {
                     cache_hits.fetch_add(1, Ordering::Relaxed);
@@ -328,7 +349,7 @@ where
                     // A rejected cache hit may describe an artifact replaced
                     // during lookup. Retry once through the existing parser.
                     transcript_before = crate::transcript::source_generation(path);
-                    stamp = scan_cache::file_stamp(path);
+                    stamp = stamp_for_cache();
                     let parse_started = Instant::now();
                     let result = adapter.parse_file(path, *kind);
                     let parse_ns = elapsed_ns(parse_started);

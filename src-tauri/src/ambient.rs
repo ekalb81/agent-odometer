@@ -65,6 +65,7 @@ pub fn provider_label(provider: &str) -> String {
         "codex" => "Codex",
         "claude_code" => "Claude Code",
         "gemini_cli" => "Gemini CLI",
+        "antigravity" => "Antigravity",
         _ => "Other provider",
     }
     .into()

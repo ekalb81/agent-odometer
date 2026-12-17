@@ -8,9 +8,11 @@
     points: TokenHistoryPoint[];
     width?: number;
     height?: number;
+    label?: string;
+    unit?: string;
   }
 
-  let { points: rawPoints, width = 320, height = 56 }: Props = $props();
+  let { points: rawPoints, width = 320, height = 56, label = 'Tokens over time', unit = '' }: Props = $props();
 
   // Large sessions carry thousands of history points; a polyline that dense
   // is visually identical to a few hundred points but far more expensive to
@@ -85,7 +87,7 @@
   {height}
   viewBox="0 0 {width} {height}"
   role="img"
-  aria-label="Tokens over time sparkline"
+  aria-label={unit ? `${label} (${unit}) sparkline` : `${label} sparkline`}
   class="overflow-visible"
 >
   {#if hasSeries}

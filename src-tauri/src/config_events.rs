@@ -4,7 +4,7 @@ use chrono::Utc;
 use notify_debouncer_full::{new_debouncer, notify::RecursiveMode, DebounceEventResult};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
@@ -279,11 +279,14 @@ fn is_safe_config_path(root: &ConfigRoot, path: &Path) -> bool {
 }
 
 fn snapshot_file(path: &Path) -> Option<(String, u64)> {
-    if std::fs::metadata(path).ok()?.len() > 4 * 1024 * 1024 {
-        return None;
-    }
-    let bytes = std::fs::read(path).ok()?;
-    if bytes.len() > 4 * 1024 * 1024 {
+    use std::io::Read;
+    const MAX_SNAPSHOT_FILE_BYTES: u64 = 4 * 1024 * 1024;
+    let file = crate::transcript::open_regular(path).ok()?;
+    let mut bytes = Vec::new();
+    file.take(MAX_SNAPSHOT_FILE_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .ok()?;
+    if bytes.len() as u64 > MAX_SNAPSHOT_FILE_BYTES {
         return None;
     }
     Some((stable_hash(&bytes), bytes.len() as u64))
@@ -297,17 +300,15 @@ fn load_snapshot() -> SnapshotState {
 }
 
 fn save_snapshot(snapshot: &SnapshotState) {
+    use std::io::Write;
     let Some(path) = snapshot_path() else { return };
-    if let Some(parent) = path.parent() {
-        let _ = std::fs::create_dir_all(parent);
-    }
+    let Some(parent) = path.parent() else { return };
+    let _ = std::fs::create_dir_all(parent);
     if let Ok(raw) = serde_json::to_vec(snapshot) {
-        let temporary = path.with_extension("json.tmp");
-        if std::fs::write(&temporary, &raw).is_ok() && std::fs::rename(&temporary, &path).is_err() {
-            // Windows cannot rename over an existing destination. A direct
-            // fallback is preferable to silently leaving a stale snapshot.
-            let _ = std::fs::write(&path, raw);
-            let _ = std::fs::remove_file(temporary);
+        if let Ok(mut tmp) = tempfile::NamedTempFile::new_in(parent) {
+            if tmp.write_all(&raw).is_ok() && tmp.as_file().sync_all().is_ok() {
+                let _ = tmp.persist(&path);
+            }
         }
     }
 }
@@ -484,18 +485,27 @@ pub fn load_events() -> Vec<ExternalEvent> {
     let _io = event_io_lock().lock().unwrap();
     let mut events = VecDeque::with_capacity(MAX_LOADED_EVENTS);
     for path in [previous_log_path(), log_path()].into_iter().flatten() {
-        let Ok(file) = std::fs::File::open(path) else {
+        let Ok(file) = crate::transcript::open_regular(&path) else {
             continue;
         };
-        for event in BufReader::new(file)
-            .lines()
-            .map_while(Result::ok)
-            .filter_map(|line| serde_json::from_str(&line).ok())
-        {
-            if events.len() == MAX_LOADED_EVENTS {
-                events.pop_front();
+        let mut reader = BufReader::new(file);
+        let mut buf = Vec::new();
+        loop {
+            match crate::parser::read_bounded_line(&mut reader, &mut buf) {
+                Ok(crate::parser::BoundedLine::Eof) | Err(_) => break,
+                Ok(crate::parser::BoundedLine::Oversized(_)) => continue,
+                Ok(crate::parser::BoundedLine::Complete(_))
+                | Ok(crate::parser::BoundedLine::Partial) => {
+                    if let Ok(line) = std::str::from_utf8(&buf) {
+                        if let Ok(event) = serde_json::from_str::<ExternalEvent>(line.trim_end()) {
+                            if events.len() == MAX_LOADED_EVENTS {
+                                events.pop_front();
+                            }
+                            events.push_back(event);
+                        }
+                    }
+                }
             }
-            events.push_back(event);
         }
     }
     events.into()

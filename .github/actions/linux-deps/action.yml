@@ -4,13 +4,26 @@ description: >-
   Four CI jobs need this identical set; keeping it here means they cannot
   drift apart.
 
+inputs:
+  extra-packages:
+    description: 'Optional space-separated list of extra apt packages to install.'
+    required: false
+    default: ''
+
 runs:
   using: composite
   steps:
     - name: Install Linux system deps
       shell: bash
+      env:
+        EXTRA_PACKAGES: ${{ inputs.extra-packages }}
       run: |
         set -uo pipefail
+        if [[ -n "$EXTRA_PACKAGES" && ! "$EXTRA_PACKAGES" =~ ^[a-z0-9.+[:space:]-]+$ ]]; then
+          echo "::error::Invalid extra-packages input: $EXTRA_PACKAGES"
+          exit 1
+        fi
+        read -r -a extra_pkgs <<< "$EXTRA_PACKAGES"
 
         # A hung apt mirror used to consume the entire job. `apt-get update`
         # produced no output for fourteen minutes and the job hit its
@@ -35,7 +48,8 @@ runs:
               libgtk-3-dev \
               libssl-dev \
               build-essential \
-              pkg-config
+              pkg-config \
+              "${extra_pkgs[@]}"
           then
             echo "::endgroup::"
             echo "Installed on attempt ${attempt}."

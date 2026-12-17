@@ -31,7 +31,19 @@
   }: Props = $props();
 
   let menu: HTMLDivElement;
-  onMount(() => menu.focus());
+  onMount(() => {
+    const previous = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    menu.focus();
+    return () => previous?.focus();
+  });
+
+  function moveFocus(delta: number) {
+    const items = [...menu.querySelectorAll<HTMLButtonElement>('[role="menuitem"]:not(:disabled), [role="menuitemcheckbox"]:not(:disabled)')];
+    if (items.length === 0) return;
+    const current = items.indexOf(document.activeElement as HTMLButtonElement);
+    const next = current === -1 ? (delta > 0 ? 0 : items.length - 1) : (current + delta + items.length) % items.length;
+    items[next].focus();
+  }
 </script>
 
 <div
@@ -55,6 +67,12 @@
         event.preventDefault();
         event.stopPropagation();
         onclose();
+      } else if (event.key === 'ArrowDown') {
+        event.preventDefault();
+        moveFocus(1);
+      } else if (event.key === 'ArrowUp') {
+        event.preventDefault();
+        moveFocus(-1);
       }
     }}
   >

@@ -44,7 +44,13 @@ fn validate(request: &SessionSummaryExportRequest, control: &QueryControl) -> Re
 fn cell(value: &Value) -> String {
     let text = match value {
         Value::Null => String::new(),
-        Value::String(v) => v.clone(),
+        Value::String(v) => {
+            if v.starts_with(['=', '+', '-', '@', '\t', '\r']) {
+                format!("'{v}")
+            } else {
+                v.clone()
+            }
+        }
         other => other.to_string(),
     };
     if text.contains([',', '"', '\r', '\n']) {
@@ -109,6 +115,65 @@ pub struct ToolDimensionExportRequest {
     pub format: String,
     pub rows: Vec<ToolDimensionExportRow>,
 }
+fn render_verified_activity_svg(days: &[ActivitySummaryDay], coverage_complete: bool) -> String {
+    let total_tokens: u64 = days
+        .iter()
+        .map(|d| d.tokens)
+        .fold(0u64, u64::saturating_add);
+    let total_calls: u64 = days
+        .iter()
+        .map(|d| d.tool_calls)
+        .fold(0u64, u64::saturating_add);
+    let max_tokens = days.iter().map(|d| d.tokens).max().unwrap_or(0).max(1);
+    let weeks = days.len().div_ceil(7).max(1);
+    let cell_size = 12usize;
+    let gap = 3usize;
+    let pad_x = 16usize;
+    let pad_top = 48usize;
+    let width = (pad_x * 2 + weeks * (cell_size + gap)).max(320);
+    let height = pad_top + 7 * (cell_size + gap) + 28;
+    let coverage = if coverage_complete {
+        "Complete recorded history"
+    } else {
+        "Partial recorded history"
+    };
+    let mut svg = String::with_capacity(512 + days.len() * 96);
+    use std::fmt::Write;
+    let _ = write!(
+        svg,
+        "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"{width}\" height=\"{height}\" viewBox=\"0 0 {width} {height}\" role=\"img\" aria-label=\"Activity summary\">\
+<rect width=\"{width}\" height=\"{height}\" rx=\"8\" fill=\"#17191e\"/>\
+<text x=\"{pad_x}\" y=\"22\" fill=\"#e8eaee\" font-family=\"sans-serif\" font-size=\"13\" font-weight=\"600\">Activity summary ({} days)</text>\
+<text x=\"{pad_x}\" y=\"38\" fill=\"#8b93a2\" font-family=\"sans-serif\" font-size=\"11\">{total_tokens} tokens · {total_calls} tool calls · {coverage}</text>",
+        days.len()
+    );
+    for (index, day) in days.iter().enumerate() {
+        let col = index / 7;
+        let row = index % 7;
+        let x = pad_x + col * (cell_size + gap);
+        let y = pad_top + row * (cell_size + gap);
+        let fill = if day.tokens == 0 {
+            "#2a2e37"
+        } else if day.tokens.saturating_mul(4) <= max_tokens {
+            "#1b4332"
+        } else if day.tokens.saturating_mul(2) <= max_tokens {
+            "#2d6a4f"
+        } else if day.tokens.saturating_mul(4) <= max_tokens.saturating_mul(3) {
+            "#40916c"
+        } else {
+            "#52b788"
+        };
+        let date = day.from.format("%Y-%m-%d");
+        let _ = write!(
+            svg,
+            "<rect x=\"{x}\" y=\"{y}\" width=\"{cell_size}\" height=\"{cell_size}\" rx=\"2\" fill=\"{fill}\"><title>{date}: {} tokens, {} tool calls</title></rect>",
+            day.tokens, day.tool_calls
+        );
+    }
+    svg.push_str("</svg>");
+    svg
+}
+
 fn validate_scope(keys: &[String], control: &QueryControl) -> Result<()> {
     if keys.len() > control.max_sessions
         || keys.iter().collect::<std::collections::HashSet<_>>().len() != keys.len()
@@ -286,13 +351,13 @@ impl HistoryStore {
                 "codex_included_allowance_credit_equivalent_estimate":current.map(|v|available(&v.included_allowance,false)),
                 "codex_api_base_estimate":current.map(|v|available(&v.api_estimate,false)),
                 "codex_plan_surface":if codex {json!("legacy_reference")} else {Value::Null},
-                "codex_credits":if codex && pricing.plan.total.is_finite() {json!(pricing.plan.total)} else {Value::Null},
+                "codex_credits":if codex {available(&pricing.plan,false)} else {Value::Null},
                 "codex_estimated_api_usd":if codex {api.map(|v|available(v,true)).unwrap_or(Value::Null)} else {Value::Null},
                 "codex_time_aware_api_usd":Value::Null,"codex_time_aware_api_status":if codex {time_status.clone()} else {Value::Null},
                 "time_aware_api_status":time_status,"pricing_catalog_available":catalog_available,
                 "rate_card_version":rates.version,"rate_card_fetched_at":rates.fetched_at,
                 "cache_write_pricing":if codex && catalog_available && tokens.cache_creation_input_tokens == 0 {json!("unmodeled_not_observed")} else {Value::Null},
-                "claude_estimated_usd":if provider=="claude_code" && plan.total.is_finite() {json!(plan.total)} else {Value::Null},
+                "claude_estimated_usd":if provider=="claude_code" {available(plan,false)} else {Value::Null},
                 "display_currency":if use_api {"USD"} else if current.is_some() {"purchased credits"} else {rates.currencies.get(provider).map(String::as_str).unwrap_or(&rates.currency)},
                 "fallback_models":displayed.missing_models.join(";"),"unpriced_models":displayed.unpriced_models.join(";")
             }).as_object().expect("row fields").clone());
@@ -488,7 +553,7 @@ impl HistoryStore {
         }
         self.exclusion_cache
             .lock()
-            .unwrap()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
             .verify()
             .map_err(|_| AccountingIntegrityError::Unverified)?;
         let recovered = self
@@ -534,7 +599,8 @@ impl HistoryStore {
             control
                 .check()
                 .map_err(|_| AccountingIntegrityError::Unverified)?;
-            publish(&request.svg)
+            let rendered = render_verified_activity_svg(&request.days, request.coverage_complete);
+            publish(&rendered)
         })
     }
     pub(crate) fn publish_tool_dimension_export(

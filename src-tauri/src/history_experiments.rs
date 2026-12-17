@@ -642,7 +642,8 @@ impl HistoryStore {
         let mut variants = Vec::new();
         for (index, mut variant) in request.variants.drain(..).enumerate() {
             if variant.id != ["a", "b"][index]
-                || !["codex", "claude_code", "gemini_cli"].contains(&variant.provider.as_str())
+                || !["codex", "claude_code", "gemini_cli", "antigravity"]
+                    .contains(&variant.provider.as_str())
                 || !["standard", "fast", "ultrafast"].contains(&variant.service_tier.as_str())
                 || variant.prompt.trim().is_empty()
                 || variant.prompt.len() > 4096

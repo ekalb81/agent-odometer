@@ -1,7 +1,8 @@
 import assert from 'node:assert/strict';
+import crypto from 'node:crypto';
 import test from 'node:test';
 
-import { rewriteUpdaterManifestUrls, validateUpdaterManifest } from './validate-updater-manifest.mjs';
+import { expectedPlatformAsset, rewriteUpdaterManifestUrls, validateUpdaterManifest } from './validate-updater-manifest.mjs';
 
 const VERSION = '0.6.4';
 const SHA = '0123456789abcdef0123456789abcdef01234567';
@@ -35,6 +36,7 @@ function fixture() {
     digest: `sha256:${String(index).padStart(64, '0')}`,
     browser_download_url: `https://github.com/example/app/releases/download/v${VERSION}/${name}`,
   }));
+  const assetsByName = new Map(assets.map((asset) => [asset.name, asset]));
   const platformNames = [
     'darwin-aarch64',
     'darwin-aarch64-app',
@@ -46,9 +48,9 @@ function fixture() {
     'windows-x86_64-msi',
     'windows-x86_64-nsis',
   ];
-  const platforms = Object.fromEntries(platformNames.map((name, index) => [name, {
+  const platforms = Object.fromEntries(platformNames.map((name) => [name, {
     signature: signatureFixture(),
-    url: assets[(index % (assets.length - 1)) + 1].browser_download_url,
+    url: assetsByName.get(expectedPlatformAsset(name, VERSION)).browser_download_url,
   }]));
   return {
     manifest: { version: VERSION, notes: 'Release notes', pub_date: '2026-07-25T23:00:13.471Z', platforms },
@@ -90,8 +92,10 @@ test('rejects malformed signature text', () => {
 
 test('rewrites API asset URLs to public release downloads for every platform', () => {
   const { manifest, release } = fixture();
-  for (const [index, entry] of Object.values(manifest.platforms).entries()) {
-    entry.url = `https://api.github.com/repos/example/app/releases/assets/${release.assets[(index % (release.assets.length - 1)) + 1].id}`;
+  const assetsByName = new Map(release.assets.map((asset) => [asset.name, asset]));
+  for (const [platform, entry] of Object.entries(manifest.platforms)) {
+    const asset = assetsByName.get(expectedPlatformAsset(platform, VERSION));
+    entry.url = `https://api.github.com/repos/example/app/releases/assets/${asset.id}`;
   }
 
   rewriteUpdaterManifestUrls(manifest, release);
@@ -144,5 +148,58 @@ test('rejects updater URLs outside the validated release', () => {
   assert.throws(
     () => validateUpdaterManifest(manifest, release, VERSION, SHA),
     /must use a public GitHub release download URL/,
+  );
+});
+
+test('rejects wrong repository and mismatched platform installer asset', () => {
+  const { manifest, release } = fixture();
+  assert.throws(
+    () => validateUpdaterManifest(manifest, release, VERSION, SHA, { expectedRepository: 'other/repo' }),
+    /must match \/other\/repo\/releases\/download\//,
+  );
+  manifest.platforms['windows-x86_64'].url = `https://github.com/example/app/releases/download/v${VERSION}/Odometer.app.tar.gz`;
+  assert.throws(
+    () => validateUpdaterManifest(manifest, release, VERSION, SHA),
+    /must reference Odometer_0\.6\.4_x64_en-US\.msi/,
+  );
+});
+
+test('verifies minisign Ed25519 trusted-comment global signature and rejects tampering', () => {
+  const { publicKey, privateKey } = crypto.generateKeyPairSync('ed25519');
+  const rawPub = publicKey.export({ format: 'der', type: 'spki' }).subarray(-32);
+  const keyId = Buffer.from('0102030405060708', 'hex');
+  const pkBin = Buffer.concat([Buffer.from('Ed', 'ascii'), keyId, rawPub]);
+  const pubkey = Buffer.from(`untrusted comment: test\n${pkBin.toString('base64')}\n`).toString('base64');
+
+  const sign = (commentBody, overrideKeyId = keyId) => {
+    const fileSig = crypto.randomBytes(64);
+    const sigBin = Buffer.concat([Buffer.from('Ed', 'ascii'), overrideKeyId, fileSig]);
+    const globalSig = crypto.sign(null, Buffer.concat([fileSig, Buffer.from(commentBody, 'utf8')]), privateKey);
+    return Buffer.from(
+      `untrusted comment: sig\n${sigBin.toString('base64')}\ntrusted comment: ${commentBody}\n${globalSig.toString('base64')}\n`,
+    ).toString('base64');
+  };
+
+  const { manifest, release } = fixture();
+  for (const entry of Object.values(manifest.platforms)) {
+    entry.signature = sign(`timestamp:1\tversion:${VERSION}`);
+  }
+  assert.doesNotThrow(() =>
+    validateUpdaterManifest(manifest, release, VERSION, SHA, { expectedRepository: 'example/app', pubkey }),
+  );
+
+  // Tamper with trusted comment after signing
+  const decoded = Buffer.from(manifest.platforms['windows-x86_64'].signature, 'base64').toString('utf8');
+  manifest.platforms['windows-x86_64'].signature = Buffer.from(decoded.replace('timestamp:1', 'timestamp:2')).toString('base64');
+  assert.throws(
+    () => validateUpdaterManifest(manifest, release, VERSION, SHA, { expectedRepository: 'example/app', pubkey }),
+    /failed Ed25519 verification/,
+  );
+
+  // Wrong key ID
+  manifest.platforms['windows-x86_64'].signature = sign(`timestamp:1\tversion:${VERSION}`, Buffer.from('ffffffffffffffff', 'hex'));
+  assert.throws(
+    () => validateUpdaterManifest(manifest, release, VERSION, SHA, { expectedRepository: 'example/app', pubkey }),
+    /key ID does not match/,
   );
 });

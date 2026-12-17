@@ -12,6 +12,7 @@ export interface TrayTotals {
   codex_api_usd: string;
   claude_usd: string;
   gemini_plan?: string;
+  antigravity_usd?: string;
   /** Live-quota headroom label (issue #43), e.g. "codex 5h 37% left". Empty
    *  string when nothing is available to show — the tray keeps its
    *  placeholder text rather than rendering a blank menu item. The label
@@ -42,7 +43,8 @@ export function computeTrayTotals(
   _rateCard: RateCard,
   quotaLabel: string | null = null,
 ): TrayTotals {
-  let tokens = 0; let codexCredits = 0; let codexApi = 0; let claudeUsd = 0; let geminiUsd = 0; let missingGemini = false; let unpricedGemini = false;
+  let tokens = 0; let codexCredits = 0; let codexApi = 0; let claudeUsd = 0; let geminiUsd = 0; let antigravityUsd = 0;
+  let missingGemini = false; let unpricedGemini = false; let missingAntigravity = false; let unpricedAntigravity = false;
   let unlimited = 0; let missingCredits = false; let missingApi = false; let missingClaude = false;
   let unpricedCredits = false; let unpricedApi = false; let unpricedClaude = false;
   for (const session of sessions) {
@@ -61,6 +63,9 @@ export function computeTrayTotals(
     } else if (session.harness === 'gemini_cli') {
       geminiUsd += plan?.total ?? Number.NaN; missingGemini ||= (plan?.missing_models.length ?? 0) > 0;
       unpricedGemini ||= (plan?.unpriced_models.length ?? 0) > 0;
+    } else if (session.harness === 'antigravity') {
+      antigravityUsd += plan?.total ?? Number.NaN; missingAntigravity ||= (plan?.missing_models.length ?? 0) > 0;
+      unpricedAntigravity ||= (plan?.unpriced_models.length ?? 0) > 0;
     }
   }
   const creditText = unlimited > 0 && codexCredits === 0 ? `unlimited (${unlimited})` : `${codexCredits.toFixed(2)}${unlimited ? ` + ${unlimited} unlimited` : ''}${unpricedCredits ? ' · excludes unpriced' : missingCredits ? ' · fallback' : ''}`;
@@ -70,6 +75,7 @@ export function computeTrayTotals(
     codex_api_usd: missingApi ? 'unavailable · missing direct rate' : unpricedApi && codexApi === 0 ? 'unavailable · unpriced models' : `${formatCredits(codexApi, 'USD')}${unpricedApi ? ' · excludes unpriced' : ''}`,
     claude_usd: !Number.isFinite(claudeUsd) || (unpricedClaude && claudeUsd === 0) ? 'unavailable' : `${formatCredits(claudeUsd, 'USD')}${unpricedClaude ? ' · excludes unpriced' : missingClaude ? ' · fallback' : ''}`,
     gemini_plan: !Number.isFinite(geminiUsd) || (unpricedGemini && geminiUsd === 0) ? 'unavailable' : `${formatCredits(geminiUsd, _rateCard.currencies?.gemini_cli ?? "USD")}${unpricedGemini ? ' · excludes unpriced' : missingGemini ? ' · fallback' : ''}`,
+    antigravity_usd: !Number.isFinite(antigravityUsd) || (unpricedAntigravity && antigravityUsd === 0) ? 'unavailable' : `${formatCredits(antigravityUsd, _rateCard.currencies?.antigravity ?? "USD")}${unpricedAntigravity ? ' · excludes unpriced' : missingAntigravity ? ' · fallback' : ''}`,
     quota: quotaLabel ?? '',
   };
 }

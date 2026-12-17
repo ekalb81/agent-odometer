@@ -2,6 +2,7 @@ import { render, screen, waitFor } from '@testing-library/svelte';
 import userEvent from '@testing-library/user-event';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import SettingsView from './SettingsView.svelte';
+import type { BackupDiscovery, BackupDiscoveryProgress } from '../lib/types';
 
 // Issue #40: Gemini CLI's roots were the one provider's sources with no
 // Settings control — they came from a hardcoded default and could not be
@@ -11,7 +12,7 @@ import SettingsView from './SettingsView.svelte';
 // authoritative `providers` map. That makes the assertion that matters a
 // structural one: the edit must arrive under `providers.gemini_cli`, and it
 // must not flatten away the other providers' entries on the way.
-const { setConfig, getTurnReceiptStatus, getHistoryRebuildStatus, configPayload } = vi.hoisted(() => {
+const { discoverBackupSessions, setConfig, getTurnReceiptStatus, getHistoryRebuildStatus, configPayload } = vi.hoisted(() => {
   globalThis.matchMedia = ((query: string) => ({
     matches: false,
     media: query,
@@ -56,6 +57,7 @@ const { setConfig, getTurnReceiptStatus, getHistoryRebuildStatus, configPayload 
     error: null,
   });
   return {
+    discoverBackupSessions: vi.fn(),
     setConfig: vi.fn().mockResolvedValue(undefined),
     getTurnReceiptStatus: vi.fn().mockResolvedValue(undefined),
     getHistoryRebuildStatus,
@@ -65,9 +67,9 @@ const { setConfig, getTurnReceiptStatus, getHistoryRebuildStatus, configPayload 
 
 vi.mock('../lib/ipc', async (importOriginal) => {
   const actual = await importOriginal<typeof import('../lib/ipc')>();
-  const mocked: Record<string, unknown> = { ...actual, setConfig, getTurnReceiptStatus, getHistoryRebuildStatus };
+  const mocked: Record<string, unknown> = { ...actual, discoverBackupSessions, setConfig, getTurnReceiptStatus, getHistoryRebuildStatus };
   for (const [key, value] of Object.entries(actual)) {
-    if (key === 'setConfig' || key === 'getTurnReceiptStatus' || key === 'getHistoryRebuildStatus' || typeof value !== 'function') {
+    if (key === 'discoverBackupSessions' || key === 'setConfig' || key === 'getTurnReceiptStatus' || key === 'getHistoryRebuildStatus' || typeof value !== 'function') {
       continue;
     }
     mocked[key] = key.startsWith('on')
@@ -93,6 +95,10 @@ vi.mock('../lib/stores/config', () => {
 async function saveRoots() {
   const save = await screen.findByRole('button', { name: 'Save changes' });
   await userEvent.click(save);
+}
+
+function completedBackup(result: BackupDiscovery | null) {
+  return { result: Promise.resolve(result), cancel: vi.fn() };
 }
 
 describe('SettingsView — Gemini CLI roots (issue #40)', () => {
@@ -134,8 +140,97 @@ describe('SettingsView — Gemini CLI roots (issue #40)', () => {
   });
 
   beforeEach(() => {
+    discoverBackupSessions.mockReset();
     setConfig.mockClear().mockResolvedValue(undefined);
     getTurnReceiptStatus.mockReset().mockResolvedValue(undefined);
+  });
+
+  it('reviews discovered backups and appends only selected folders on save', async () => {
+    const backupArchive = '/backup/old-user/.codex/archived_sessions';
+    const backupGemini = '/backup/old-user/.gemini/tmp';
+    const backupAntigravity = '/backup/old-user/.gemini/antigravity-cli';
+    discoverBackupSessions.mockReturnValue(completedBackup({
+      incomplete: true,
+      cancelled: false,
+      roots: [
+        { kind: 'codex_sessions', path: '/codex/sessions' },
+        { kind: 'codex_archive', path: backupArchive },
+        { kind: 'gemini_cli', path: backupGemini },
+        { kind: 'antigravity', path: backupAntigravity },
+        { kind: 'claude_code', path: '/backup/old-user/.claude/projects' },
+      ],
+    }));
+    render(SettingsView);
+    const user = userEvent.setup();
+    expect(discoverBackupSessions).not.toHaveBeenCalled();
+    await user.click(screen.getByText('Find backed-up sessions'));
+    await user.click(screen.getByRole('button', { name: 'Choose folder or drive' }));
+    expect(await screen.findByText(/Search was partial/)).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: 'In watched roots' })).toBeDisabled();
+
+    await user.click(screen.getByRole('button', { name: `Add ${backupArchive}` }));
+    await user.click(screen.getByRole('button', { name: `Add ${backupGemini}` }));
+    await user.click(screen.getByRole('button', { name: `Add ${backupAntigravity}` }));
+    expect(setConfig).not.toHaveBeenCalled();
+    await saveRoots();
+
+    expect(setConfig).toHaveBeenCalledWith(expect.objectContaining({
+      session_roots: ['/codex/sessions'],
+      archive_roots: [backupArchive],
+      session_index_path: '/codex/history.jsonl',
+      claude_session_roots: ['/claude/projects'],
+      providers: expect.objectContaining({
+        gemini_cli: expect.objectContaining({
+          live_roots: ['/home/u/.gemini/tmp', backupGemini],
+        }),
+        antigravity: expect.objectContaining({ live_roots: [backupAntigravity] }),
+      }),
+    }));
+  });
+
+  it('distinguishes canceled, empty, and failed backup searches', async () => {
+    discoverBackupSessions
+      .mockReturnValueOnce(completedBackup(null))
+      .mockReturnValueOnce(completedBackup({ roots: [], incomplete: false, cancelled: false }))
+      .mockImplementationOnce(() => ({
+        result: Promise.reject('Could not open the selected folder'),
+        cancel: vi.fn(),
+      }));
+    render(SettingsView);
+    const user = userEvent.setup();
+    await user.click(screen.getByText('Find backed-up sessions'));
+    const choose = screen.getByRole('button', { name: 'Choose folder or drive' });
+    await user.click(choose);
+    expect(screen.queryByText(/No standard session folders found/)).toBeNull();
+    await user.click(choose);
+    expect(await screen.findByText(/No standard session folders found/)).toBeInTheDocument();
+    await user.click(choose);
+    expect(await screen.findByRole('alert')).toHaveTextContent('Could not open the selected folder');
+    expect(setConfig).not.toHaveBeenCalled();
+  });
+
+  it('shows drive search progress and lets the user add folders found before stopping', async () => {
+    const path = 'D:\\Old installations\\Example\\.codex\\archived_sessions';
+    let finish!: (result: BackupDiscovery) => void;
+    const result = new Promise<BackupDiscovery>((resolve) => { finish = resolve; });
+    const cancel = vi.fn(async () => {
+      finish({ roots: [{ kind: 'codex_archive', path }], incomplete: false, cancelled: true });
+    });
+    discoverBackupSessions.mockImplementation((onProgress: (status: BackupDiscoveryProgress) => void) => {
+      onProgress({ entries_checked: 51827, roots_found: 1 });
+      return { result, cancel };
+    });
+    render(SettingsView);
+    const user = userEvent.setup();
+    await user.click(screen.getByText('Find backed-up sessions'));
+    await user.click(screen.getByRole('button', { name: 'Choose folder or drive' }));
+    expect(screen.getByText(new RegExp(`${(51827).toLocaleString()} items checked`))).toBeInTheDocument();
+    await user.click(screen.getByRole('button', { name: 'Stop search' }));
+    expect(cancel).toHaveBeenCalledOnce();
+    expect(await screen.findByText(/Search stopped/)).toBeInTheDocument();
+    await user.click(screen.getByRole('button', { name: `Add ${path}` }));
+    await saveRoots();
+    expect(setConfig).toHaveBeenCalledWith(expect.objectContaining({ archive_roots: [path] }));
   });
 
   it('shows the configured Gemini CLI root', async () => {

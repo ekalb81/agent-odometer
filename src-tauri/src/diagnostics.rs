@@ -472,13 +472,17 @@ fn pricing_health(models_used: &HashSet<String>, rates: &RateCard) -> PricingHea
     let mut used: Vec<&String> = models_used.iter().collect();
     used.sort();
 
+    let now = Utc::now();
     let mut priced = 0usize;
     let mut unpriced_used = Vec::new();
     let mut fallback_used_models = Vec::new();
     for model in used {
-        if rates.models.contains_key(model) {
+        let resolved_name = rates.resolve_alias_name(model);
+        let resolution = rates.resolve_model_pricing(model, "", &rates.models, now);
+        if resolution.basis != crate::rates::PricingBasis::Unavailable && !resolution.fallback_used
+        {
             priced += 1;
-        } else if unpriced.contains(model.as_str()) {
+        } else if unpriced.contains(model.as_str()) || unpriced.contains(resolved_name) {
             unpriced_used.push(model.clone());
         } else {
             fallback_used_models.push(model.clone());
@@ -529,6 +533,8 @@ fn default_live_roots(id: &ProviderId) -> Vec<PathBuf> {
         vec![crate::config::claude_config_dir().join("projects")]
     } else if id == &crate::provider::gemini_cli_provider_id() {
         vec![crate::config::gemini_cli_tmp_dir()]
+    } else if id == &crate::provider::antigravity_provider_id() {
+        crate::config::antigravity_roots()
     } else {
         Vec::new()
     }

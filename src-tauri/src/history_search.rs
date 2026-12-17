@@ -146,7 +146,10 @@ fn messages(
 
 impl HistoryStore {
     pub(crate) fn retained_search_info(&self, key: &str) -> Result<RetainedSearchInfo> {
-        self.exclusion_cache.lock().unwrap().verify()?;
+        self.exclusion_cache
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .verify()?;
         let reader = self.open_reader()?;
         info(&reader, key)
     }
@@ -158,7 +161,10 @@ impl HistoryStore {
         revision: Option<&str>,
         offset: usize,
     ) -> Result<RetainedSearchMessages> {
-        self.exclusion_cache.lock().unwrap().verify()?;
+        self.exclusion_cache
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .verify()?;
         // open_reader already starts one read transaction; metadata and message
         // fields must come from the same committed snapshot.
         let reader = self.open_reader()?;
@@ -175,7 +181,10 @@ impl HistoryStore {
         turn_id: &str,
         field: RetainedMessageField,
     ) -> Result<RetainedTurnMessage> {
-        self.exclusion_cache.lock().unwrap().verify()?;
+        self.exclusion_cache
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .verify()?;
         let connection = self.open_reader()?;
         let info = info(&connection, key)?;
         if identity != info.identity || revision != info.revision {

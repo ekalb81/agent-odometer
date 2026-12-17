@@ -30,7 +30,7 @@ use crate::provider::claude_code_provider_id;
 use chrono::{DateTime, Utc};
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
-use std::io::{BufRead, BufReader, Seek, SeekFrom, Write};
+use std::io::{BufReader, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
 /// Max characters retained for per-turn prompt / agent-message previews.
@@ -90,18 +90,17 @@ impl ClaudeSessionParser {
 
         loop {
             let start = self.byte_offset;
-            line.clear();
-            let n = reader.read_until(b'\n', &mut line)?;
-            if n == 0 {
-                break;
+            match crate::parser::read_bounded_line(&mut reader, &mut line)? {
+                crate::parser::BoundedLine::Eof | crate::parser::BoundedLine::Partial => break,
+                crate::parser::BoundedLine::Oversized(n) => {
+                    self.byte_offset = start + n as u64;
+                    tracing::warn!("skipping oversized line ({} bytes) at offset {}", n, start);
+                    continue;
+                }
+                crate::parser::BoundedLine::Complete(n) => {
+                    self.byte_offset = start + n as u64;
+                }
             }
-
-            // A partial trailing line has no terminating newline — leave byte_offset at its start.
-            if !line.ends_with(b"\n") {
-                break;
-            }
-
-            self.byte_offset = start + n as u64;
 
             let trimmed = match std::str::from_utf8(&line) {
                 Ok(line) => line.trim(),
@@ -295,6 +294,7 @@ impl ClaudeSessionParser {
         let record_session_id = root
             .get("sessionId")
             .and_then(Value::as_str)
+            .filter(|id| !id.is_empty())
             .map(str::to_owned);
         let file_stem = self
             .file_path
@@ -536,9 +536,6 @@ impl ClaudeSessionParser {
             .and_then(Value::as_str)
             .unwrap_or_default()
             .to_owned();
-        // Streamed content blocks repeat the same message id with identical
-        // usage — count only the first occurrence.
-        let first_occurrence = !message_id.is_empty() && self.seen_message_ids.insert(message_id);
 
         let usage = message.get("usage");
         let service_tier = usage.and_then(|u| {
@@ -608,34 +605,34 @@ impl ClaudeSessionParser {
             }
         }
 
-        if first_occurrence {
-            if let Some(delta) = usage.map(usage_to_totals) {
-                if totals_any_positive(&delta) {
-                    add_token_totals(&mut s.tokens_total, &delta);
-                    // input already folds in cache reads/writes, so this is
-                    // the context fill of the latest call.
-                    s.latest_context_tokens = Some(delta.input_tokens + delta.output_tokens);
-                    if let Some(model) = &model {
-                        let entry = s.tokens_by_model.entry(model.clone()).or_default();
-                        add_token_totals(entry, &delta);
-                    }
-                    if let Some(ts) = timestamp {
-                        if let Some(history) = &mut s.claude_worktree_history {
-                            history.record(s.tokens_history.len(), worktree);
-                        }
-                        s.tokens_history.push(TokenHistoryPoint {
-                            timestamp: ts,
-                            model: model.clone(),
-                            service_tier: service_tier.clone(),
-                            request_input_tokens: Some(delta.input_tokens),
-                            total_tokens: s.tokens_total.total_tokens,
-                            delta: delta.clone(),
-                        });
-                    }
-                    if let Some(tid) = &self.current_turn_id {
-                        if let Some(turn) = s.turns.iter_mut().find(|t| &t.turn_id == tid) {
-                            add_token_totals(&mut turn.tokens, &delta);
-                        }
+        if let (Some(ts), Some(delta)) = (timestamp, usage.map(usage_to_totals)) {
+            if totals_any_positive(&delta)
+                && !message_id.is_empty()
+                && self.seen_message_ids.insert(message_id)
+            {
+                add_token_totals(&mut s.tokens_total, &delta);
+                // input already folds in cache reads/writes, so this is
+                // the context fill of the latest call.
+                s.latest_context_tokens =
+                    Some(delta.input_tokens.saturating_add(delta.output_tokens));
+                if let Some(model) = &model {
+                    let entry = s.tokens_by_model.entry(model.clone()).or_default();
+                    add_token_totals(entry, &delta);
+                }
+                if let Some(history) = &mut s.claude_worktree_history {
+                    history.record(s.tokens_history.len(), worktree);
+                }
+                s.tokens_history.push(TokenHistoryPoint {
+                    timestamp: ts,
+                    model: model.clone(),
+                    service_tier: service_tier.clone(),
+                    request_input_tokens: Some(delta.input_tokens),
+                    total_tokens: s.tokens_total.total_tokens,
+                    delta: delta.clone(),
+                });
+                if let Some(tid) = &self.current_turn_id {
+                    if let Some(turn) = s.turns.iter_mut().rev().find(|t| &t.turn_id == tid) {
+                        add_token_totals(&mut turn.tokens, &delta);
                     }
                 }
             }

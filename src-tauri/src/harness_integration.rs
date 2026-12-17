@@ -75,10 +75,10 @@ enum JsonHookSpec {
 }
 
 impl JsonHookSpec {
-    fn gemini(executable: &Path) -> Self {
-        Self::Gemini {
-            command: shell_hook_command(executable, "gemini"),
-        }
+    fn gemini(executable: &Path) -> anyhow::Result<Self> {
+        Ok(Self::Gemini {
+            command: shell_hook_command(executable, "gemini")?,
+        })
     }
 
     fn event(&self) -> &str {
@@ -283,7 +283,7 @@ fn sync_at(
 ) -> anyhow::Result<IntegrationTransaction> {
     let codex_enabled = config.turn_receipts_enabled && config.turn_receipts_codex;
     let claude_enabled = config.turn_receipts_enabled && config.turn_receipts_claude;
-    let codex_command = codex_hook_command(executable);
+    let codex_command = codex_hook_command(executable)?;
     let mut plans = plan_codex_hook_files(codex_home, &codex_command, codex_enabled)?;
     let claude_spec = JsonHookSpec::claude(executable);
     if let Some(plan) = plan_json_hook_file(
@@ -295,7 +295,7 @@ fn sync_at(
     }
     if let Some(plan) = plan_json_hook_file(
         &gemini_config.join("settings.json"),
-        &JsonHookSpec::gemini(executable),
+        &JsonHookSpec::gemini(executable)?,
         config.turn_receipts_enabled && config.turn_receipts_gemini,
     )? {
         plans.push(plan);
@@ -353,19 +353,48 @@ pub(crate) fn apply_mcp_config(
     }])?;
     let write = &transaction.applied[0];
     let retained = if let Some(backup) = &write.backup {
-        let parent = backup
-            .parent()
-            .context("configuration backup has no parent")?;
+        use std::io::Write;
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static BACKUP_SEQ: AtomicU64 = AtomicU64::new(0);
+        #[cfg(test)]
+        let backup_dir = std::env::temp_dir().join("agent-odometer-test-mcp-backups");
+        #[cfg(not(test))]
+        let backup_dir = dirs::data_local_dir()
+            .context("local application data directory unavailable for backup")?
+            .join("agent-odometer")
+            .join("mcp-backups");
+        std::fs::create_dir_all(&backup_dir)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(&backup_dir, std::fs::Permissions::from_mode(0o700));
+        }
+        let seq = BACKUP_SEQ.fetch_add(1, Ordering::Relaxed);
         let name = format!(
-            ".odometer-mcp-backup-{}-{}.bak",
+            "odometer-mcp-backup-{}-{}-{}-{}.bak",
             chrono::Utc::now().format("%Y%m%dT%H%M%S%.3fZ"),
+            std::process::id(),
+            seq,
             backup
                 .file_name()
                 .context("configuration backup has no name")?
                 .to_string_lossy()
         );
-        let retained = parent.join(name);
-        atomic_install_new(&retained, backup)?;
+        let retained = backup_dir.join(name);
+        let contents = std::fs::read(backup)?;
+        let mut tmp = tempfile::NamedTempFile::new_in(&backup_dir)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = tmp
+                .as_file()
+                .set_permissions(std::fs::Permissions::from_mode(0o600));
+        }
+        tmp.write_all(&contents)?;
+        tmp.as_file().sync_all()?;
+        tmp.persist_noclobber(&retained)
+            .map_err(|error| error.error)?;
+        let _ = std::fs::remove_file(backup);
         transaction.applied[0].backup = Some(retained.clone());
         Some(retained)
     } else {
@@ -465,8 +494,11 @@ fn gemini_config_dir() -> PathBuf {
 
 pub fn status(config: &Config) -> TurnReceiptIntegrationStatus {
     let executable = integration_executable().unwrap_or_else(|_| PathBuf::from("agent-odometer"));
-    let codex_command = codex_hook_command(&executable);
+    let codex_command = codex_hook_command(&executable).unwrap_or_default();
     let claude_spec = JsonHookSpec::claude(&executable);
+    let gemini_spec = JsonHookSpec::gemini(&executable).unwrap_or_else(|_| JsonHookSpec::Gemini {
+        command: String::new(),
+    });
     TurnReceiptIntegrationStatus {
         enabled: config.turn_receipts_enabled,
         executable_path: executable.to_string_lossy().into_owned(),
@@ -480,7 +512,7 @@ pub fn status(config: &Config) -> TurnReceiptIntegrationStatus {
             config.turn_receipts_enabled && config.turn_receipts_gemini,
             ConfigSource::GeminiSettingsJson,
             &gemini_config_dir().join("settings.json"),
-            &JsonHookSpec::gemini(&executable),
+            &gemini_spec,
         ),
         claude_code: json_status(
             claude_code_provider_id(),
@@ -809,17 +841,47 @@ fn error_status(
     }
 }
 
-fn codex_hook_command(executable: &Path) -> String {
+fn codex_hook_command(executable: &Path) -> anyhow::Result<String> {
     shell_hook_command(executable, "codex")
 }
 
-fn shell_hook_command(executable: &Path, provider: &str) -> String {
+#[cfg(any(windows, test))]
+fn contains_unsafe_windows_hook_char(path: &str) -> bool {
+    path.chars().any(|ch| {
+        ch.is_control()
+            || matches!(
+                ch,
+                '"' | '%'
+                    | '$'
+                    | '`'
+                    | '&'
+                    | '|'
+                    | ';'
+                    | '<'
+                    | '>'
+                    | '\u{2018}'
+                    | '\u{2019}'
+                    | '\u{201A}'
+                    | '\u{201B}'
+            )
+    })
+}
+
+fn shell_hook_command(executable: &Path, provider: &str) -> anyhow::Result<String> {
     let path = executable.to_string_lossy();
     #[cfg(windows)]
-    let quoted = format!("\"{}\"", path.replace('"', ""));
+    let quoted = {
+        anyhow::ensure!(
+            !contains_unsafe_windows_hook_char(&path),
+            "Odometer executable path contains characters that cannot be safely quoted in a Windows hook command"
+        );
+        format!("\"{path}\"")
+    };
     #[cfg(not(windows))]
     let quoted = format!("'{}'", path.replace('\'', "'\\''"));
-    format!("{quoted} hook {provider} --integration-id {INTEGRATION_ID}")
+    Ok(format!(
+        "{quoted} hook {provider} --integration-id {INTEGRATION_ID}"
+    ))
 }
 
 fn plan_codex_hook_files(
@@ -2349,7 +2411,7 @@ mod tests {
             ..Config::default()
         };
         let executable = Path::new("/synthetic/Odometer App/odometer");
-        let spec = JsonHookSpec::gemini(executable);
+        let spec = JsonHookSpec::gemini(executable).unwrap();
         let transaction = sync_at(&config, executable, &codex, &claude, &gemini).unwrap();
         let installed: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
         assert!(inspect_json_value(&path, &installed, &spec)
@@ -2397,7 +2459,7 @@ mod tests {
     #[test]
     fn malformed_gemini_event_shapes_report_the_actual_event_without_rewriting() {
         let path = Path::new("settings.json");
-        let spec = JsonHookSpec::gemini(Path::new("odometer"));
+        let spec = JsonHookSpec::gemini(Path::new("odometer")).unwrap();
         for (hooks, expected) in [
             (
                 json!({"AfterAgent": {}}),
@@ -2418,7 +2480,7 @@ mod tests {
     fn gemini_disabled_controls_are_preserved_and_reported() {
         let dir = tempdir().unwrap();
         let path = dir.path().join("settings.json");
-        let spec = JsonHookSpec::gemini(Path::new("odometer"));
+        let spec = JsonHookSpec::gemini(Path::new("odometer")).unwrap();
         for controls in [
             json!({"enabled": false}),
             json!({"disabled": [INTEGRATION_ID]}),
@@ -2449,7 +2511,7 @@ mod tests {
         let dir = tempdir().unwrap();
         let path = dir.path().join("settings.json");
         let original = br#"{"theme":"mine","hooks":{"Stop":[{"hooks":[{"type":"command","command":"keep-stop"}]}],"AfterAgent":[{"hooks":[{"type":"command","command":"keep-after"}]}]}}"#;
-        let spec = JsonHookSpec::gemini(Path::new("/synthetic/Odometer App/odometer"));
+        let spec = JsonHookSpec::gemini(Path::new("/synthetic/Odometer App/odometer")).unwrap();
         let plan = plan_json_hook_bytes(&path, Some(original.to_vec()), &spec, true)
             .unwrap()
             .unwrap();

@@ -9,6 +9,7 @@ use std::sync::{Arc, LazyLock};
 const CODEX_PROVIDER_ID: &str = "codex";
 const CLAUDE_CODE_PROVIDER_ID: &str = "claude_code";
 const GEMINI_CLI_PROVIDER_ID: &str = "gemini_cli";
+const ANTIGRAVITY_PROVIDER_ID: &str = "antigravity";
 
 /// Stable, provider-owned identifier. This intentionally remains separate
 /// from `Harness` while persisted sessions and the frontend still use that
@@ -91,6 +92,10 @@ pub fn claude_code_provider_id() -> ProviderId {
 
 pub fn gemini_cli_provider_id() -> ProviderId {
     ProviderId::new(GEMINI_CLI_PROVIDER_ID).expect("built-in provider id is valid")
+}
+
+pub fn antigravity_provider_id() -> ProviderId {
+    ProviderId::new(ANTIGRAVITY_PROVIDER_ID).expect("built-in provider id is valid")
 }
 
 /// Capability flags that let generic UI/pricing surfaces branch on what a
@@ -340,10 +345,20 @@ pub trait ProviderAdapter: Send + Sync {
     /// implementation must not require the file to exist or read its content.
     fn accepts_path(&self, path: &Path) -> bool;
 
+    /// A companion-file change can require re-reading the canonical transcript.
+    fn transcript_for_companion(&self, _path: &Path) -> Option<PathBuf> {
+        None
+    }
+
     /// The scan cache is path-addressed for compatibility. Guard every hit
     /// against current ownership so config changes cannot serve a session
     /// parsed by the previous provider or live/archive classification.
     fn accepts_cached_session(&self, session: &Session, kind: ProviderSourceKind) -> bool;
+
+    /// The scan cache only tracks the transcript's stamp.
+    fn uses_scan_cache(&self) -> bool {
+        true
+    }
 
     fn parse_file(&self, path: &Path, kind: ProviderSourceKind) -> anyhow::Result<Option<Session>>;
 
@@ -357,6 +372,24 @@ pub trait ProviderAdapter: Send + Sync {
 struct CodexAdapter;
 struct ClaudeCodeAdapter;
 struct GeminiCliAdapter;
+struct AntigravityAdapter;
+
+static ANTIGRAVITY_DESCRIPTOR: LazyLock<ProviderDescriptor> =
+    LazyLock::new(|| ProviderDescriptor {
+        id: antigravity_provider_id(),
+        display_name: "Antigravity",
+        capabilities: ProviderCapabilities {
+            archived_sources: false,
+            session_index: false,
+            currency: "USD",
+            deep_link: false,
+            quota_source: false,
+            mcp_dimension: false,
+            shell_dimension: false,
+            language_dimension: false,
+            context_dimension: true,
+        },
+    });
 
 static CODEX_DESCRIPTOR: LazyLock<ProviderDescriptor> = LazyLock::new(|| ProviderDescriptor {
     id: codex_provider_id(),
@@ -441,7 +474,7 @@ impl ProviderAdapter for CodexAdapter {
     }
 
     fn accepts_path(&self, path: &Path) -> bool {
-        is_jsonl(path)
+        is_jsonl(path) || crate::parser::is_zst_jsonl_path(path)
     }
 
     fn accepts_cached_session(&self, session: &Session, kind: ProviderSourceKind) -> bool {
@@ -470,7 +503,7 @@ impl ProviderAdapter for ClaudeCodeAdapter {
     }
 
     fn accepts_path(&self, path: &Path) -> bool {
-        is_jsonl(path)
+        is_jsonl(path) || crate::parser::is_zst_jsonl_path(path)
     }
 
     fn accepts_cached_session(&self, session: &Session, kind: ProviderSourceKind) -> bool {
@@ -524,6 +557,44 @@ impl ProviderAdapter for GeminiCliAdapter {
     }
 }
 
+impl ProviderAdapter for AntigravityAdapter {
+    fn descriptor(&self) -> &'static ProviderDescriptor {
+        &ANTIGRAVITY_DESCRIPTOR
+    }
+
+    fn accepts_path(&self, path: &Path) -> bool {
+        crate::antigravity_parser::conversation(path).is_some()
+    }
+
+    fn transcript_for_companion(&self, path: &Path) -> Option<PathBuf> {
+        crate::antigravity_parser::transcript_for_database(path)
+    }
+
+    fn accepts_cached_session(&self, _session: &Session, _kind: ProviderSourceKind) -> bool {
+        false
+    }
+
+    fn uses_scan_cache(&self) -> bool {
+        false
+    }
+
+    fn parse_file(&self, path: &Path, kind: ProviderSourceKind) -> anyhow::Result<Option<Session>> {
+        ensure_live_only(self.descriptor(), kind)?;
+        crate::antigravity_parser::parse_file(path)
+    }
+
+    fn incremental_parser(
+        &self,
+        path: PathBuf,
+        kind: ProviderSourceKind,
+    ) -> anyhow::Result<Box<dyn IncrementalProviderParser>> {
+        ensure_live_only(self.descriptor(), kind)?;
+        Ok(Box::new(crate::antigravity_parser::AntigravityParser::new(
+            path,
+        )))
+    }
+}
+
 fn ensure_live_only(
     descriptor: &ProviderDescriptor,
     kind: ProviderSourceKind,
@@ -540,8 +611,13 @@ fn ensure_live_only(
 static CODEX_ADAPTER: CodexAdapter = CodexAdapter;
 static CLAUDE_CODE_ADAPTER: ClaudeCodeAdapter = ClaudeCodeAdapter;
 static GEMINI_CLI_ADAPTER: GeminiCliAdapter = GeminiCliAdapter;
-static BUILTIN_ADAPTERS: [&'static dyn ProviderAdapter; 3] =
-    [&CODEX_ADAPTER, &CLAUDE_CODE_ADAPTER, &GEMINI_CLI_ADAPTER];
+static ANTIGRAVITY_ADAPTER: AntigravityAdapter = AntigravityAdapter;
+static BUILTIN_ADAPTERS: [&'static dyn ProviderAdapter; 4] = [
+    &CODEX_ADAPTER,
+    &CLAUDE_CODE_ADAPTER,
+    &GEMINI_CLI_ADAPTER,
+    &ANTIGRAVITY_ADAPTER,
+];
 
 #[derive(Debug, Clone, Copy, Default)]
 pub struct ProviderRegistry;
@@ -570,7 +646,7 @@ fn same_owner(left: &ProviderSource, right: &ProviderSource) -> bool {
     left.provider_id == right.provider_id && left.kind == right.kind
 }
 
-fn roots_overlap(left: &Path, right: &Path) -> bool {
+pub(crate) fn roots_overlap(left: &Path, right: &Path) -> bool {
     let left = strip_verbatim_prefix(left);
     let right = strip_verbatim_prefix(right);
     lexical_path_starts_with(&left, &right) || lexical_path_starts_with(&right, &left)

@@ -2,9 +2,17 @@
 
 These instructions apply to the entire repository.
 
+## Repowise
+
+Project-local Codex MCP configuration lives in `.codex/config.toml`. Repowise's index and credentials live in the ignored `.repowise/` directory. The embedding model is `voyage-code-4` (1024 dimensions), using Repowise's `openai` adapter with `OPENAI_BASE_URL=https://ai.mongodb.com/v1` and `REPOWISE_EMBEDDING_DECLARED_DIMS=1024`. The credential is saved locally as `OPENAI_API_KEY`; never print or commit it.
+
+Use Repowise's `get_overview`, `get_context`, and `search_codebase` to supplement the existing codebase-memory workflow. Documentation is rendered from structure; `get_answer` is disabled because no documentation LLM was selected. The local post-commit hook runs `repowise update`; run `repowise reindex` to rebuild embeddings and `repowise doctor` to verify the setup.
+
+For CLI searches, use `uv run --no-project --env-file .repowise/.env repowise search "query"` so Repowise 0.55.0 receives the saved embedding model, endpoint, and dimensions as well as the credential. The MCP server, `update`, and `reindex` load this file themselves.
+
 ## Project purpose
 
-Odometer is a local Tauri companion to agent CLI harnesses: the ChatGPT desktop app's Codex experience and Claude Code. It reads each harness's session JSONL files and presents searchable task, turn, token, subagent, and estimated cost data in per-harness tabs. Rust owns filesystem access, parsing, persistence, pricing, and Tauri IPC; Svelte owns filtering, presentation, and aggregation of already-priced values.
+Odometer is a local Tauri companion to agent CLI harnesses: Codex (ChatGPT desktop app and CLI), Claude Code, Gemini CLI, and Google Antigravity (CLI and desktop). It reads each harness's session files (including Zstandard-compressed `.jsonl.zst` Codex rollouts) and presents searchable task, turn, token, subagent, and estimated cost data in per-harness tabs. Rust owns filesystem access, parsing, persistence, pricing, and Tauri IPC; Svelte owns filtering, presentation, and aggregation of already-priced values.
 
 Start with [README.md](README.md) for commands and [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for the data flow, contracts, invariants, and known limitations.
 
@@ -12,8 +20,15 @@ Start with [README.md](README.md) for commands and [docs/ARCHITECTURE.md](docs/A
 
 - Run `git status --short` and preserve unrelated work. Do not normalize or rewrite existing files as a side effect.
 - Treat `src-tauri/gen/schemas/` as generated. Do not hand-edit it; commit generated changes only when an intentional Tauri capability/configuration change requires them.
-- Both lockfiles are authoritative and should stay committed. Use `npm ci` and Cargo's `--locked` flag for reproducible validation.
+- All three lockfiles (`package-lock.json`, `extensions/vscode/package-lock.json`, and `src-tauri/Cargo.lock`) are authoritative and should stay committed. Use `npm ci` and Cargo's `--locked` flag for reproducible validation.
 - Never commit real Codex sessions, prompts, local paths, credentials, or platform config. Parser fixtures must be synthetic or thoroughly redacted.
+
+## Generated file cleanup
+
+- When disk use grows large, inspect the affected checkout or worktree before cleaning it: check `git status --short`, the largest directories, and whether Cargo, rustc, Tauri, or the app is using build output there. Keep unrelated and uncommitted files intact.
+- Cargo artifacts under `src-tauri/target` are disposable. Run `cargo clean --dry-run --profile dev --manifest-path src-tauri/Cargo.toml --locked` from that checkout to confirm the scope, then run the same command without `--dry-run` when the build is idle. This can be done automatically without asking again. It will require a fresh Rust build later.
+- If a separate, idle worktree has a `src-tauri/target` containing only Cargo output, a full `cargo clean --dry-run --manifest-path src-tauri/Cargo.toml --locked` followed by the same command without `--dry-run` is also safe. Keep the worktree and its branch unless their removal is specifically requested.
+- Never delete an entire `target` directory with a filesystem command: it may also contain source checkouts or other non-Cargo files. Do not treat ignored paths such as `output/`, logs, sessions, caches, or unknown files as disposable merely because Git ignores them. Verify the remaining contents and recovered space after cleanup.
 
 ## Architecture boundaries
 
@@ -58,7 +73,7 @@ Parser and credit changes are high risk. Preserve these behaviors and add focuse
 - Preserve explicit `task_started.started_at`, `task_complete.completed_at`, `turn_aborted`, and `thread_rolled_back` semantics. Rollback changes turn state but does not erase already-consumed token usage.
 - `total_token_usage` is cumulative; `last_token_usage` is the per-call delta. Per-model buckets must reconcile to the latest cumulative total, including resumes and model switches.
 - The `apply_line` fast path may skip full JSON parsing only for structurally unambiguous `response_item`/`compacted` lines, and must still advance `last_event_at` from their timestamps. When in doubt it must fall through to the full parse.
-- The scan cache (`scan_cache.rs`) is an optimization, never a source of truth: it must miss on a size/mtime mismatch, parser-version mismatch, or read error. It is versioned by `PARSE_VERSION`. Bump it when serialized `Session` shape or cached parser output semantics change, even if the wire shape stays the same. App version bumps alone preserve warm caches.
+- The scan cache (`scan_cache.rs`) is an optimization, never a source of truth: it must miss on a size/mtime mismatch, parser-version mismatch, or read error. It is versioned by `PARSE_VERSION` (in `scan_cache.rs`, guarded by its schema-shape unit test), not `CARGO_PKG_VERSION`. Bump it when serialized `Session` shape or cached parser output semantics change, even if the wire shape stays the same. App version bumps alone preserve warm caches.
 - Cached input and cache-creation input are two disjoint subsets of input, and reasoning output is a subset of output. Never add any subset twice when computing credits, and never price one subset at another subset's rate.
 - All-time summaries use cumulative totals. Date-scoped summaries use event deltas inside inclusive UTC bounds. Session date filtering uses interval overlap.
 - Adding a token or tool dimension means changing the ledger **twice**. `range_totals_multi` serves whole-hour buckets from `rollup_*` tables and only the partial edge buckets from raw `durable_*_events`. A new field added to the fact table but not to the matching rollup table returns the correct value for the edges and zero for every whole hour — a partial, silent under-count that still looks like a plausible number. Extend the fact table, the rollup table, the migration backfill, and both the rollup write and read paths together. Prove it with a golden ledger-vs-in-memory test whose fixture has non-zero values for the new dimension in at least two hour buckets, and whose window starts and ends inside buckets so one call exercises both the rollup and edge paths. Confirm the test fails before the rollup half of the change.
@@ -83,7 +98,10 @@ These six commands are necessary but **not sufficient** — run them before hand
 
 ```powershell
 npm run check
-npm test
+npm run test:coverage
+npm run check:updater-manifest
+node --test packages/terminal-monitor/monitor.test.mjs
+node --test extensions/vscode/test/client.test.cjs extensions/vscode/test/dashboard.test.cjs extensions/vscode/test/extension.test.cjs
 npm run build
 cargo fmt --manifest-path src-tauri/Cargo.toml --check
 cargo clippy --manifest-path src-tauri/Cargo.toml --all-targets --locked -- -D warnings

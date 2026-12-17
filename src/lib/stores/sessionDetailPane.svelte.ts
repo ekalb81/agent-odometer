@@ -2,7 +2,11 @@ const STORAGE_KEY = 'sessionDetailPaneOpen.v1';
 const WIDTH_KEY = 'sessionDetailPaneWidth.v1';
 
 function loadPreference(): boolean {
-  return localStorage.getItem(STORAGE_KEY) === 'true';
+  try {
+    return localStorage.getItem(STORAGE_KEY) === 'true';
+  } catch {
+    return false;
+  }
 }
 
 /**
@@ -19,18 +23,19 @@ function loadPreference(): boolean {
  */
 function createSessionDetailPaneStore() {
   let open = $state(loadPreference());
-  const savedWidth = Number(localStorage.getItem(WIDTH_KEY));
+  let savedWidth = Number.NaN;
+  try { savedWidth = Number(localStorage.getItem(WIDTH_KEY)); } catch { /* ignore storage errors */ }
   let width = $state(Number.isFinite(savedWidth) && savedWidth >= 410 ? Math.min(800, savedWidth) : 560);
 
   function setWidth(next: number) {
     if (!Number.isFinite(next)) return;
     width = Math.round(Math.max(410, Math.min(800, next)));
-    localStorage.setItem(WIDTH_KEY, String(width));
+    try { localStorage.setItem(WIDTH_KEY, String(width)); } catch { /* ignore storage errors */ }
   }
 
   function setOpen(next: boolean) {
     open = next;
-    localStorage.setItem(STORAGE_KEY, String(open));
+    try { localStorage.setItem(STORAGE_KEY, String(open)); } catch { /* ignore storage errors */ }
   }
 
   function toggle() {

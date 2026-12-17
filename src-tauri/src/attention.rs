@@ -399,6 +399,7 @@ impl AttentionService {
                         "codex" => "Codex",
                         "claude_code" => "Claude Code",
                         "gemini_cli" => "Gemini CLI",
+                        "antigravity" => "Antigravity",
                         _ => "Other provider",
                     },
                     category: signal.category,

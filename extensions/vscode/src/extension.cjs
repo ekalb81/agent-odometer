@@ -41,7 +41,7 @@ function createExtension(vscode, context, runner) {
     // A cheap UI clock keeps snapshot age honest even when automatic queries are off.
     let elapsed = 0;
     timer = setInterval(() => {
-      update();
+      if (data.state.snapshot !== null) update();
       if (!view.visible) { elapsed = 0; return; }
       elapsed += 15;
       if (Number.isInteger(seconds) && seconds > 0 && seconds <= 3600 && elapsed >= Math.max(30, seconds)) { elapsed = 0; void refresh(); }

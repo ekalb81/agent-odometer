@@ -94,7 +94,7 @@
       if (valid()) refresh += 1;
     } catch {
       if (valid()) error = 'Finding changed or suppression could not be saved. Refresh before trying again.';
-    } finally { if (valid()) saving = false; }
+    } finally { saving = false; }
   }
   async function previewAction(finding: WorkflowFinding): Promise<void> {
     if (!report || !finding.lifecycle || saving) return;

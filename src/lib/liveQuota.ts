@@ -1,5 +1,5 @@
 import { invoke } from '@tauri-apps/api/core';
-import { listen } from '@tauri-apps/api/event';
+import { getLiveQuotaStatus, onLiveQuotaUpdated } from './ipc';
 import type { QuotaSnapshot } from './types';
 
 export interface DiscoveredQuotaAccount { account_id: string; plan_type: string | null }
@@ -16,8 +16,7 @@ export interface LiveQuotaStatus {
   busy: boolean;
   configuration_error: string | null;
 }
-export const onLiveQuotaUpdated = (callback: () => void) => listen('live-quota-updated', callback);
-export const getLiveQuotaStatus = () => invoke<LiveQuotaStatus>('get_live_quota_status');
+export { getLiveQuotaStatus, onLiveQuotaUpdated };
 export const identifyQuotaAccount = () => invoke<DiscoveredQuotaAccount>('identify_quota_account');
 export const approveQuotaAccount = (accountId: string, label: string) => invoke<void>('approve_quota_account', { accountId, label });
 export const changeQuotaAccount = (accountId: string, enabled: boolean, revoke = false) => invoke<void>('change_quota_account', { accountId, enabled, revoke });

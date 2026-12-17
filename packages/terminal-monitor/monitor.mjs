@@ -1,5 +1,6 @@
 #!/usr/bin/env node
 import { spawn } from 'node:child_process';
+import { realpathSync } from 'node:fs';
 import { emitKeypressEvents } from 'node:readline';
 import { cpus, freemem, totalmem } from 'node:os';
 import { pathToFileURL } from 'node:url';
@@ -107,7 +108,13 @@ export function render(state, columns = 80, rows = 24, now = Date.now()) {
   if (!data) lines.push(state.pending ? 'Waiting for bounded local report...' : 'No usable report; r retries. No zero is inferred.');
   else if (state.tab === 0) {
     lines.push(`CLI day window: ${count(data.tokens?.total_tokens)} tokens`, `Exact CLI UTC bounds: ${clean(data.from)} to ${clean(data.to)}`, `Pricing: ${clean(data.cost_surface)}; ${data.pricing_complete === true ? 'complete' : 'partial/unavailable'}`);
-    for (const provider of data.providers) lines.push(`${clean(provider.harness)}: ${count(provider.tokens?.total_tokens)} tokens | ${amount(provider.pricing?.plan?.total)} ${clean(provider.currency)}${provider.pricing_complete === true ? '' : ' (partial/unpriced)'}`);
+    for (const provider of data.providers) {
+      const current = provider.pricing?.current;
+      const priceText = current
+        ? `purchased ${amount(current.purchased_credits?.total)} credits | allowance ${amount(current.included_allowance?.total)} credits | api ${amount(current.api_estimate?.total)} USD`
+        : `${amount(provider.pricing?.plan?.total)} ${clean(provider.currency)}`;
+      lines.push(`${clean(provider.harness)}: ${count(provider.tokens?.total_tokens)} tokens | ${priceText}${provider.pricing_complete === true ? '' : ' (partial/unpriced)'}`);
+    }
     lines.push('Accounting comes from Rust; source scan/activity freshness is unknown.');
   } else if (state.tab === 1) {
     lines.push(`Cumulative rows ordered by tokens; ${data.truncated_to === null ? 'complete listing' : `limited to ${clean(data.truncated_to)}`}`, 'Execution: UNKNOWN; CLI rows have no running/completion signal.', 'Activity observation age: unavailable; fetch time is not activity.');
@@ -188,7 +195,7 @@ export async function run(config, input = process.stdin, output = process.stdout
   let resolveExit; const exited = new Promise(resolve => { resolveExit = resolve; });
   const finish = async () => {
     if (closed) return; closed = true; generation++; clearTimeout(refreshTimer); clearInterval(hostTimer); clearInterval(clockTimer); active?.abort();
-    input.off('keypress', key); input.off('end', finish); output.off('resize', draw); process.off('SIGINT', finish); process.off('SIGTERM', finish);
+    input.off('keypress', key); input.off('end', finish); output.off('resize', draw); process.off('SIGINT', finish); process.off('SIGTERM', finish); process.off('SIGHUP', finish);
     if (terminalStarted) {
       try { input.setRawMode(false); } catch { failed = true; }
       input.pause();
@@ -215,12 +222,12 @@ export async function run(config, input = process.stdin, output = process.stdout
       output.write(onceOutput(state, output.columns ?? 100, output.rows ?? 30));
       return failures.length ? 2 : 0;
     }
-    emitKeypressEvents(input); terminalStarted = true; input.setRawMode(true); input.resume(); input.on('keypress', key); input.on('end', finish); output.on('resize', draw); process.on('SIGINT', finish); process.on('SIGTERM', finish);
+    emitKeypressEvents(input); input.setRawMode(true); terminalStarted = true; input.resume(); input.on('keypress', key); input.on('end', finish); output.on('resize', draw); process.on('SIGINT', finish); process.on('SIGTERM', finish); process.on('SIGHUP', finish);
     output.write('\x1b[?1049h\x1b[?25l'); if (config.host) toggleHost(); if (!closed) clockTimer = setInterval(draw, 1000); draw(); startRefresh(); await exited;
     return failed ? 2 : 0;
   } finally { await finish(); }
 }
-if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
+if (process.argv[1] && import.meta.url === pathToFileURL(realpathSync(process.argv[1])).href) {
   try { const config = options(process.argv.slice(2)); if (config.help) process.stdout.write(HELP); else process.exitCode = (await run(config)) ?? 0; }
   catch (error) { process.stderr.write(`Odometer monitor: ${clean(error.message)}\n`); process.exitCode = 2; }
 }

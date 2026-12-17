@@ -360,6 +360,11 @@ fn intervals_overlap(
     first_to.is_none_or(|end| second_from < end) && second_to.is_none_or(|end| first_from < end)
 }
 
+pub(crate) fn is_https_url(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    tauri::Url::parse(trimmed).is_ok_and(|url| url.scheme() == "https" && url.host_str().is_some())
+}
+
 fn validate_rule_scope(
     model: &str,
     from: DateTime<Utc>,
@@ -372,6 +377,9 @@ fn validate_rule_scope(
     }
     if provenance.evidence.trim().is_empty() || provenance.source_url.trim().is_empty() {
         anyhow::bail!("pricing catalog rules require evidence and a source URL");
+    }
+    if !is_https_url(&provenance.source_url) {
+        anyhow::bail!("pricing catalog source URLs must use https://");
     }
     if to.is_some_and(|end| end <= from) {
         anyhow::bail!("pricing catalog interval end must be after its start");
@@ -453,7 +461,7 @@ fn resolve_alias<'a>(model: &'a str, aliases: &'a HashMap<String, String>) -> (&
             break;
         };
         if !seen.insert(current) {
-            break; // Cycle: `current` was already visited this resolution.
+            return (model, false); // Cycle detected: do not pretend alias resolved.
         }
         current = next.as_str();
         hopped = true;
@@ -901,6 +909,14 @@ impl RateCard {
         if self.refresh.max_cache_age_secs <= 0 {
             anyhow::bail!("Rate cache age must be positive");
         }
+        if !self.source_url.trim().is_empty() && !is_https_url(&self.source_url) {
+            anyhow::bail!("Rate card source_url must use https://");
+        }
+        for provenance in self.rate_provenance.values() {
+            if !provenance.source_url.trim().is_empty() && !is_https_url(&provenance.source_url) {
+                anyhow::bail!("Rate provenance source_url must use https://");
+            }
+        }
         if let Some(conversion) = &self.display_currency {
             conversion.validate()?;
         }
@@ -989,6 +1005,15 @@ impl RateCard {
     /// `RateRefreshState::freshness` reports the card itself is stale as of
     /// `now` — staleness is a property of the whole card's last refresh, not
     /// of any one model.
+    pub fn resolve_alias_name<'a>(&'a self, model: &'a str) -> &'a str {
+        let (resolved, hopped) = resolve_alias(model, &self.model_aliases);
+        if hopped {
+            resolved
+        } else {
+            model
+        }
+    }
+
     pub fn resolve_model_pricing(
         &self,
         model: &str,
@@ -1059,12 +1084,28 @@ impl RateCard {
             }
         }
         let (resolved, hopped) = resolve_alias(model, &self.model_aliases);
-        if hopped && table.contains_key(resolved) {
-            return PricedModelResolution {
-                fallback_used: false,
-                resolved_model: resolved.to_owned(),
-                basis: basis(resolved, PricingBasis::Aliased),
-            };
+        if hopped {
+            if self.free_local_models.iter().any(|m| m == resolved) {
+                return PricedModelResolution {
+                    fallback_used: false,
+                    resolved_model: resolved.to_owned(),
+                    basis: PricingBasis::FreeLocal,
+                };
+            }
+            if self.unpriced_models.iter().any(|m| m == resolved) {
+                return PricedModelResolution {
+                    fallback_used: false,
+                    resolved_model: resolved.to_owned(),
+                    basis: PricingBasis::Unavailable,
+                };
+            }
+            if table.contains_key(resolved) {
+                return PricedModelResolution {
+                    fallback_used: false,
+                    resolved_model: resolved.to_owned(),
+                    basis: basis(resolved, PricingBasis::Aliased),
+                };
+            }
         }
         let fallback_model = self
             .fallback_models
@@ -1127,6 +1168,7 @@ fn merge_older_override(mut disk: RateCard, bundled: RateCard) -> RateCard {
         13 => serde_json::from_str(include_str!("../rate-history/v13.json")).ok(),
         14 => serde_json::from_str(include_str!("../rate-history/v14.json")).ok(),
         15 => serde_json::from_str(include_str!("../rate-history/v15.json")).ok(),
+        16 => serde_json::from_str(include_str!("../rate-history/v16.json")).ok(),
         _ => None,
     };
     merge_default_entries(
@@ -1306,8 +1348,10 @@ fn merge_older_override(mut disk: RateCard, bundled: RateCard) -> RateCard {
     }
     // A published expiry cannot become perpetual through a saved flat row.
     for (model, end) in bundled.flat_rate_expires_at {
-        if !disk.upgrade_review.contains(&format!("models/{model}")) {
-            disk.flat_rate_expires_at.entry(model).or_insert(end);
+        if !disk.upgrade_review.contains(&format!("models/{model}"))
+            && !disk.upgrade_review.contains(&format!("api_models/{model}"))
+        {
+            disk.flat_rate_expires_at.insert(model, end);
         }
     }
     disk.upgrade_review.sort();
@@ -1539,7 +1583,7 @@ mod tests {
     #[test]
     fn v13_upgrade_adds_haiku_and_sol_fast_rules_without_losing_custom_rates() {
         let bundled = RateCard::load_bundled().unwrap();
-        assert_eq!(bundled.version, 16);
+        assert_eq!(bundled.version, 17);
         let mut saved: RateCard =
             serde_json::from_str(include_str!("../rate-history/v13.json")).unwrap();
         saved.models.get_mut("gpt-5.6-sol").unwrap().input = 77.0;
@@ -1551,7 +1595,7 @@ mod tests {
         let custom_modifier = saved.pricing_catalog.conditional_modifiers[0].clone();
         let merged = merge_older_override(saved, bundled);
         merged.validate().unwrap();
-        assert_eq!(merged.version, 16);
+        assert_eq!(merged.version, 17);
         assert_eq!(merged.models["gpt-5.6-sol"].input, 77.0);
         assert_eq!(merged.api_models["gpt-5.6-sol"].input, 9.0);
         assert_eq!(merged.models["my-model"], rate(3.0));
@@ -1642,7 +1686,7 @@ mod tests {
         let bundled = RateCard::load_bundled().unwrap();
         let merged = merge_older_override(saved.clone(), bundled.clone());
         merged.validate().unwrap();
-        assert_eq!(merged.version, 16);
+        assert_eq!(merged.version, 17);
         assert_eq!(merged.models["claude-sonnet-5-5"].cached_input, 0.1);
         assert_eq!(merged.models["gpt-6.2-sol"].output, 250.0);
         assert_eq!(merged.models["claude-fable-5-2"].output, 40.0);
@@ -1680,7 +1724,7 @@ mod tests {
         let bundled = RateCard::load_bundled().unwrap();
         let merged = merge_older_override(saved, bundled);
         merged.validate().unwrap();
-        assert_eq!(merged.version, 16);
+        assert_eq!(merged.version, 17);
         assert_eq!(
             merged.models["claude-sonnet-5-5"].cache_creation_1h_rate(),
             4.0
@@ -2396,6 +2440,43 @@ mod tests {
     }
 
     #[test]
+    fn v16_upgrade_adds_antigravity_and_gemini_4_without_losing_custom_rates() {
+        let bundled = RateCard::load_bundled().unwrap();
+        assert_eq!(bundled.version, 17);
+        let mut saved: RateCard =
+            serde_json::from_str(include_str!("../rate-history/v16.json")).unwrap();
+        saved.models.insert("custom-local".into(), rate(99.0));
+        let merged = merge_older_override(saved, bundled);
+        merged.validate().unwrap();
+        assert_eq!(merged.version, 17);
+        assert_eq!(
+            merged.currencies.get("antigravity").map(String::as_str),
+            Some("USD")
+        );
+        assert_eq!(
+            merged
+                .fallback_models
+                .get("antigravity")
+                .map(String::as_str),
+            Some("gemini-4-hydrogen")
+        );
+        assert!(merged
+            .unpriced_models
+            .iter()
+            .any(|m| m == "Unreported model"));
+        assert!(merged.models.contains_key("gemini-4-neon"));
+        assert!(merged.models.contains_key("gemini-4-hydrogen"));
+        assert_eq!(
+            merged
+                .model_aliases
+                .get("gemini-4-neon-high")
+                .map(String::as_str),
+            Some("gemini-4-neon")
+        );
+        assert_eq!(merged.models["custom-local"], rate(99.0));
+    }
+
+    #[test]
     fn version_ten_override_gains_new_releases_without_losing_custom_prices() {
         let bundled = RateCard::load_bundled().unwrap();
         let mut disk = bundled.clone();
@@ -2408,7 +2489,7 @@ mod tests {
         disk.model_aliases.remove("claude-opus-4-5");
         disk.models.get_mut("gpt-5.5").unwrap().input = 123.0;
         let merged = merge_older_override(disk, bundled);
-        assert_eq!(merged.version, 16);
+        assert_eq!(merged.version, 17);
         assert_eq!(merged.models["gpt-6-astra"].input, 250.0);
         assert_eq!(merged.api_models["gpt-6-astra"].input, 10.0);
         assert_eq!(merged.models["claude-fable-5-1"].cached_input, 0.25);
@@ -2901,8 +2982,8 @@ mod tests {
         // The real assertion is that this returns at all: a naive
         // implementation without cycle detection would loop forever.
         let (resolved, hopped) = resolve_alias("a", &aliases);
-        assert!(hopped);
-        assert!(["a", "b"].contains(&resolved));
+        assert!(!hopped);
+        assert_eq!(resolved, "a");
     }
 
     #[test]
@@ -2910,7 +2991,7 @@ mod tests {
         let aliases = HashMap::from([("a".to_string(), "a".to_string())]);
         let (resolved, hopped) = resolve_alias("a", &aliases);
         assert_eq!(resolved, "a");
-        assert!(hopped);
+        assert!(!hopped);
     }
 
     #[test]

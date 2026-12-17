@@ -1,5 +1,6 @@
 use serde::Deserialize;
 use std::collections::HashMap;
+use std::io::Read;
 use std::path::Path;
 
 #[derive(Deserialize)]
@@ -13,14 +14,20 @@ struct IndexEntry {
 /// malformed lines are logged and skipped.
 pub fn read(path: &Path) -> HashMap<String, String> {
     let mut out = HashMap::new();
-    let raw = match std::fs::read_to_string(path) {
-        Ok(s) => s,
+    const MAX_INDEX_BYTES: u64 = 32 * 1024 * 1024;
+    let file = match std::fs::File::open(path) {
+        Ok(f) => f,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return out,
         Err(e) => {
             tracing::warn!("could not read session index {:?}: {}", path, e);
             return out;
         }
     };
+    let mut raw = String::new();
+    if let Err(e) = file.take(MAX_INDEX_BYTES).read_to_string(&mut raw) {
+        tracing::warn!("could not read session index {:?}: {}", path, e);
+        return out;
+    }
     for (i, line) in raw.lines().enumerate() {
         let line = line.trim();
         if line.is_empty() {
@@ -53,8 +60,15 @@ pub fn apply(
     sessions: &dashmap::DashMap<String, std::sync::Arc<crate::model::ResidentSession>>,
     names: &HashMap<String, String>,
 ) -> Vec<String> {
+    if names.is_empty() {
+        return Vec::new();
+    }
+    let codex = crate::provider::codex_provider_id();
     let mut updated = Vec::new();
     for mut entry in sessions.iter_mut() {
+        if entry.value().summary.harness != codex {
+            continue;
+        }
         let Some(name) = names.get(&entry.value().summary.id) else {
             continue;
         };

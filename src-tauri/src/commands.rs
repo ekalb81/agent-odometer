@@ -38,13 +38,22 @@ pub async fn get_integration_status(
     .map_err(|_| "integration_status_unavailable".to_owned())?
 }
 
+fn require_main_window(window: &tauri::WebviewWindow) -> Result<(), String> {
+    if window.label() != "main" {
+        return Err("This action is only available from the main Odometer window.".into());
+    }
+    Ok(())
+}
+
 #[tauri::command]
 pub async fn preview_integration_change(
+    window: tauri::WebviewWindow,
     client: crate::mcp_integration::Client,
     scope: crate::mcp_integration::Scope,
     action: crate::mcp_integration::Change,
     project: Option<String>,
 ) -> Result<crate::mcp_integration::Preview, String> {
+    require_main_window(&window)?;
     tauri::async_runtime::spawn_blocking(move || {
         crate::mcp_integration::preview(client, scope, action, project.as_deref().map(Path::new))
             .map_err(|error| error.to_string())
@@ -55,8 +64,10 @@ pub async fn preview_integration_change(
 
 #[tauri::command]
 pub async fn apply_integration_change(
+    window: tauri::WebviewWindow,
     id: String,
 ) -> Result<crate::mcp_integration::ApplyResult, String> {
+    require_main_window(&window)?;
     tauri::async_runtime::spawn_blocking(move || {
         crate::mcp_integration::apply(&id).map_err(|error| error.to_string())
     })
@@ -81,11 +92,13 @@ pub async fn test_integration_client(
 #[tauri::command]
 pub fn open_integration_configuration(
     app: AppHandle,
+    window: tauri::WebviewWindow,
     client: crate::mcp_integration::Client,
     scope: crate::mcp_integration::Scope,
     project: Option<String>,
 ) -> Result<(), String> {
     use tauri_plugin_opener::OpenerExt;
+    require_main_window(&window)?;
     let path =
         crate::mcp_integration::config_path(client, scope, project.as_deref().map(Path::new))
             .map_err(|error| error.to_string())?;
@@ -95,8 +108,10 @@ pub fn open_integration_configuration(
     if !directory.is_dir() {
         return Err("The configuration directory does not exist yet. Preview setup first.".into());
     }
+    let canonical = std::fs::canonicalize(directory)
+        .map_err(|_| "Configuration location unavailable".to_owned())?;
     app.opener()
-        .open_path(directory.to_string_lossy(), None::<String>)
+        .open_path(canonical.to_string_lossy(), None::<String>)
         .map_err(|_| {
             "Could not open the configuration directory. Copy the displayed path instead."
                 .to_owned()
@@ -157,17 +172,21 @@ pub async fn preview_controlled_action(
 /// Explicit local observation metadata write; no configurations or accounting are changed.
 #[tauri::command]
 pub async fn record_workflow_measurement(
+    window: tauri::WebviewWindow,
     state: State<'_, Arc<AppState>>,
     request: crate::workflow::WorkflowRequest,
 ) -> Result<crate::workflow::WorkflowReport, String> {
+    require_main_window(&window)?;
     workflow_report(state, request, true).await
 }
 
 #[tauri::command]
 pub async fn set_workflow_finding_suppression(
+    window: tauri::WebviewWindow,
     state: State<'_, Arc<AppState>>,
     edit: crate::workflow::FindingSuppressionEdit,
 ) -> Result<(), String> {
+    require_main_window(&window)?;
     let history = state
         .history_ready()
         .ok_or("Workflow history is unavailable or still preparing.")?;
@@ -392,7 +411,13 @@ async fn run_instruction_scan(
 }
 
 #[tauri::command]
-pub fn cancel_instruction_scan(state: State<'_, Arc<AppState>>) -> u64 {
+pub fn cancel_instruction_scan(
+    window: tauri::WebviewWindow,
+    state: State<'_, Arc<AppState>>,
+) -> u64 {
+    if window.label() != "main" {
+        return 0;
+    }
     state.cancel_instruction_scan()
 }
 
@@ -412,36 +437,35 @@ fn validate_instruction_access(state: &AppState, path: &std::path::Path) -> Resu
 }
 
 #[tauri::command]
-pub fn read_instruction_file(
+pub async fn read_instruction_file(
     state: State<'_, Arc<AppState>>,
     path: String,
 ) -> Result<crate::instructions::InstructionContent, String> {
-    let path = std::path::PathBuf::from(path);
-    validate_instruction_access(&state, &path)?;
-    crate::instructions::read_content(&path).map_err(|error| error.to_string())
+    let state = state.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let path = std::path::PathBuf::from(path);
+        validate_instruction_access(&state, &path)?;
+        crate::instructions::read_content(&path).map_err(|error| error.to_string())
+    })
+    .await
+    .map_err(|_| "failed to read instruction file".to_string())?
 }
 
 #[tauri::command]
-pub fn open_instruction_file(state: State<'_, Arc<AppState>>, path: String) -> Result<(), String> {
+pub fn open_instruction_file(
+    app: AppHandle,
+    window: tauri::WebviewWindow,
+    state: State<'_, Arc<AppState>>,
+    path: String,
+) -> Result<(), String> {
+    use tauri_plugin_opener::OpenerExt;
+    require_main_window(&window)?;
     let path = std::path::PathBuf::from(path);
     validate_instruction_access(&state, &path)?;
-
-    #[cfg(target_os = "linux")]
-    let command = std::process::Command::new("xdg-open").arg(&path).spawn();
-
-    #[cfg(target_os = "macos")]
-    let command = std::process::Command::new("open").arg(&path).spawn();
-
-    #[cfg(target_os = "windows")]
-    let command = std::process::Command::new("explorer").arg(&path).spawn();
-
-    #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
-    let command: Result<(), std::io::Error> = Err(std::io::Error::new(
-        std::io::ErrorKind::Unsupported,
-        "unsupported platform",
-    ));
-
-    command.map(|_| ()).map_err(|error| error.to_string())
+    let canonical = std::fs::canonicalize(&path).map_err(|error| error.to_string())?;
+    app.opener()
+        .open_path(canonical.to_string_lossy(), None::<String>)
+        .map_err(|error| error.to_string())
 }
 
 #[tauri::command]
@@ -480,12 +504,14 @@ pub fn get_performance_live_status(state: State<'_, Arc<AppState>>) -> Performan
 
 #[tauri::command]
 pub fn record_frontend_performance(
+    window: tauri::WebviewWindow,
     state: State<'_, Arc<AppState>>,
     operation: String,
     duration_ms: f64,
     success: bool,
     metadata: std::collections::BTreeMap<String, String>,
 ) -> Result<(), String> {
+    require_main_window(&window)?;
     state
         .performance
         .record_frontend(operation, duration_ms, success, metadata)
@@ -494,9 +520,11 @@ pub fn record_frontend_performance(
 #[tauri::command]
 pub async fn export_performance_data(
     app: AppHandle,
+    window: tauri::WebviewWindow,
     state: State<'_, Arc<AppState>>,
     format: String,
 ) -> Result<bool, String> {
+    require_main_window(&window)?;
     let extension = match format.as_str() {
         "jsonl" => "jsonl",
         "csv" => "csv",
@@ -657,9 +685,11 @@ pub async fn scan_git_outcomes(
 
 #[tauri::command]
 pub fn set_tray_totals(
+    window: tauri::WebviewWindow,
     state: State<'_, Arc<AppState>>,
     totals: crate::tray::TrayTotals,
 ) -> Result<(), String> {
+    require_main_window(&window)?;
     crate::tray::update(state.inner(), totals)
 }
 
@@ -679,11 +709,13 @@ fn write_export_file(path: &std::path::Path, format: &str, content: &str) -> Res
 #[tauri::command]
 pub async fn write_export(
     app: AppHandle,
+    window: tauri::WebviewWindow,
     state: State<'_, Arc<AppState>>,
     default_name: String,
     format: String,
     content: String,
 ) -> Result<bool, String> {
+    require_main_window(&window)?;
     let extension = match format.as_str() {
         "csv" => "csv",
         "json" => "json",
@@ -1505,31 +1537,101 @@ pub fn get_config(state: State<'_, Arc<AppState>>) -> Result<Config, String> {
     result
 }
 
+#[tauri::command]
+pub async fn discover_backup_sessions(
+    app: AppHandle,
+    window: tauri::WebviewWindow,
+    state: State<'_, Arc<AppState>>,
+    on_progress: tauri::ipc::Channel<crate::backup_discovery::BackupDiscoveryProgress>,
+) -> Result<Option<crate::backup_discovery::BackupDiscovery>, String> {
+    require_main_window(&window)?;
+    let id = on_progress.id();
+    let search = state
+        .backup_search
+        .clone()
+        .start_owned(id)
+        .map_err(|error| error.to_string())?;
+    let state = state.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        if search.is_cancelled() {
+            return Ok(Some(
+                crate::backup_discovery::BackupDiscovery::cancelled_empty(),
+            ));
+        }
+        let Some(folder) = app
+            .dialog()
+            .file()
+            .set_title("Choose a backup folder or drive")
+            .blocking_pick_folder()
+        else {
+            return Ok(None);
+        };
+        let path = folder.into_path().map_err(|error| error.to_string())?;
+        crate::backup_discovery::discover(
+            &path,
+            || search.is_cancelled(),
+            |progress| {
+                if on_progress.send(progress).is_err() {
+                    state.backup_search.cancel(id);
+                }
+            },
+        )
+        .map(Some)
+        .map_err(|error| format!("{error:#}"))
+    })
+    .await
+    .map_err(|error| error.to_string())?
+}
+
+#[tauri::command]
+pub fn cancel_backup_search(
+    window: tauri::WebviewWindow,
+    state: State<'_, Arc<AppState>>,
+    id: u32,
+) {
+    if window.label() != "main" {
+        return;
+    }
+    state.backup_search.cancel(id);
+}
+
 /// Reports whether each requested harness hook is actually installed and the
 /// last bounded, local hook result. This makes setup observable without
 /// exposing transcript contents or arbitrary configuration data.
 #[tauri::command]
-pub fn get_turn_receipt_status(
+pub async fn get_turn_receipt_status(
     state: State<'_, Arc<AppState>>,
 ) -> Result<crate::harness_integration::TurnReceiptIntegrationStatus, String> {
-    let _transition = state.config_transition.lock().unwrap();
-    let config = Config::load().map_err(|error| error.to_string())?;
-    Ok(crate::harness_integration::status(&config))
+    let state = state.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let _transition = state.config_transition.lock().unwrap();
+        let config = Config::load().map_err(|error| error.to_string())?;
+        Ok(crate::harness_integration::status(&config))
+    })
+    .await
+    .map_err(|_| "failed to read turn receipt status".to_string())?
 }
 
 /// Reconciles the installed handlers with the already-saved opt-in settings.
 /// It is intentionally separate from startup so Odometer never repairs or
 /// writes harness configuration merely because the app was opened.
 #[tauri::command]
-pub fn repair_turn_receipt_integrations(
+pub async fn repair_turn_receipt_integrations(
+    window: tauri::WebviewWindow,
     state: State<'_, Arc<AppState>>,
 ) -> Result<crate::harness_integration::TurnReceiptIntegrationStatus, String> {
-    let _transition = state.config_transition.lock().unwrap();
-    let config = Config::load().map_err(|error| error.to_string())?;
-    let transaction =
-        crate::harness_integration::sync(&config).map_err(|error| error.to_string())?;
-    transaction.commit().map_err(|error| error.to_string())?;
-    Ok(crate::harness_integration::status(&config))
+    require_main_window(&window)?;
+    let state = state.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let _transition = state.config_transition.lock().unwrap();
+        let config = Config::load().map_err(|error| error.to_string())?;
+        let transaction =
+            crate::harness_integration::sync(&config).map_err(|error| error.to_string())?;
+        transaction.commit().map_err(|error| error.to_string())?;
+        Ok(crate::harness_integration::status(&config))
+    })
+    .await
+    .map_err(|_| "failed to repair turn receipt integrations".to_string())?
 }
 
 /// Persists a new configuration and emits "config-updated". Non-source
@@ -1537,9 +1639,22 @@ pub fn repair_turn_receipt_integrations(
 /// harness hooks. Session-source changes clear the session cache, restart
 /// watchers, and rescan in the background.
 #[tauri::command]
-pub fn set_config(
+pub async fn set_config(
     app: AppHandle,
+    window: tauri::WebviewWindow,
     state: State<'_, Arc<AppState>>,
+    config: Config,
+) -> Result<(), String> {
+    require_main_window(&window)?;
+    let state = state.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || set_config_blocking(app, state, config))
+        .await
+        .map_err(|_| "failed to save configuration".to_string())?
+}
+
+fn set_config_blocking(
+    app: AppHandle,
+    state: Arc<AppState>,
     mut config: Config,
 ) -> Result<(), String> {
     let _transition = state.config_transition.lock().unwrap();
@@ -1563,7 +1678,7 @@ pub fn set_config(
     if !session_sources_changed {
         let config_watcher_replacement = instruction_sources_changed
             .then(|| {
-                crate::config_events::start(app.clone(), state.inner().clone(), &config)
+                crate::config_events::start(app.clone(), state.clone(), &config)
                     .map_err(|error| error.to_string())
             })
             .transpose()?;
@@ -1633,18 +1748,9 @@ pub fn set_config(
         return Ok(());
     }
 
-    // Stage the replacement before changing durable or live state. If watcher
-    // construction fails, the existing configuration remains fully active.
     let provider_sources = config
         .provider_sources()
         .map_err(|error| error.to_string())?;
-    let replacement = crate::watcher::start(
-        app.clone(),
-        state.inner().clone(),
-        provider_sources.clone(),
-        config.session_index_path.clone(),
-    )
-    .map_err(|e| e.to_string())?;
     let integration = receipt_settings_changed
         .then(|| crate::harness_integration::sync(&config))
         .transpose()
@@ -1679,16 +1785,30 @@ pub fn set_config(
     );
     crate::memory::configure_heap_tracking(config.memory_heap_tracking_enabled);
 
-    state.replace_session_watcher(replacement);
+    // Stop the old watcher, invalidate every prior scan, and clear
+    // previous-generation state before starting the replacement watcher so new
+    // events carry the new generation and cannot be wiped by `clear_sessions()`.
+    let previous_watcher = state.watcher.lock().unwrap().take();
+    drop(previous_watcher);
+    state.advance_scan_generation();
+    state.clear_sessions();
     state.scanned.store(false, Ordering::Release);
     state.scan_done.store(0, Ordering::Release);
     state.scan_total.store(0, Ordering::Release);
     state.scan_elapsed_ms.store(0, Ordering::Release);
     *state.cold_reason.lock().unwrap() = None;
+    let replacement = crate::watcher::start(
+        app.clone(),
+        state.clone(),
+        provider_sources.clone(),
+        config.session_index_path.clone(),
+    )
+    .map_err(|e| e.to_string())?;
+    state.replace_session_watcher(replacement);
 
     spawn_scan(
         app.clone(),
-        state.inner().clone(),
+        state.clone(),
         config.clone(),
         provider_sources,
         true,
@@ -2542,7 +2662,12 @@ fn history_status_snapshot(state: &AppState) -> HistoryStatus {
 /// session snapshots, so overlapping them makes the result depend on
 /// interleaving and invalidates the rebuild's own before/after evidence.
 #[tauri::command]
-pub fn rebuild_history(app: AppHandle, state: State<'_, Arc<AppState>>) -> Result<(), String> {
+pub fn rebuild_history(
+    app: AppHandle,
+    window: tauri::WebviewWindow,
+    state: State<'_, Arc<AppState>>,
+) -> Result<(), String> {
+    require_main_window(&window)?;
     let reservation = state.try_begin_rebuild()?;
     state
         .rebuild_cancel_requested
@@ -2557,7 +2682,10 @@ pub fn rebuild_history(app: AppHandle, state: State<'_, Arc<AppState>>) -> Resul
 /// comment for why a partial rebuild is still a consistent one. A no-op if
 /// no rebuild is running.
 #[tauri::command]
-pub fn cancel_history_rebuild(state: State<'_, Arc<AppState>>) {
+pub fn cancel_history_rebuild(window: tauri::WebviewWindow, state: State<'_, Arc<AppState>>) {
+    if window.label() != "main" {
+        return;
+    }
     state
         .rebuild_cancel_requested
         .store(true, Ordering::Release);
@@ -2581,9 +2709,11 @@ pub async fn get_retention_status(
 
 #[tauri::command]
 pub async fn set_retention_policy(
+    window: tauri::WebviewWindow,
     state: State<'_, Arc<AppState>>,
     policy: crate::history_store::RetentionPolicy,
 ) -> Result<crate::history_store::RetentionStatus, String> {
+    require_main_window(&window)?;
     let history = state
         .history_ready()
         .ok_or("durable history is unavailable or still preparing")?;
@@ -2602,8 +2732,10 @@ pub async fn set_retention_policy(
 
 #[tauri::command]
 pub async fn preview_history_purge(
+    window: tauri::WebviewWindow,
     state: State<'_, Arc<AppState>>,
 ) -> Result<crate::history_store::PurgePreview, String> {
+    require_main_window(&window)?;
     let app_state = state.inner().clone();
     let history = state
         .history_ready()
@@ -2622,10 +2754,12 @@ pub async fn preview_history_purge(
 #[tauri::command]
 pub async fn purge_retained_history(
     app: AppHandle,
+    window: tauri::WebviewWindow,
     state: State<'_, Arc<AppState>>,
     revision: String,
     confirmation: String,
 ) -> Result<crate::history_store::PurgeResult, String> {
+    require_main_window(&window)?;
     let preview = state
         .pending_purge
         .lock()
@@ -2760,9 +2894,11 @@ fn reopen_history(
 #[tauri::command]
 pub async fn recover_history(
     app: AppHandle,
+    window: tauri::WebviewWindow,
     state: State<'_, Arc<AppState>>,
     confirmation: String,
 ) -> Result<crate::history_store::RecoveryReceipt, String> {
+    require_main_window(&window)?;
     if confirmation != "REBUILD READABLE HISTORY" {
         return Err("confirm the reviewed recovery before rebuilding".into());
     }
@@ -2776,8 +2912,10 @@ pub async fn recover_history(
 #[tauri::command]
 pub async fn retry_history_open(
     app: AppHandle,
+    window: tauri::WebviewWindow,
     state: State<'_, Arc<AppState>>,
 ) -> Result<(), String> {
+    require_main_window(&window)?;
     let state = state.inner().clone();
     tauri::async_runtime::spawn_blocking(move || reopen_history(app, state, false).map(|_| ()))
         .await
@@ -3141,53 +3279,166 @@ pub fn get_bundled_rates() -> RateCard {
 /// Persists an updated rate card to disk and emits a rates-updated event so all
 /// frontend subscribers can refresh their computed credits immediately.
 #[tauri::command]
-pub fn set_rates(app: tauri::AppHandle, rates: RateCard) -> Result<RateCard, String> {
+pub fn set_rates(
+    app: tauri::AppHandle,
+    window: tauri::WebviewWindow,
+    rates: RateCard,
+) -> Result<RateCard, String> {
+    require_main_window(&window)?;
     let saved = rates.save().map_err(|e| e.to_string())?;
     app.emit("rates-updated", &saved)
         .map_err(|e| e.to_string())?;
     Ok(saved)
 }
 
-/// Reveals the given file in the system file manager, highlighting it where
-/// possible. macOS uses `open -R`; Windows uses `explorer /select,<file>`;
-/// Linux falls back to opening the parent directory since `xdg-open` has no
-/// portable file-select equivalent across desktop environments.
-/// Errors are returned to the UI but treated as best-effort.
-#[tauri::command]
-pub fn reveal_in_file_manager(path: String) -> Result<(), String> {
-    #[cfg(target_os = "linux")]
-    let cmd = {
-        let parent = std::path::Path::new(&path)
-            .parent()
-            .map(|p| p.to_string_lossy().into_owned())
-            .unwrap_or_else(|| path.clone());
-        std::process::Command::new("xdg-open").arg(&parent).spawn()
+fn has_uri_scheme(raw: &str) -> bool {
+    let bytes = raw.as_bytes();
+    if bytes.is_empty() || !bytes[0].is_ascii_alphabetic() {
+        return false;
+    }
+    let Some(colon) = raw.find(':') else {
+        return false;
     };
+    // Allow Windows drive letters like `C:\` or `C:/`.
+    if colon == 1 && matches!(bytes.get(2), Some(b'\\' | b'/')) {
+        return false;
+    }
+    bytes[..colon]
+        .iter()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.'))
+}
 
-    #[cfg(target_os = "macos")]
-    let cmd = std::process::Command::new("open")
-        .arg("-R")
-        .arg(&path)
-        .spawn();
+fn validate_reveal_path(
+    raw: &str,
+    allowed_roots: &[std::path::PathBuf],
+    is_registered_session: impl Fn(&std::path::Path) -> bool,
+) -> Result<std::path::PathBuf, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.chars().any(|ch| ch.is_control() || ch == '\0') {
+        return Err("invalid file path".into());
+    }
+    if has_uri_scheme(trimmed) {
+        return Err("URI paths cannot be revealed in the file manager".into());
+    }
+    let candidate = std::path::Path::new(trimmed);
+    if crate::paths::is_unc_or_device_path(candidate) {
+        return Err("remote or device paths cannot be revealed in the file manager".into());
+    }
+    if !candidate.is_absolute() {
+        return Err("file path must be absolute".into());
+    }
+    let canonical =
+        std::fs::canonicalize(candidate).map_err(|_| "file path does not exist".to_string())?;
+    if crate::paths::is_unc_or_device_path(&canonical) {
+        return Err("remote or device paths cannot be revealed in the file manager".into());
+    }
+    if is_registered_session(&canonical) || is_registered_session(candidate) {
+        return Ok(canonical);
+    }
+    let inside_root = allowed_roots.iter().any(|root| {
+        std::fs::canonicalize(root).is_ok_and(|canon_root| canonical.starts_with(&canon_root))
+    });
+    if !inside_root {
+        return Err("path is outside configured Odometer locations".into());
+    }
+    Ok(canonical)
+}
+
+fn reveal_allowed_roots(config: &Config) -> Vec<std::path::PathBuf> {
+    let mut roots = Vec::new();
+    roots.extend(config.session_roots.iter().cloned());
+    roots.extend(config.archive_roots.iter().cloned());
+    roots.extend(config.claude_session_roots.iter().cloned());
+    roots.extend(
+        config
+            .instruction_roots
+            .iter()
+            .map(|root| root.path.clone()),
+    );
+    for source in config.providers.values() {
+        roots.extend(source.live_roots.iter().cloned());
+        roots.extend(source.archive_roots.iter().cloned());
+    }
+    if let Some(parent) = config.session_index_path.parent() {
+        roots.push(parent.to_path_buf());
+    }
+    if let Some(dir) = dirs::config_dir() {
+        roots.push(dir.join("agent-odometer"));
+    }
+    if let Some(dir) = dirs::data_local_dir() {
+        roots.push(dir.join("agent-odometer"));
+    }
+    roots
+}
+
+/// Reveals the given file in the system file manager, highlighting it where
+/// possible. Restricted to the main window and canonicalized paths within
+/// configured Odometer roots or registered session transcripts.
+#[tauri::command]
+pub fn reveal_in_file_manager(
+    app: AppHandle,
+    window: tauri::WebviewWindow,
+    state: State<'_, Arc<AppState>>,
+    path: String,
+) -> Result<(), String> {
+    require_main_window(&window)?;
+    let config = {
+        let _transition = state.config_transition.lock().unwrap();
+        Config::load_read_only().map_err(|e| e.to_string())?
+    };
+    let allowed_roots = reveal_allowed_roots(&config);
+    let canonical =
+        validate_reveal_path(&path, &allowed_roots, |p| state.contains_session_path(p))?;
 
     #[cfg(target_os = "windows")]
-    let cmd = std::process::Command::new("explorer")
-        .arg(format!("/select,{}", path))
-        .spawn();
+    {
+        use tauri_plugin_opener::OpenerExt;
+        app.opener()
+            .reveal_item_in_dir(&canonical)
+            .map_err(|e| e.to_string())
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        let _ = app;
+        std::process::Command::new("open")
+            .arg("-R")
+            .arg("--")
+            .arg(&canonical)
+            .spawn()
+            .map(|_| ())
+            .map_err(|e| e.to_string())
+    }
+
+    #[cfg(target_os = "linux")]
+    {
+        let _ = app;
+        let parent = canonical
+            .parent()
+            .filter(|p| p.is_dir())
+            .ok_or_else(|| "parent directory unavailable".to_string())?;
+        std::process::Command::new("xdg-open")
+            .arg(parent)
+            .spawn()
+            .map(|_| ())
+            .map_err(|e| e.to_string())
+    }
 
     #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
-    let cmd: Result<_, std::io::Error> = Err(std::io::Error::new(
-        std::io::ErrorKind::Unsupported,
-        "unsupported platform",
-    ));
-
-    cmd.map(|_| ()).map_err(|e| e.to_string())
+    {
+        let _ = (app, canonical);
+        Err("unsupported platform".into())
+    }
 }
 
 /// Opens a local task in the current ChatGPT desktop app through its retained
 /// `codex://threads/<id>` compatibility deep link.
 #[tauri::command]
-pub fn open_task_in_chatgpt(session_id: String) -> Result<(), String> {
+pub fn open_task_in_chatgpt(
+    window: tauri::WebviewWindow,
+    session_id: String,
+) -> Result<(), String> {
+    require_main_window(&window)?;
     if !valid_session_id(&session_id) {
         return Err("invalid session id".into());
     }
@@ -3281,14 +3532,7 @@ fn defender_root_is_scoped(path: &std::path::Path) -> bool {
     let lower = normalized.to_ascii_lowercase();
 
     let tail = if lower.starts_with(r"\\?\unc\") {
-        let mut parts = normalized[8..].split('\\');
-        let (Some(server), Some(share)) = (parts.next(), parts.next()) else {
-            return false;
-        };
-        if server.is_empty() || share.is_empty() {
-            return false;
-        }
-        parts.collect::<Vec<_>>().join("\\")
+        return false;
     } else if lower.starts_with(r"\\?\") {
         let drive_path = &normalized[4..];
         let bytes = drive_path.as_bytes();
@@ -3300,17 +3544,8 @@ fn defender_root_is_scoped(path: &std::path::Path) -> bool {
             return false;
         }
         drive_path[3..].to_owned()
-    } else if lower.starts_with(r"\\.\") {
+    } else if lower.starts_with(r"\\.\") || normalized.starts_with(r"\\") {
         return false;
-    } else if let Some(unc_tail) = normalized.strip_prefix(r"\\") {
-        let mut parts = unc_tail.split('\\');
-        let (Some(server), Some(share)) = (parts.next(), parts.next()) else {
-            return false;
-        };
-        if server.is_empty() || share.is_empty() {
-            return false;
-        }
-        parts.collect::<Vec<_>>().join("\\")
     } else {
         let bytes = normalized.as_bytes();
         if bytes.len() < 3
@@ -3453,8 +3688,10 @@ fn windows_powershell_path() -> Result<std::path::PathBuf, String> {
 #[tauri::command]
 pub async fn add_defender_exclusions(
     _app: AppHandle,
+    window: tauri::WebviewWindow,
     _state: State<'_, Arc<AppState>>,
 ) -> Result<DefenderExclusionReceipt, String> {
+    require_main_window(&window)?;
     #[cfg(windows)]
     {
         let app_state = _state.inner().clone();
@@ -3472,14 +3709,20 @@ pub async fn add_defender_exclusions(
         if existing_roots.is_empty() {
             return Err("no existing session folders to exclude".into());
         }
+        let mut canonical_roots = Vec::with_capacity(existing_roots.len());
         for root in &existing_roots {
             validate_defender_root_scope(root)?;
+            let canonical = std::fs::canonicalize(root)
+                .map_err(|error| format!("could not resolve {}: {error}", root.display()))?;
+            let stripped = crate::paths::strip_verbatim_prefix(&canonical).into_owned();
+            validate_defender_root_scope(&stripped)?;
+            canonical_roots.push(stripped);
         }
 
         // Elevation happens through Start-Process -Verb RunAs, so Windows
         // itself asks the user for consent; nothing runs silently. The child
         // returns distinct codes for add, verification, and tool failures.
-        let inner = defender_verification_script(&existing_roots);
+        let inner = defender_verification_script(&canonical_roots);
         let outer = defender_elevation_script(&inner);
         let powershell = windows_powershell_path()?;
 
@@ -3940,12 +4183,47 @@ mod tests {
     }
 
     #[test]
+    fn validate_reveal_path_rejects_uris_unc_and_outside_roots() {
+        use super::validate_reveal_path;
+        let dir = tempfile::tempdir().unwrap();
+        let allowed = dir.path().join("sessions");
+        let outside = dir.path().join("outside");
+        std::fs::create_dir_all(&allowed).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        let inside_file = allowed.join("s.jsonl");
+        let outside_file = outside.join("secret.txt");
+        std::fs::write(&inside_file, "{}\n").unwrap();
+        std::fs::write(&outside_file, "nope").unwrap();
+
+        let allowed_slice = std::slice::from_ref(&allowed);
+        assert!(validate_reveal_path("file:///etc/passwd", allowed_slice, |_| false).is_err());
+        assert!(validate_reveal_path("https://example.com", allowed_slice, |_| false).is_err());
+        assert!(validate_reveal_path(r"\\server\share\s.jsonl", allowed_slice, |_| false).is_err());
+        assert!(validate_reveal_path(r"\\.\C:\s.jsonl", allowed_slice, |_| false).is_err());
+        assert!(validate_reveal_path("relative/path", allowed_slice, |_| false).is_err());
+        assert!(
+            validate_reveal_path(outside_file.to_str().unwrap(), allowed_slice, |_| false).is_err()
+        );
+        assert!(validate_reveal_path(inside_file.to_str().unwrap(), &[allowed], |_| false).is_ok());
+        // Registered session path is allowed even if outside configured roots list.
+        let canon_outside = std::fs::canonicalize(&outside_file).unwrap();
+        assert!(
+            validate_reveal_path(outside_file.to_str().unwrap(), &[], |p| p == canon_outside
+                || p == outside_file)
+            .is_ok()
+        );
+    }
+
+    #[test]
     fn defender_scope_rejects_relative_drive_and_share_roots() {
         assert!(defender_root_is_scoped(std::path::Path::new(
             r"C:\sessions"
         )));
-        assert!(defender_root_is_scoped(std::path::Path::new(
+        assert!(!defender_root_is_scoped(std::path::Path::new(
             r"\\server\share\sessions"
+        )));
+        assert!(!defender_root_is_scoped(std::path::Path::new(
+            r"\\?\UNC\server\share\sessions"
         )));
         assert!(defender_root_is_scoped(std::path::Path::new(
             r"\\?\C:\sessions"
@@ -4767,10 +5045,12 @@ pub fn resolve_projects(state: State<'_, Arc<AppState>>) -> Result<Vec<ProjectIn
 /// reversible by calling again with `None`.
 #[tauri::command]
 pub fn set_project_alias(
+    window: tauri::WebviewWindow,
     state: State<'_, Arc<AppState>>,
     project_key: String,
     display_label: Option<String>,
 ) -> Result<(), String> {
+    require_main_window(&window)?;
     let history = state
         .history_ready()
         .ok_or("the history store is unavailable")?;
@@ -4784,10 +5064,12 @@ pub fn set_project_alias(
 /// [`unmerge_project`].
 #[tauri::command]
 pub fn merge_projects(
+    window: tauri::WebviewWindow,
     state: State<'_, Arc<AppState>>,
     source_project_key: String,
     canonical_project_key: String,
 ) -> Result<(), String> {
+    require_main_window(&window)?;
     let history = state
         .history_ready()
         .ok_or("the history store is unavailable")?;
@@ -4798,7 +5080,12 @@ pub fn merge_projects(
 
 /// Removes a project's merge redirect (its alias, if any, is preserved).
 #[tauri::command]
-pub fn unmerge_project(state: State<'_, Arc<AppState>>, project_key: String) -> Result<(), String> {
+pub fn unmerge_project(
+    window: tauri::WebviewWindow,
+    state: State<'_, Arc<AppState>>,
+    project_key: String,
+) -> Result<(), String> {
+    require_main_window(&window)?;
     let history = state
         .history_ready()
         .ok_or("the history store is unavailable")?;
@@ -4813,10 +5100,12 @@ pub fn unmerge_project(state: State<'_, Arc<AppState>>, project_key: String) -> 
 /// project key applied. Reversible via [`clear_session_project_override`].
 #[tauri::command]
 pub fn reassign_session_project(
+    window: tauri::WebviewWindow,
     state: State<'_, Arc<AppState>>,
     session_key: String,
     project_key: Option<String>,
 ) -> Result<String, String> {
+    require_main_window(&window)?;
     let history = state
         .history_ready()
         .ok_or("the history store is unavailable")?;
@@ -4829,9 +5118,11 @@ pub fn reassign_session_project(
 /// grouping.
 #[tauri::command]
 pub fn clear_session_project_override(
+    window: tauri::WebviewWindow,
     state: State<'_, Arc<AppState>>,
     session_key: String,
 ) -> Result<(), String> {
+    require_main_window(&window)?;
     let history = state
         .history_ready()
         .ok_or("the history store is unavailable")?;
@@ -4882,9 +5173,11 @@ pub fn get_quota_config() -> Result<crate::quota_store::QuotaConfigWire, String>
 #[tauri::command]
 pub fn set_quota_config(
     app: tauri::AppHandle,
+    window: tauri::WebviewWindow,
     state: State<'_, Arc<AppState>>,
     config: crate::quota_store::QuotaConfigWire,
 ) -> Result<crate::quota_store::QuotaConfigWire, String> {
+    require_main_window(&window)?;
     let saved = state.save_quota_config(config)?;
     let _ = app.emit("quota-policy-updated", &saved.notifications);
     Ok(saved)
@@ -5665,8 +5958,10 @@ pub fn get_live_quota_status(
 /// Called only by the explicit consent-to-identify action in the account editor.
 #[tauri::command]
 pub async fn identify_quota_account(
+    window: tauri::WebviewWindow,
     state: State<'_, Arc<AppState>>,
 ) -> Result<crate::quota_live::DiscoveredQuotaAccount, String> {
+    require_main_window(&window)?;
     let service = state.live_quota.clone();
     tauri::async_runtime::spawn_blocking(move || service.identify().map_err(str::to_owned))
         .await
@@ -5676,10 +5971,12 @@ pub async fn identify_quota_account(
 #[tauri::command]
 pub fn approve_quota_account(
     app: tauri::AppHandle,
+    window: tauri::WebviewWindow,
     state: State<'_, Arc<AppState>>,
     account_id: String,
     label: String,
 ) -> Result<(), String> {
+    require_main_window(&window)?;
     let result = state
         .live_quota
         .approve(&account_id, &label)
@@ -5691,11 +5988,13 @@ pub fn approve_quota_account(
 #[tauri::command]
 pub fn change_quota_account(
     app: tauri::AppHandle,
+    window: tauri::WebviewWindow,
     state: State<'_, Arc<AppState>>,
     account_id: String,
     enabled: bool,
     revoke: bool,
 ) -> Result<(), String> {
+    require_main_window(&window)?;
     let result = state
         .live_quota
         .change(&account_id, enabled, revoke)
@@ -5753,10 +6052,12 @@ pub async fn prepare_session_summary_export(
 #[tauri::command]
 pub async fn publish_session_summary_export(
     app: AppHandle,
+    window: tauri::WebviewWindow,
     state: State<'_, Arc<AppState>>,
     prepared: crate::history_store::accounting_export::PreparedSessionSummaryExport,
     filename: String,
 ) -> Result<bool, String> {
+    require_main_window(&window)?;
     if !matches!(prepared.request.format.as_str(), "csv" | "json")
         || filename.is_empty()
         || filename.len() > 255
@@ -5839,10 +6140,12 @@ pub async fn publish_session_summary_export(
 #[tauri::command]
 pub async fn publish_activity_summary_export(
     app: AppHandle,
+    window: tauri::WebviewWindow,
     state: State<'_, Arc<AppState>>,
     request: crate::history_store::accounting_export::ActivitySummaryExportRequest,
     filename: String,
 ) -> Result<bool, String> {
+    require_main_window(&window)?;
     if request.svg.is_empty()
         || request.svg.len() > 1024 * 1024
         || request.days.is_empty()
@@ -5892,10 +6195,12 @@ pub async fn publish_activity_summary_export(
 #[tauri::command]
 pub async fn publish_tool_dimension_export(
     app: AppHandle,
+    window: tauri::WebviewWindow,
     state: State<'_, Arc<AppState>>,
     request: crate::history_store::accounting_export::ToolDimensionExportRequest,
     filename: String,
 ) -> Result<bool, String> {
+    require_main_window(&window)?;
     if !matches!(request.format.as_str(), "csv" | "json")
         || request.rows.len() > 10_000
         || request.session_ids.len() > 50_000
@@ -5993,10 +6298,12 @@ fn publish_private_json(path: &std::path::Path, content: &str) -> anyhow::Result
 #[tauri::command]
 pub async fn export_curated_dataset(
     app: AppHandle,
+    window: tauri::WebviewWindow,
     state: State<'_, Arc<AppState>>,
     revision: i64,
     digest: String,
 ) -> Result<bool, String> {
+    require_main_window(&window)?;
     if digest.len() > 128 {
         return Err("Reload the reviewed dataset before exporting".into());
     }
@@ -6033,11 +6340,13 @@ pub async fn export_curated_dataset(
 #[tauri::command]
 pub async fn export_offline_experiment(
     app: AppHandle,
+    window: tauri::WebviewWindow,
     state: State<'_, Arc<AppState>>,
     id: i64,
     revision: i64,
     digest: String,
 ) -> Result<bool, String> {
+    require_main_window(&window)?;
     if digest.len() > 128 {
         return Err("Reload the reviewed comparison before exporting".into());
     }
@@ -6120,10 +6429,12 @@ pub async fn preview_offline_experiment(
 }
 #[tauri::command]
 pub async fn commit_offline_experiment(
+    window: tauri::WebviewWindow,
     state: State<'_, Arc<AppState>>,
     token: String,
     reviewed: bool,
 ) -> Result<crate::history_store::experiments::ExperimentReport, String> {
+    require_main_window(&window)?;
     let history = state
         .history_ready()
         .ok_or("Offline comparisons require ready durable history")?;
@@ -6153,10 +6464,12 @@ pub async fn preview_offline_import(
 }
 #[tauri::command]
 pub async fn commit_offline_import(
+    window: tauri::WebviewWindow,
     state: State<'_, Arc<AppState>>,
     token: String,
     reviewed: bool,
 ) -> Result<crate::history_store::experiments::ExperimentReport, String> {
+    require_main_window(&window)?;
     let history = state
         .history_ready()
         .ok_or("Offline comparisons require ready durable history")?;
@@ -6170,10 +6483,12 @@ pub async fn commit_offline_import(
 }
 #[tauri::command]
 pub async fn remove_offline_experiment(
+    window: tauri::WebviewWindow,
     state: State<'_, Arc<AppState>>,
     id: i64,
     revision: i64,
 ) -> Result<(), String> {
+    require_main_window(&window)?;
     let history = state
         .history_ready()
         .ok_or("Offline comparisons require ready durable history")?;
@@ -6232,10 +6547,12 @@ pub async fn preview_curated_case(
 }
 #[tauri::command]
 pub async fn commit_curated_case(
+    window: tauri::WebviewWindow,
     state: State<'_, Arc<AppState>>,
     token: String,
     reviewed: bool,
 ) -> Result<crate::history_store::CuratedDataset, String> {
+    require_main_window(&window)?;
     let history = state
         .history_ready()
         .ok_or("Curated examples require ready durable history")?;
@@ -6250,10 +6567,12 @@ pub async fn commit_curated_case(
 }
 #[tauri::command]
 pub async fn remove_curated_case(
+    window: tauri::WebviewWindow,
     state: State<'_, Arc<AppState>>,
     case_id: i64,
     revision: i64,
 ) -> Result<crate::history_store::CuratedDataset, String> {
+    require_main_window(&window)?;
     let history = state
         .history_ready()
         .ok_or("Curated examples require ready durable history")?;
@@ -6283,9 +6602,11 @@ pub async fn get_record_bookmarks(
 }
 #[tauri::command]
 pub async fn edit_record_bookmark(
+    window: tauri::WebviewWindow,
     state: State<'_, Arc<AppState>>,
     edit: crate::history_store::RecordBookmark,
 ) -> Result<crate::history_store::RecordBookmark, String> {
+    require_main_window(&window)?;
     let state = state.inner().clone();
     tauri::async_runtime::spawn_blocking(move || {
         crate::transcript::edit_record_bookmark(&state, edit)
@@ -6342,9 +6663,11 @@ pub async fn get_session_annotation(
 }
 #[tauri::command]
 pub async fn edit_session_annotation(
+    window: tauri::WebviewWindow,
     state: State<'_, Arc<AppState>>,
     edit: crate::history_store::AnnotationEdit,
 ) -> Result<crate::history_store::SessionAnnotation, String> {
+    require_main_window(&window)?;
     let history = state
         .history_ready()
         .ok_or("Private organization requires ready durable history")?;
@@ -6373,10 +6696,12 @@ pub async fn list_organization_tags(
 }
 #[tauri::command]
 pub async fn change_organization_tag(
+    window: tauri::WebviewWindow,
     state: State<'_, Arc<AppState>>,
     label: String,
     replacement: Option<String>,
 ) -> Result<(), String> {
+    require_main_window(&window)?;
     let history = state
         .history_ready()
         .ok_or("Private organization requires ready durable history")?;
@@ -6403,11 +6728,13 @@ pub async fn list_saved_searches(
 }
 #[tauri::command]
 pub async fn save_search(
+    window: tauri::WebviewWindow,
     state: State<'_, Arc<AppState>>,
     id: Option<i64>,
     revision: i64,
     definition: crate::history_store::SavedSearchDefinition,
 ) -> Result<crate::history_store::SavedSearch, String> {
+    require_main_window(&window)?;
     let history = state
         .history_ready()
         .ok_or("Private organization requires ready durable history")?;
@@ -6421,10 +6748,12 @@ pub async fn save_search(
 }
 #[tauri::command]
 pub async fn delete_saved_search(
+    window: tauri::WebviewWindow,
     state: State<'_, Arc<AppState>>,
     id: i64,
     revision: i64,
 ) -> Result<(), String> {
+    require_main_window(&window)?;
     let history = state
         .history_ready()
         .ok_or("Private organization requires ready durable history")?;
@@ -6442,9 +6771,11 @@ pub async fn delete_saved_search(
 #[tauri::command]
 pub fn set_provider_status_enabled(
     app: AppHandle,
+    window: tauri::WebviewWindow,
     state: State<'_, Arc<AppState>>,
     enabled: bool,
 ) -> Result<Config, String> {
+    require_main_window(&window)?;
     let _transition = state.config_transition.lock().unwrap();
     let mut config = Config::load_read_only().map_err(|_| "Configuration unavailable")?;
     config.provider_status_enabled = enabled;
@@ -6481,9 +6812,11 @@ pub fn get_attention_status(state: State<'_, Arc<AppState>>) -> crate::attention
 
 #[tauri::command]
 pub fn set_attention_preferences(
+    window: tauri::WebviewWindow,
     state: State<'_, Arc<AppState>>,
     preferences: crate::attention::Preferences,
 ) -> Result<crate::attention::Preferences, String> {
+    require_main_window(&window)?;
     state
         .attention
         .preferences(preferences, Utc::now())

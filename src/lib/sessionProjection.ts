@@ -178,6 +178,8 @@ export function filterSessions<T extends SessionSummary>(
   const search = filters.search.toLowerCase();
   const from = includeDate ? filterBounds(filters).from : null;
   const to = includeDate ? filterBounds(filters).to : null;
+  const fromMs = from ? Date.parse(from) : Number.NaN;
+  const toMs = to ? Date.parse(to) : Number.NaN;
   const result: T[] = [];
 
   for (const session of sessions) {
@@ -186,8 +188,8 @@ export function filterSessions<T extends SessionSummary>(
     if (!session.archived && !filters.showActive) continue;
     if (!filters.showSubagents && isSubagent(session)) continue;
     if (filters.model && session.model !== filters.model) continue;
-    if (from && session.last_event_at < from) continue;
-    if (to && session.started_at > to) continue;
+    if (Number.isFinite(fromMs) && Date.parse(session.last_event_at) < fromMs) continue;
+    if (Number.isFinite(toMs) && Date.parse(session.started_at) > toMs) continue;
     if (search) {
       const haystack = [
         session.thread_name ?? '',
@@ -276,7 +278,7 @@ export function projectSession<T extends SessionSummary>(
     missingModels: useApi ? (api?.missing_models ?? []) : plan.missing_models,
     unpricedModels: useApi ? (api?.unpriced_models ?? []) : plan.unpriced_models,
     timeAwareApiStatus: rates.pricing_catalog.rate_periods.some((period) =>
-      period.surface === (session.harness === 'codex' ? 'openai_api_usd' : session.harness === 'gemini_cli' ? 'gemini_api_usd' : 'anthropic_api_usd'))
+      period.surface === (session.harness === 'codex' ? 'openai_api_usd' : (session.harness === 'gemini_cli' || session.harness === 'antigravity') ? 'gemini_api_usd' : 'anthropic_api_usd'))
       ? 'unavailable_requires_request_history'
       : null,
     pricingCatalogAvailable: rates.pricing_catalog.rate_periods.length > 0,
@@ -394,7 +396,11 @@ export function aggregateModelMetrics<T extends SessionSummary>(
 }
 
 function csvCell(value: string | number | boolean | null): string {
-  const text = value === null ? '' : String(value);
+  if (value === null) return '';
+  let text = String(value);
+  if (typeof value === 'string' && /^[=+\-@\t\r]/.test(text)) {
+    text = `'${text}`;
+  }
   return /[",\r\n]/.test(text) ? `"${text.replace(/"/g, '""')}"` : text;
 }
 

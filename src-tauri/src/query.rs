@@ -200,7 +200,7 @@ pub fn token_cost(tokens: &TokenTotals, rate: &ModelRate, multiplier: f64) -> f6
     let non_reasoning_output = tokens
         .output_tokens
         .saturating_sub(tokens.reasoning_output_tokens);
-    ((non_cached_input as f64 * rate.input)
+    let cost = ((non_cached_input as f64 * rate.input)
         + (tokens.cached_input_tokens as f64 * rate.cached_input)
         + (tokens
             .cache_creation_input_tokens
@@ -210,7 +210,12 @@ pub fn token_cost(tokens: &TokenTotals, rate: &ModelRate, multiplier: f64) -> f6
         + (non_reasoning_output as f64 * rate.output)
         + (tokens.reasoning_output_tokens as f64 * rate.reasoning))
         / 1_000_000.0
-        * multiplier
+        * multiplier;
+    if cost.is_finite() {
+        cost
+    } else {
+        f64::NAN
+    }
 }
 
 /// Service-tier price multiplier for a model and pricing surface.
@@ -1318,6 +1323,11 @@ fn accumulate_tools(into: &mut crate::model::ToolMetrics, from: &crate::model::T
     into.one_shot_mutations += from.one_shot_mutations;
     into.retry_count += from.retry_count;
     into.duration_ms += from.duration_ms;
+    into.output_bytes += from.output_bytes;
+    into.core_origin_calls += from.core_origin_calls;
+    into.mcp_origin_calls += from.mcp_origin_calls;
+    into.provider_origin_calls += from.provider_origin_calls;
+    into.unknown_origin_calls += from.unknown_origin_calls;
 }
 
 /// One session's usage in a window (issue #47's `sessions` command).
@@ -1369,8 +1379,9 @@ pub fn session_report(
     limit: Option<usize>,
     now: DateTime<Utc>,
 ) -> Result<SessionReport> {
-    let keys = store.session_keys()?;
     let lifecycle = store.session_lifecycles()?;
+    let mut keys: Vec<String> = lifecycle.keys().cloned().collect();
+    keys.sort();
     let totals = store
         .range_totals_multi(&keys, &[(from, to)])?
         .into_iter()

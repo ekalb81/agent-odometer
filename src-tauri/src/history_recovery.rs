@@ -76,14 +76,26 @@ pub(super) fn apply_marker(connection: &mut Connection, path: &Path) -> Result<(
     let Some(receipt) = read_marker(path)? else {
         return Ok(());
     };
+    let backup_dir = receipt.backup_directory.to_string_lossy().into_owned();
+    let recovered_at = receipt.recovered_at_ms.to_string();
+    let already_applied = connection
+        .query_row(
+            "SELECT
+                (SELECT value FROM history_meta WHERE key = 'coverage_complete') = '0'
+                AND (SELECT value FROM history_meta WHERE key = 'recovered_at_ms') = ?1
+                AND (SELECT value FROM history_meta WHERE key = 'recovery_backup_directory') = ?2",
+            params![recovered_at, backup_dir],
+            |row| row.get::<_, bool>(0),
+        )
+        .unwrap_or(false);
+    if already_applied {
+        return Ok(());
+    }
     let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
     transaction.execute("INSERT INTO history_meta(key,value) VALUES('coverage_complete','0') ON CONFLICT(key) DO UPDATE SET value='0'", [])?;
     for (key, value) in [
-        ("recovered_at_ms", receipt.recovered_at_ms.to_string()),
-        (
-            "recovery_backup_directory",
-            receipt.backup_directory.to_string_lossy().into_owned(),
-        ),
+        ("recovered_at_ms", recovered_at),
+        ("recovery_backup_directory", backup_dir),
     ] {
         transaction.execute("INSERT INTO history_meta(key,value) VALUES(?1,?2) ON CONFLICT(key) DO UPDATE SET value=excluded.value",params![key,value])?;
     }
@@ -136,7 +148,7 @@ impl HistoryStore {
         marker_file.sync_all()?;
         drop(marker_file);
         let mut moved: Vec<(PathBuf, PathBuf)> = Vec::new();
-        for suffix in ["", "-wal", "-shm"] {
+        for suffix in ["", "-wal", "-shm", "-journal"] {
             let mut source_name = path.as_os_str().to_os_string();
             source_name.push(suffix);
             let source = PathBuf::from(source_name);

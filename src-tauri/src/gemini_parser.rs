@@ -91,21 +91,18 @@ impl GeminiSessionParser {
 
         loop {
             let start = self.byte_offset;
-            line.clear();
-            let n = reader.read_until(b'\n', &mut line)?;
-            if n == 0 {
-                break;
+            match crate::parser::read_bounded_line(&mut reader, &mut line)? {
+                crate::parser::BoundedLine::Eof | crate::parser::BoundedLine::Partial => break,
+                crate::parser::BoundedLine::Oversized(n) => {
+                    self.byte_offset = start + n as u64;
+                    tracing::warn!("skipping oversized line ({} bytes) at offset {}", n, start);
+                    continue;
+                }
+                crate::parser::BoundedLine::Complete(n) => {
+                    self.byte_offset = start + n as u64;
+                    self.source_digest.update(&line);
+                }
             }
-
-            // A partial trailing line has no terminating newline — leave
-            // byte_offset at its start so the next call re-reads it whole.
-            if !line.ends_with(b"\n") {
-                break;
-            }
-
-            self.byte_offset = start + n as u64;
-            self.source_digest.update(&line);
-
             let trimmed = match std::str::from_utf8(&line) {
                 Ok(line) => line.trim(),
                 Err(error) => {
@@ -506,10 +503,28 @@ fn tool_calls_of(root: &Value) -> Vec<(String, String, Value, Option<String>)> {
 fn outcome_from_status(status: Option<&str>) -> crate::model::ToolOutcome {
     match status.map(str::to_ascii_lowercase).as_deref() {
         None => crate::model::ToolOutcome::Unknown,
-        Some(s) if s.contains("error") || s.contains("fail") || s.contains("cancel") => {
+        Some(s) if s.contains("pending") || s.contains("running") || s.contains("in_progress") => {
+            crate::model::ToolOutcome::Pending
+        }
+        Some(s)
+            if s.contains("error")
+                || s.contains("fail")
+                || s.contains("cancel")
+                || s.contains("reject")
+                || s.contains("denied") =>
+        {
             crate::model::ToolOutcome::Failure
         }
-        Some(_) => crate::model::ToolOutcome::Success,
+        Some(s)
+            if s == "success"
+                || s == "ok"
+                || s == "completed"
+                || s == "succeeded"
+                || s == "done" =>
+        {
+            crate::model::ToolOutcome::Success
+        }
+        Some(_) => crate::model::ToolOutcome::Unknown,
     }
 }
 
@@ -534,7 +549,7 @@ fn usage_to_totals(root: &Value) -> Option<TokenTotals> {
         return None;
     }
     let input = tokens_field(tokens, "input");
-    let cached = tokens_field(tokens, "cached");
+    let cached = tokens_field(tokens, "cached").min(input);
     let thoughts = tokens_field(tokens, "thoughts");
     let output = tokens_field(tokens, "output").saturating_add(thoughts);
     Some(TokenTotals {
@@ -542,7 +557,7 @@ fn usage_to_totals(root: &Value) -> Option<TokenTotals> {
         cached_input_tokens: cached,
         cache_creation_input_tokens: 0,
         output_tokens: output,
-        reasoning_output_tokens: thoughts,
+        reasoning_output_tokens: thoughts.min(output),
         total_tokens: input.saturating_add(output),
         ..Default::default()
     })

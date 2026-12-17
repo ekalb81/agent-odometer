@@ -959,19 +959,27 @@ impl HistoryStore {
     /// there too, so a crash between them cannot leave the marker cleared
     /// with rollups still stale.
     pub fn rebuild_rollups_if_stale_reporting_scope(&self) -> Result<RollupRebuildOutcome> {
-        if !self.rollups_are_stale()? {
+        let mut connection = self.connection()?;
+        if !rollups_are_stale(&connection)? {
             return Ok(RollupRebuildOutcome::NothingDeferred);
         }
-        let pending = {
-            let connection = self.connection()?;
-            pending_rollup_session_count(&connection)?
+        let pending = pending_rollup_session_count(&connection)?;
+        let (scope, outcome) = if pending == 0 {
+            (
+                RollupScope::EntireLedger,
+                RollupRebuildOutcome::EntireLedger,
+            )
+        } else {
+            (
+                RollupScope::DeferredSessions,
+                RollupRebuildOutcome::Scoped { sessions: pending },
+            )
         };
-        if pending == 0 {
-            self.rebuild_rollups_scoped(RollupScope::EntireLedger)?;
-            return Ok(RollupRebuildOutcome::EntireLedger);
-        }
-        self.rebuild_rollups_scoped(RollupScope::DeferredSessions)?;
-        Ok(RollupRebuildOutcome::Scoped { sessions: pending })
+        let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        rebuild_rollups_in_transaction(&transaction, scope)?;
+        clear_rollups_stale(&transaction)?;
+        transaction.commit()?;
+        Ok(outcome)
     }
 
     /// Total `session_json` bytes currently stored, across every session's
@@ -1146,7 +1154,7 @@ impl HistoryStore {
                         // freshly-collapsed session instead of whatever was
                         // cached before the rebuild ran. Must happen before
                         // `session` moves into `batch` below.
-                        if let Some(cache) = scan_cache {
+                        if let Some(cache) = scan_cache.filter(|_| adapter.uses_scan_cache()) {
                             record_scan_cache_refresh(
                                 cache,
                                 &item.path,
@@ -1276,28 +1284,33 @@ impl HistoryStore {
     /// `source_locations` row (duplicate provider IDs under multiple roots),
     /// so the returned keys are deduplicated.
     pub fn finish_scan(&self, generation: i64) -> Result<Vec<String>> {
-        let connection = self.connection()?;
-        let mut statement = connection.prepare(
-            "UPDATE source_locations SET present = 0
-             WHERE present = 1 AND seen_generation < ?1
-               AND ?1 = (SELECT CAST(value AS INTEGER) FROM history_meta WHERE key = 'scan_generation')
-             RETURNING session_key",
-        )?;
-        let mut keys: Vec<String> = statement
-            .query_map([generation], |row| row.get(0))?
-            .collect::<std::result::Result<_, _>>()?;
+        let mut connection = self.connection()?;
+        let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let mut keys: Vec<String> = {
+            let mut statement = transaction.prepare(
+                "UPDATE source_locations SET present = 0
+                 WHERE present = 1 AND seen_generation < ?1
+                   AND ?1 = (SELECT CAST(value AS INTEGER) FROM history_meta WHERE key = 'scan_generation')
+                 RETURNING session_key",
+            )?;
+            let rows = statement
+                .query_map([generation], |row| row.get(0))?
+                .collect::<std::result::Result<Vec<_>, _>>()?;
+            rows
+        };
         keys.sort_unstable();
         keys.dedup();
-        drop(statement);
-        lifecycle::refresh_missing(&connection)?;
+        lifecycle::refresh_missing(&transaction)?;
+        transaction.commit()?;
         Ok(keys)
     }
 
     /// Marks a single source observation missing without touching its archive.
     pub fn mark_path_missing(&self, path: &Path) -> Result<Option<StoredSession>> {
-        let connection = self.connection()?;
+        let mut connection = self.connection()?;
+        let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let path = source_path_key(path);
-        let session_key: Option<String> = connection
+        let session_key: Option<String> = transaction
             .query_row(
                 "SELECT session_key FROM source_locations WHERE path = ?1",
                 [path.as_str()],
@@ -1307,12 +1320,14 @@ impl HistoryStore {
         let Some(session_key) = session_key else {
             return Ok(None);
         };
-        connection.execute(
+        transaction.execute(
             "UPDATE source_locations SET present = 0 WHERE path = ?1",
             [path.as_str()],
         )?;
-        lifecycle::refresh_missing(&connection)?;
-        Ok(Some(load_one(&connection, &session_key)?))
+        lifecycle::refresh_missing(&transaction)?;
+        let stored = load_one(&transaction, &session_key)?;
+        transaction.commit()?;
+        Ok(Some(stored))
     }
 
     /// Stores a revision of a materialized session driven by a
@@ -1370,10 +1385,9 @@ impl HistoryStore {
             keys.push(update_snapshot_in_transaction(&transaction, session)?);
         }
         transaction.commit()?;
-        drop(connection);
         let mut out = Vec::with_capacity(keys.len());
         for key in &keys {
-            out.push(self.load_one(key)?);
+            out.push(load_one(&connection, key)?);
         }
         Ok(out)
     }
@@ -2130,289 +2144,346 @@ impl HistoryStore {
         }
         let full_bucket_ranges: Vec<_> =
             plans.iter().filter_map(|plan| plan.full_buckets).collect();
-        let bucket_predicate = interval_predicate_sql("hour_bucket", &full_bucket_ranges);
         let finding_ranges: Vec<_> = window_ms
             .iter()
             .map(|(from, to)| (from.unwrap_or(i64::MIN), to.unwrap_or(i64::MAX)))
             .collect();
-        let mut finding_predicate = interval_predicate_sql("timestamp_ms", &finding_ranges);
-        if window_ms.contains(&(None, None)) {
-            finding_predicate.push_str(" OR timestamp_ms IS NULL");
-        }
-
-        let mut token_rollup_query = connection.prepare(&format!(
-            "SELECT hour_bucket, model, service_tier, input_tokens, cached_input_tokens,
-                    output_tokens, reasoning_output_tokens, total_tokens, cache_creation_input_tokens,
-                    cache_creation_5m_input_tokens, cache_creation_1h_input_tokens
-             FROM rollup_token_totals WHERE session_key = ?1 AND ({bucket_predicate})",
-        ))?;
-        let mut tool_rollup_query = connection.prepare(&format!(
-            "SELECT hour_bucket, model, calls, reads, searches, mutations, commands, other,
-                    successes, failures, unknown, duration_ms, output_bytes,
-                    core_origin_calls, mcp_origin_calls, provider_origin_calls, unknown_origin_calls
-             FROM rollup_tool_metrics WHERE session_key = ?1 AND ({bucket_predicate})",
-        ))?;
-        let mut chain_rollup_query = connection.prepare(&format!(
-            "SELECT hour_bucket, model, turn_id, target, mutation_count
-             FROM rollup_mutation_chains WHERE session_key = ?1 AND ({bucket_predicate})",
-        ))?;
-        let mut finding_query = connection.prepare(&format!(
-            "SELECT timestamp_ms, rule_id, severity, avoidable_calls
-             FROM durable_finding_events WHERE session_key = ?1 AND ({finding_predicate})",
-        ))?;
-        let mut dimension_rollup_query = connection.prepare(&format!(
-            "SELECT hour_bucket, dimension_kind, dimension_value, calls, failures, output_bytes, duration_ms
-             FROM rollup_tool_dimensions WHERE session_key = ?1 AND ({bucket_predicate})",
-        ))?;
-        let edge_predicate = edge_predicate_sql(&edge_ranges);
-        let mut token_edge_query = (!edge_ranges.is_empty())
-            .then(|| {
-                connection.prepare(&format!(
-                    "SELECT timestamp_ms, model, service_tier, request_input_tokens,
-                            cumulative_total_tokens, input_tokens, cached_input_tokens,
-                            output_tokens, reasoning_output_tokens, total_tokens,
-                            cache_creation_input_tokens, cache_creation_5m_input_tokens, cache_creation_1h_input_tokens
-                     FROM durable_token_events WHERE session_key = ?1 AND ({edge_predicate})
-                     ORDER BY timestamp_ms, event_index"
-                ))
-            })
-            .transpose()?;
-        let mut tool_edge_query = (!edge_ranges.is_empty())
-            .then(|| {
-                connection.prepare(&format!(
-                    "SELECT timestamp_ms, model, kind, outcome, turn_id, target, duration_ms, output_bytes, origin
-                     FROM durable_tool_events WHERE session_key = ?1 AND ({edge_predicate})
-                     ORDER BY timestamp_ms"
-                ))
-            })
-            .transpose()?;
-        let mut dimension_edge_query = (!edge_ranges.is_empty())
-            .then(|| {
-                connection.prepare(&format!(
-                    "SELECT timestamp_ms, dimension_kind, dimension_value, outcome, output_bytes, duration_ms
-                     FROM durable_tool_dimension_events WHERE session_key = ?1 AND ({edge_predicate})
-                     ORDER BY timestamp_ms"
-                ))
-            })
-            .transpose()?;
-
-        for key in session_keys {
+        const KEY_CHUNK: usize = 200;
+        for chunk in session_keys.chunks(KEY_CHUNK) {
             control.check()?;
-            let bucket_params = interval_params(key, &full_bucket_ranges);
+            let in_clause = (1..=chunk.len())
+                .map(|i| format!("?{i}"))
+                .collect::<Vec<_>>()
+                .join(", ");
+            let range_start = chunk.len() + 1;
+            let bucket_predicate =
+                interval_predicate_sql_from("hour_bucket", &full_bucket_ranges, range_start);
+            let mut finding_predicate =
+                interval_predicate_sql_from("timestamp_ms", &finding_ranges, range_start);
+            if window_ms.contains(&(None, None)) {
+                finding_predicate.push_str(" OR timestamp_ms IS NULL");
+            }
+            let edge_predicate =
+                interval_predicate_sql_from("timestamp_ms", &edge_ranges, range_start);
+
+            let bucket_params = chunk_interval_params(chunk, &full_bucket_ranges);
             let bucket_refs: Vec<&dyn rusqlite::ToSql> =
-                bucket_params.iter().map(|value| value.as_ref()).collect();
-            let finding_params = interval_params(key, &finding_ranges);
+                bucket_params.iter().map(|v| v.as_ref()).collect();
+            let finding_params = chunk_interval_params(chunk, &finding_ranges);
             let finding_refs: Vec<&dyn rusqlite::ToSql> =
-                finding_params.iter().map(|value| value.as_ref()).collect();
-            let token_rows: Vec<(i64, String, String, TokenTotals)> = token_rollup_query
-                .query_map(bucket_refs.as_slice(), |row| {
-                    Ok((
-                        row.get::<_, i64>(0)?,
-                        row.get::<_, String>(1)?,
-                        row.get::<_, String>(2)?,
-                        TokenTotals {
-                            input_tokens: row.get::<_, i64>(3)? as u64,
-                            cached_input_tokens: row.get::<_, i64>(4)? as u64,
-                            output_tokens: row.get::<_, i64>(5)? as u64,
-                            reasoning_output_tokens: row.get::<_, i64>(6)? as u64,
-                            total_tokens: row.get::<_, i64>(7)? as u64,
-                            cache_creation_input_tokens: row.get::<_, i64>(8)? as u64,
-                            cache_creation_5m_input_tokens: row.get::<_, i64>(9)? as u64,
-                            cache_creation_1h_input_tokens: row.get::<_, i64>(10)? as u64,
-                        },
-                    ))
-                })?
-                .collect_bounded(Some(control))?;
-            let tool_rows: Vec<(i64, String, ToolMetrics)> = tool_rollup_query
-                .query_map(bucket_refs.as_slice(), |row| {
-                    Ok((
-                        row.get::<_, i64>(0)?,
-                        row.get::<_, String>(1)?,
-                        ToolMetrics {
-                            calls: row.get::<_, i64>(2)? as u64,
-                            reads: row.get::<_, i64>(3)? as u64,
-                            searches: row.get::<_, i64>(4)? as u64,
-                            mutations: row.get::<_, i64>(5)? as u64,
-                            commands: row.get::<_, i64>(6)? as u64,
-                            other: row.get::<_, i64>(7)? as u64,
-                            successes: row.get::<_, i64>(8)? as u64,
-                            failures: row.get::<_, i64>(9)? as u64,
-                            unknown: row.get::<_, i64>(10)? as u64,
-                            duration_ms: row.get::<_, i64>(11)? as u64,
-                            output_bytes: row.get::<_, i64>(12)? as u64,
-                            core_origin_calls: row.get::<_, i64>(13)? as u64,
-                            mcp_origin_calls: row.get::<_, i64>(14)? as u64,
-                            provider_origin_calls: row.get::<_, i64>(15)? as u64,
-                            unknown_origin_calls: row.get::<_, i64>(16)? as u64,
-                            ..Default::default()
-                        },
-                    ))
-                })?
-                .collect_bounded(Some(control))?;
-            let chain_rows: Vec<(i64, String, String, String, u64)> = chain_rollup_query
-                .query_map(bucket_refs.as_slice(), |row| {
-                    Ok((
-                        row.get::<_, i64>(0)?,
-                        row.get::<_, String>(1)?,
-                        row.get::<_, String>(2)?,
-                        row.get::<_, String>(3)?,
-                        row.get::<_, i64>(4)? as u64,
-                    ))
-                })?
-                .collect_bounded(Some(control))?;
-            let dimension_rows: Vec<(i64, String, String, ToolDimensionMetrics)> =
-                dimension_rollup_query
+                finding_params.iter().map(|v| v.as_ref()).collect();
+            let edge_params = chunk_interval_params(chunk, &edge_ranges);
+            let edge_refs: Vec<&dyn rusqlite::ToSql> =
+                edge_params.iter().map(|v| v.as_ref()).collect();
+
+            let mut token_by_key: HashMap<String, Vec<(i64, String, String, TokenTotals)>> =
+                HashMap::new();
+            let mut tool_by_key: HashMap<String, Vec<(i64, String, ToolMetrics)>> = HashMap::new();
+            type ChainEntry = (i64, String, String, String, u64);
+            let mut chain_by_key: HashMap<String, Vec<ChainEntry>> = HashMap::new();
+            let mut dim_by_key: HashMap<String, Vec<(i64, String, String, ToolDimensionMetrics)>> =
+                HashMap::new();
+            let mut finding_by_key: HashMap<String, Vec<OptimizationFinding>> = HashMap::new();
+            let mut edge_tokens_by_key: HashMap<String, Vec<TokenHistoryPoint>> = HashMap::new();
+            let mut edge_tools_by_key: HashMap<String, Vec<ToolObservation>> = HashMap::new();
+            let mut edge_dims_by_key: HashMap<String, Vec<DimensionEdgeEvent>> = HashMap::new();
+
+            if !full_bucket_ranges.is_empty() {
+                let mut stmt = connection.prepare(&format!(
+                    "SELECT session_key, hour_bucket, model, service_tier, input_tokens, cached_input_tokens,
+                            output_tokens, reasoning_output_tokens, total_tokens, cache_creation_input_tokens,
+                            cache_creation_5m_input_tokens, cache_creation_1h_input_tokens
+                     FROM rollup_token_totals WHERE session_key IN ({in_clause}) AND ({bucket_predicate})"
+                ))?;
+                for row in stmt
                     .query_map(bucket_refs.as_slice(), |row| {
                         Ok((
-                            row.get::<_, i64>(0)?,
-                            row.get::<_, String>(1)?,
-                            row.get::<_, String>(2)?,
-                            ToolDimensionMetrics {
-                                calls: row.get::<_, i64>(3)? as u64,
-                                failures: row.get::<_, i64>(4)? as u64,
-                                output_bytes: row.get::<_, i64>(5)? as u64,
-                                duration_ms: row.get::<_, i64>(6)? as u64,
-                                tokens: 0,
+                            row.get::<_, String>(0)?,
+                            (
+                                row.get::<_, i64>(1)?,
+                                row.get::<_, String>(2)?,
+                                row.get::<_, String>(3)?,
+                                TokenTotals {
+                                    input_tokens: row.get::<_, i64>(4)? as u64,
+                                    cached_input_tokens: row.get::<_, i64>(5)? as u64,
+                                    output_tokens: row.get::<_, i64>(6)? as u64,
+                                    reasoning_output_tokens: row.get::<_, i64>(7)? as u64,
+                                    total_tokens: row.get::<_, i64>(8)? as u64,
+                                    cache_creation_input_tokens: row.get::<_, i64>(9)? as u64,
+                                    cache_creation_5m_input_tokens: row.get::<_, i64>(10)? as u64,
+                                    cache_creation_1h_input_tokens: row.get::<_, i64>(11)? as u64,
+                                },
+                            ),
+                        ))
+                    })?
+                    .collect_bounded(Some(control))?
+                {
+                    token_by_key.entry(row.0).or_default().push(row.1);
+                }
+
+                let mut stmt = connection.prepare(&format!(
+                    "SELECT session_key, hour_bucket, model, calls, reads, searches, mutations, commands, other,
+                            successes, failures, unknown, duration_ms, output_bytes,
+                            core_origin_calls, mcp_origin_calls, provider_origin_calls, unknown_origin_calls
+                     FROM rollup_tool_metrics WHERE session_key IN ({in_clause}) AND ({bucket_predicate})"
+                ))?;
+                for row in stmt
+                    .query_map(bucket_refs.as_slice(), |row| {
+                        Ok((
+                            row.get::<_, String>(0)?,
+                            (
+                                row.get::<_, i64>(1)?,
+                                row.get::<_, String>(2)?,
+                                ToolMetrics {
+                                    calls: row.get::<_, i64>(3)? as u64,
+                                    reads: row.get::<_, i64>(4)? as u64,
+                                    searches: row.get::<_, i64>(5)? as u64,
+                                    mutations: row.get::<_, i64>(6)? as u64,
+                                    commands: row.get::<_, i64>(7)? as u64,
+                                    other: row.get::<_, i64>(8)? as u64,
+                                    successes: row.get::<_, i64>(9)? as u64,
+                                    failures: row.get::<_, i64>(10)? as u64,
+                                    unknown: row.get::<_, i64>(11)? as u64,
+                                    duration_ms: row.get::<_, i64>(12)? as u64,
+                                    output_bytes: row.get::<_, i64>(13)? as u64,
+                                    core_origin_calls: row.get::<_, i64>(14)? as u64,
+                                    mcp_origin_calls: row.get::<_, i64>(15)? as u64,
+                                    provider_origin_calls: row.get::<_, i64>(16)? as u64,
+                                    unknown_origin_calls: row.get::<_, i64>(17)? as u64,
+                                    ..Default::default()
+                                },
+                            ),
+                        ))
+                    })?
+                    .collect_bounded(Some(control))?
+                {
+                    tool_by_key.entry(row.0).or_default().push(row.1);
+                }
+
+                let mut stmt = connection.prepare(&format!(
+                    "SELECT session_key, hour_bucket, model, turn_id, target, mutation_count
+                     FROM rollup_mutation_chains WHERE session_key IN ({in_clause}) AND ({bucket_predicate})"
+                ))?;
+                for row in stmt
+                    .query_map(bucket_refs.as_slice(), |row| {
+                        Ok((
+                            row.get::<_, String>(0)?,
+                            (
+                                row.get::<_, i64>(1)?,
+                                row.get::<_, String>(2)?,
+                                row.get::<_, String>(3)?,
+                                row.get::<_, String>(4)?,
+                                row.get::<_, i64>(5)? as u64,
+                            ),
+                        ))
+                    })?
+                    .collect_bounded(Some(control))?
+                {
+                    chain_by_key.entry(row.0).or_default().push(row.1);
+                }
+
+                let mut stmt = connection.prepare(&format!(
+                    "SELECT session_key, hour_bucket, dimension_kind, dimension_value, calls, failures, output_bytes, duration_ms
+                     FROM rollup_tool_dimensions WHERE session_key IN ({in_clause}) AND ({bucket_predicate})"
+                ))?;
+                for row in stmt
+                    .query_map(bucket_refs.as_slice(), |row| {
+                        Ok((
+                            row.get::<_, String>(0)?,
+                            (
+                                row.get::<_, i64>(1)?,
+                                row.get::<_, String>(2)?,
+                                row.get::<_, String>(3)?,
+                                ToolDimensionMetrics {
+                                    calls: row.get::<_, i64>(4)? as u64,
+                                    failures: row.get::<_, i64>(5)? as u64,
+                                    output_bytes: row.get::<_, i64>(6)? as u64,
+                                    duration_ms: row.get::<_, i64>(7)? as u64,
+                                    tokens: 0,
+                                },
+                            ),
+                        ))
+                    })?
+                    .collect_bounded(Some(control))?
+                {
+                    dim_by_key.entry(row.0).or_default().push(row.1);
+                }
+            }
+
+            {
+                let mut stmt = connection.prepare(&format!(
+                    "SELECT session_key, timestamp_ms, rule_id, severity, avoidable_calls
+                     FROM durable_finding_events WHERE session_key IN ({in_clause}) AND ({finding_predicate})"
+                ))?;
+                for row in stmt
+                    .query_map(finding_refs.as_slice(), |row| {
+                        Ok((
+                            row.get::<_, String>(0)?,
+                            OptimizationFinding {
+                                timestamp: row
+                                    .get::<_, Option<i64>>(1)?
+                                    .and_then(|ms| chrono::Utc.timestamp_millis_opt(ms).single()),
+                                rule_id: row.get(2)?,
+                                severity: row.get(3)?,
+                                avoidable_calls: row.get::<_, i64>(4)? as u64,
+                                ..OptimizationFinding::default()
                             },
                         ))
                     })?
-                    .collect_bounded(Some(control))?;
-            let edge_params = |key: &str| interval_params(key, &edge_ranges);
-            let edge_tokens: Vec<TokenHistoryPoint> = match token_edge_query.as_mut() {
-                Some(query) => {
-                    let params = edge_params(key);
-                    let refs: Vec<&dyn rusqlite::ToSql> =
-                        params.iter().map(|value| value.as_ref()).collect();
-                    query
-                        .query_map(refs.as_slice(), |row| {
-                            Ok(TokenHistoryPoint {
-                                timestamp: chrono::Utc
-                                    .timestamp_millis_opt(row.get::<_, i64>(0)?)
-                                    .single()
-                                    .unwrap_or_default(),
-                                model: row.get(1)?,
-                                service_tier: row.get(2)?,
-                                request_input_tokens: row
-                                    .get::<_, Option<i64>>(3)?
-                                    .map(|value| value as u64),
-                                total_tokens: row.get::<_, i64>(4)? as u64,
-                                delta: TokenTotals {
-                                    input_tokens: row.get::<_, i64>(5)? as u64,
-                                    cached_input_tokens: row.get::<_, i64>(6)? as u64,
-                                    output_tokens: row.get::<_, i64>(7)? as u64,
-                                    reasoning_output_tokens: row.get::<_, i64>(8)? as u64,
-                                    total_tokens: row.get::<_, i64>(9)? as u64,
-                                    cache_creation_input_tokens: row.get::<_, i64>(10)? as u64,
-                                    cache_creation_5m_input_tokens: row.get::<_, i64>(11)? as u64,
-                                    cache_creation_1h_input_tokens: row.get::<_, i64>(12)? as u64,
-                                },
-                            })
-                        })?
-                        .collect_bounded(Some(control))?
+                    .collect_bounded(Some(control))?
+                {
+                    finding_by_key.entry(row.0).or_default().push(row.1);
                 }
-                None => Vec::new(),
-            };
-            let edge_tools: Vec<ToolObservation> = match tool_edge_query.as_mut() {
-                Some(query) => {
-                    let params = edge_params(key);
-                    let refs: Vec<&dyn rusqlite::ToSql> =
-                        params.iter().map(|value| value.as_ref()).collect();
-                    query
-                        .query_map(refs.as_slice(), |row| {
-                            Ok(ToolObservation {
-                                call_id: String::new(),
-                                turn_id: row.get(4)?,
-                                // Not persisted: metric reconstruction reads
-                                // only kind/outcome/origin/model/turn/target/
-                                // duration/bytes. Any future metric keyed on
-                                // harness, name, providers, or effective_tools
-                                // must extend the fact schema first.
-                                harness: codex_provider_id(),
-                                model: row.get(1)?,
+            }
+
+            if !edge_ranges.is_empty() {
+                let mut stmt = connection.prepare(&format!(
+                    "SELECT session_key, timestamp_ms, model, service_tier, request_input_tokens,
+                            cumulative_total_tokens, input_tokens, cached_input_tokens,
+                            output_tokens, reasoning_output_tokens, total_tokens,
+                            cache_creation_input_tokens, cache_creation_5m_input_tokens, cache_creation_1h_input_tokens
+                     FROM durable_token_events WHERE session_key IN ({in_clause}) AND ({edge_predicate})
+                     ORDER BY timestamp_ms, event_index"
+                ))?;
+                for row in stmt
+                    .query_map(edge_refs.as_slice(), |row| {
+                        Ok((
+                            row.get::<_, String>(0)?,
+                            TokenHistoryPoint {
                                 timestamp: chrono::Utc
-                                    .timestamp_millis_opt(row.get::<_, i64>(0)?)
+                                    .timestamp_millis_opt(row.get::<_, i64>(1)?)
                                     .single()
                                     .unwrap_or_default(),
-                                kind: tool_kind_from_str(&row.get::<_, String>(2)?),
+                                model: row.get(2)?,
+                                service_tier: row.get(3)?,
+                                request_input_tokens: row
+                                    .get::<_, Option<i64>>(4)?
+                                    .map(|value| value as u64),
+                                total_tokens: row.get::<_, i64>(5)? as u64,
+                                delta: TokenTotals {
+                                    input_tokens: row.get::<_, i64>(6)? as u64,
+                                    cached_input_tokens: row.get::<_, i64>(7)? as u64,
+                                    output_tokens: row.get::<_, i64>(8)? as u64,
+                                    reasoning_output_tokens: row.get::<_, i64>(9)? as u64,
+                                    total_tokens: row.get::<_, i64>(10)? as u64,
+                                    cache_creation_input_tokens: row.get::<_, i64>(11)? as u64,
+                                    cache_creation_5m_input_tokens: row.get::<_, i64>(12)? as u64,
+                                    cache_creation_1h_input_tokens: row.get::<_, i64>(13)? as u64,
+                                },
+                            },
+                        ))
+                    })?
+                    .collect_bounded(Some(control))?
+                {
+                    edge_tokens_by_key.entry(row.0).or_default().push(row.1);
+                }
+
+                let mut stmt = connection.prepare(&format!(
+                    "SELECT session_key, timestamp_ms, model, kind, outcome, turn_id, target, duration_ms, output_bytes, origin
+                     FROM durable_tool_events WHERE session_key IN ({in_clause}) AND ({edge_predicate})
+                     ORDER BY timestamp_ms"
+                ))?;
+                for row in stmt
+                    .query_map(edge_refs.as_slice(), |row| {
+                        Ok((
+                            row.get::<_, String>(0)?,
+                            ToolObservation {
+                                call_id: String::new(),
+                                turn_id: row.get(5)?,
+                                harness: codex_provider_id(),
+                                model: row.get(2)?,
+                                timestamp: chrono::Utc
+                                    .timestamp_millis_opt(row.get::<_, i64>(1)?)
+                                    .single()
+                                    .unwrap_or_default(),
+                                kind: tool_kind_from_str(&row.get::<_, String>(3)?),
                                 name: String::new(),
                                 namespace: None,
                                 providers: Vec::new(),
                                 effective_tools: Vec::new(),
-                                target: row.get(5)?,
+                                target: row.get(6)?,
                                 resource_id: None,
-                                origin: ToolOrigin::from_str_or_unknown(&row.get::<_, String>(8)?),
-                                // Not persisted here either: the issue #44
-                                // open-set dimensions (mcp_server/
-                                // shell_family/language) are reconstructed
-                                // from `durable_tool_dimension_events`
-                                // separately (see `dimension_edge_rows`),
-                                // not from this fact row.
+                                origin: ToolOrigin::from_str_or_unknown(&row.get::<_, String>(9)?),
                                 shell_family: None,
                                 language: None,
-                                outcome: tool_outcome_from_str(&row.get::<_, String>(3)?),
+                                outcome: tool_outcome_from_str(&row.get::<_, String>(4)?),
+                                duration_ms: row
+                                    .get::<_, Option<i64>>(7)?
+                                    .map(|value| value as u64),
+                                output_bytes: row.get::<_, i64>(8)? as u64,
+                            },
+                        ))
+                    })?
+                    .collect_bounded(Some(control))?
+                {
+                    edge_tools_by_key.entry(row.0).or_default().push(row.1);
+                }
+
+                let mut stmt = connection.prepare(&format!(
+                    "SELECT session_key, timestamp_ms, dimension_kind, dimension_value, outcome, output_bytes, duration_ms
+                     FROM durable_tool_dimension_events WHERE session_key IN ({in_clause}) AND ({edge_predicate})
+                     ORDER BY timestamp_ms"
+                ))?;
+                for row in stmt
+                    .query_map(edge_refs.as_slice(), |row| {
+                        Ok((
+                            row.get::<_, String>(0)?,
+                            DimensionEdgeEvent {
+                                timestamp_ms: row.get::<_, i64>(1)?,
+                                dimension_kind: row.get::<_, String>(2)?,
+                                dimension_value: row.get::<_, String>(3)?,
+                                outcome: tool_outcome_from_str(&row.get::<_, String>(4)?),
+                                output_bytes: row.get::<_, i64>(5)? as u64,
                                 duration_ms: row
                                     .get::<_, Option<i64>>(6)?
                                     .map(|value| value as u64),
-                                output_bytes: row.get::<_, i64>(7)? as u64,
-                            })
-                        })?
-                        .collect_bounded(Some(control))?
+                            },
+                        ))
+                    })?
+                    .collect_bounded(Some(control))?
+                {
+                    edge_dims_by_key.entry(row.0).or_default().push(row.1);
                 }
-                None => Vec::new(),
-            };
-            let edge_dimensions: Vec<DimensionEdgeEvent> = match dimension_edge_query.as_mut() {
-                Some(query) => {
-                    let params = edge_params(key);
-                    let refs: Vec<&dyn rusqlite::ToSql> =
-                        params.iter().map(|value| value.as_ref()).collect();
-                    query
-                        .query_map(refs.as_slice(), |row| {
-                            Ok(DimensionEdgeEvent {
-                                timestamp_ms: row.get::<_, i64>(0)?,
-                                dimension_kind: row.get::<_, String>(1)?,
-                                dimension_value: row.get::<_, String>(2)?,
-                                outcome: tool_outcome_from_str(&row.get::<_, String>(3)?),
-                                output_bytes: row.get::<_, i64>(4)? as u64,
-                                duration_ms: row
-                                    .get::<_, Option<i64>>(5)?
-                                    .map(|value| value as u64),
-                            })
-                        })?
-                        .collect_bounded(Some(control))?
-                }
-                None => Vec::new(),
-            };
-            let findings: Vec<OptimizationFinding> = finding_query
-                .query_map(finding_refs.as_slice(), |row| {
-                    Ok(OptimizationFinding {
-                        timestamp: row
-                            .get::<_, Option<i64>>(0)?
-                            .and_then(|ms| chrono::Utc.timestamp_millis_opt(ms).single()),
-                        rule_id: row.get(1)?,
-                        severity: row.get(2)?,
-                        avoidable_calls: row.get::<_, i64>(3)? as u64,
-                        ..OptimizationFinding::default()
-                    })
-                })?
-                .collect_bounded(Some(control))?;
+            }
 
-            for (window_index, ((from_ms, to_ms), plan)) in window_ms.iter().zip(&plans).enumerate()
-            {
-                let range = compute_range_totals(
-                    *from_ms,
-                    *to_ms,
-                    plan,
-                    &token_rows,
-                    &tool_rows,
-                    &chain_rows,
-                    &edge_tokens,
-                    &edge_tools,
-                    &findings,
-                    &dimension_rows,
-                    &edge_dimensions,
-                );
-                if crate::commands::range_has_data(&range) {
-                    out[window_index].insert(key.clone(), range);
+            let empty_tokens = Vec::new();
+            let empty_tools = Vec::new();
+            let empty_chains = Vec::new();
+            let empty_dims = Vec::new();
+            let empty_findings = Vec::new();
+            let empty_edge_tokens = Vec::new();
+            let empty_edge_tools = Vec::new();
+            let empty_edge_dims = Vec::new();
+
+            for key in chunk {
+                let token_rows = token_by_key.get(key).unwrap_or(&empty_tokens);
+                let tool_rows = tool_by_key.get(key).unwrap_or(&empty_tools);
+                let chain_rows = chain_by_key.get(key).unwrap_or(&empty_chains);
+                let dimension_rows = dim_by_key.get(key).unwrap_or(&empty_dims);
+                let findings = finding_by_key.get(key).unwrap_or(&empty_findings);
+                let edge_tokens = edge_tokens_by_key.get(key).unwrap_or(&empty_edge_tokens);
+                let edge_tools = edge_tools_by_key.get(key).unwrap_or(&empty_edge_tools);
+                let edge_dimensions = edge_dims_by_key.get(key).unwrap_or(&empty_edge_dims);
+
+                for (window_index, ((from_ms, to_ms), plan)) in
+                    window_ms.iter().zip(&plans).enumerate()
+                {
+                    let range = compute_range_totals(
+                        *from_ms,
+                        *to_ms,
+                        plan,
+                        token_rows,
+                        tool_rows,
+                        chain_rows,
+                        edge_tokens,
+                        edge_tools,
+                        findings,
+                        dimension_rows,
+                        edge_dimensions,
+                    );
+                    if crate::commands::range_has_data(&range) {
+                        out[window_index].insert(key.clone(), range);
+                    }
                 }
             }
         }
@@ -2887,15 +2958,8 @@ fn plan_window(from_ms: Option<i64>, to_ms: Option<i64>) -> WindowPlan {
     }
 }
 
-/// Builds the `(timestamp_ms BETWEEN ?n AND ?n+1) OR ...` predicate for the
-/// union of edge ranges, with parameter placeholders starting at `?2` (`?1`
-/// is reserved for `session_key`).
-fn edge_predicate_sql(edge_ranges: &[(i64, i64)]) -> String {
-    interval_predicate_sql("timestamp_ms", edge_ranges)
-}
-
 /// Internal column names only; all range values remain bound parameters.
-fn interval_predicate_sql(column: &str, ranges: &[(i64, i64)]) -> String {
+fn interval_predicate_sql_from(column: &str, ranges: &[(i64, i64)], start_param: usize) -> String {
     if ranges.is_empty() {
         return "0".into();
     }
@@ -2903,17 +2967,20 @@ fn interval_predicate_sql(column: &str, ranges: &[(i64, i64)]) -> String {
         .map(|index| {
             format!(
                 "({column} BETWEEN ?{} AND ?{})",
-                index * 2 + 2,
-                index * 2 + 3
+                index * 2 + start_param,
+                index * 2 + start_param + 1
             )
         })
         .collect::<Vec<_>>()
         .join(" OR ")
 }
 
-fn interval_params(key: &str, ranges: &[(i64, i64)]) -> Vec<Box<dyn rusqlite::ToSql>> {
-    let mut params: Vec<Box<dyn rusqlite::ToSql>> = Vec::with_capacity(1 + ranges.len() * 2);
-    params.push(Box::new(key.to_owned()));
+fn chunk_interval_params(keys: &[String], ranges: &[(i64, i64)]) -> Vec<Box<dyn rusqlite::ToSql>> {
+    let mut params: Vec<Box<dyn rusqlite::ToSql>> =
+        Vec::with_capacity(keys.len() + ranges.len() * 2);
+    for key in keys {
+        params.push(Box::new(key.clone()));
+    }
     for (from, to) in ranges {
         params.push(Box::new(*from));
         params.push(Box::new(*to));
@@ -4817,27 +4884,34 @@ fn reconcile_session(
     // with the same parent and a non-empty compatible event lineage.
     if is_legacy_claude_subagent(incoming) {
         let parent = incoming.parent_thread_id.as_deref().expect("checked above");
-        let mut statement = transaction.prepare(
-            "SELECT d.session_key, s.session_json
-             FROM durable_sessions d JOIN session_snapshots s
-               ON s.session_key = d.session_key AND s.version = d.current_snapshot_version",
-        )?;
-        let candidates = statement
-            .query_map([], |row| {
-                Ok((row.get::<_, String>(0)?, row.get::<_, Vec<u8>>(1)?))
-            })?
-            .collect::<std::result::Result<Vec<_>, _>>()?;
-        drop(statement);
-        for (key, raw) in candidates {
-            let stored: Session = serde_json::from_slice(&raw)
-                .with_context(|| format!("corrupt durable session snapshot for {key}"))?;
-            if key != identity
-                && is_legacy_claude_subagent(&stored)
-                && stored.parent_thread_id.as_deref() == Some(parent)
-                && !incoming.tokens_history.is_empty()
-                && !stored.tokens_history.is_empty()
-                && histories_share_lineage(&incoming.tokens_history, &stored.tokens_history)
-            {
+        if !incoming.tokens_history.is_empty() {
+            let prefix = format!("claude_code:subagent:{parent}:%");
+            let matched_key = {
+                let mut statement = transaction.prepare(
+                    "SELECT d.session_key, s.session_json
+                     FROM durable_sessions d JOIN session_snapshots s
+                       ON s.session_key = d.session_key AND s.version = d.current_snapshot_version
+                     WHERE d.identity_key LIKE ?1 AND d.session_key <> ?2",
+                )?;
+                let mut rows = statement.query(params![prefix, identity])?;
+                let mut found = None;
+                while let Some(row) = rows.next()? {
+                    let key: String = row.get(0)?;
+                    let raw: Vec<u8> = row.get(1)?;
+                    let stored: Session = serde_json::from_slice(&raw)
+                        .with_context(|| format!("corrupt durable session snapshot for {key}"))?;
+                    if is_legacy_claude_subagent(&stored)
+                        && stored.parent_thread_id.as_deref() == Some(parent)
+                        && !stored.tokens_history.is_empty()
+                        && histories_share_lineage(&incoming.tokens_history, &stored.tokens_history)
+                    {
+                        found = Some(key);
+                        break;
+                    }
+                }
+                found
+            };
+            if let Some(key) = matched_key {
                 transaction.execute(
                     "UPDATE durable_sessions SET last_seen_at_ms = ?2 WHERE session_key = ?1",
                     params![key, now],
@@ -5051,33 +5125,12 @@ enum SnapshotPolicy {
     MetadataOverlay,
 }
 
-/// Resolves the exact `(key, size, mtime_ms)` a fresh directory scan would
-/// compute for `path` *if the configured root's own casing matches the
-/// disk's* — the common case — for [`record_scan_cache_refresh`] to key a
-/// scan-cache write with during [`HistoryStore::rebuild_from_transcripts`]
-/// (issue #174).
-///
-/// This canonicalizes rather than using `path` as given because every path
-/// a rebuild sees came back out of this store, where it was already folded
-/// through [`source_path_key`] — lowercased on Windows, `/`-separated —
-/// while `scanner::scan_all` keys the cache with the raw, case-preserved
-/// path `WalkDir` discovers. `std::fs::canonicalize` resolves a path to its
-/// on-disk stored casing (confirmed empirically: a deliberately lowercased
-/// input round-trips to the real mixed-case name), so re-deriving the key
-/// this way recovers the same string `scanner::scan_all` would have used —
-/// *provided* the configured provider root itself is already spelled the
-/// way the disk spells it. When it is not (a root typed as `C:\users\...`
-/// over a disk that reports `C:\Users\...`), `WalkDir` still keys its cache
-/// rows with the root's own casing, not the disk's, so this function's
-/// canonical answer and the *actual* stale row's key can differ in that
-/// root segment specifically — see [`sweep_normalized_scan_cache_duplicates`],
-/// which exists to catch exactly that gap; this function alone is not
-/// sufficient to guarantee the stale row is reached. Returns `None` when
-/// the path cannot be resolved on disk right now (a race with deletion) or
-/// its metadata cannot be read afterward.
+/// Resolves the rebuild's cache key from the on-disk path. The history store
+/// folds case on Windows, while WalkDir preserves the configured root's
+/// spelling. Scans can fall back to the canonical key after the sweep removes
+/// any stale entry under the configured spelling.
 fn resolve_scan_cache_key_and_stamp(path: &Path) -> Option<(String, u64, u64)> {
-    let canonical = std::fs::canonicalize(path).ok()?;
-    let canonical = crate::paths::strip_verbatim_prefix(&canonical);
+    let canonical = scan_cache::canonical_source_path(path)?;
     let (size, mtime_ms) = scan_cache::file_stamp(&canonical)?;
     Some((canonical.to_string_lossy().into_owned(), size, mtime_ms))
 }
@@ -5376,16 +5429,16 @@ fn observe_one_in_transaction(
             maintain_rollups,
         )?;
         store_finding_events(transaction, &key, &session.optimization_findings)?;
-    }
-    let rollups_deferred = !maintain_rollups && facts_changed;
-    if rollups_deferred {
-        mark_rollups_stale(transaction, &key)?;
-    }
-    if facts_changed {
+        // Only clear `ledger_dirty` once the normalized fact tables have been
+        // synchronized against the snapshot.
         transaction.execute(
             "UPDATE durable_sessions SET ledger_dirty = 0 WHERE session_key = ?1",
             [key.as_str()],
         )?;
+    }
+    let rollups_deferred = !maintain_rollups && facts_changed;
+    if rollups_deferred {
+        mark_rollups_stale(transaction, &key)?;
     }
     refresh_collision_flags(transaction, &identity)?;
     let displaced_key = displaced_key.filter(|previous| previous != &key);
@@ -6188,8 +6241,8 @@ fn store_token_events(
     // Histories are append-only within one reconciled lineage, so only the
     // new suffix needs insertion. Preparing once also avoids reparsing the
     // statement for each new event.
-    let mut statement = transaction.prepare(
-        "INSERT INTO durable_token_events(
+    let mut insert_stmt = transaction.prepare(
+        "INSERT OR IGNORE INTO durable_token_events(
            session_key, event_key, event_index, timestamp_ms, model, service_tier, request_input_tokens,
            cumulative_total_tokens, input_tokens, cached_input_tokens, output_tokens,
            reasoning_output_tokens, total_tokens, cache_creation_input_tokens,
@@ -6197,13 +6250,45 @@ fn store_token_events(
          VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)
          ON CONFLICT(session_key, event_key) DO NOTHING",
     )?;
-    let mut update_evidence = transaction.prepare(
-        "UPDATE durable_token_events SET request_input_tokens = ?3
+    let mut backfill_req_stmt = transaction.prepare(
+        "UPDATE durable_token_events
+         SET request_input_tokens = ?3
          WHERE session_key = ?1 AND event_key = ?2",
     )?;
-    // Only a newly inserted fact contributes to its hourly rollup.
-    let mut upsert = maintain_rollups.then(|| {
-        transaction.prepare(
+    let mut newly_inserted: Vec<&TokenHistoryPoint> = Vec::new();
+    for (index, event) in events.iter().enumerate().skip(next_event_index) {
+        let event_key = token_event_key(event);
+        let req_input = event.request_input_tokens.map(to_i64).transpose()?;
+        let inserted = insert_stmt.execute(params![
+            key,
+            event_key,
+            i64::try_from(index).context("token event index exceeded SQLite integer range")?,
+            event.timestamp.timestamp_millis(),
+            event.model,
+            event.service_tier,
+            req_input,
+            to_i64(event.total_tokens)?,
+            to_i64(event.delta.input_tokens)?,
+            to_i64(event.delta.cached_input_tokens)?,
+            to_i64(event.delta.output_tokens)?,
+            to_i64(event.delta.reasoning_output_tokens)?,
+            to_i64(event.delta.total_tokens)?,
+            to_i64(event.delta.cache_creation_input_tokens)?,
+            to_i64(event.delta.cache_creation_5m_input_tokens)?,
+            to_i64(event.delta.cache_creation_1h_input_tokens)?,
+        ])?;
+        if inserted > 0 {
+            newly_inserted.push(event);
+        } else if let Some(req_input) = req_input {
+            backfill_req_stmt.execute(params![key, event_key, req_input])?;
+        }
+    }
+
+    // Maintain the #107 hour-bucket token rollup incrementally, adding ONLY
+    // events that were genuinely inserted above so `ON CONFLICT` collisions
+    // never double-count into `rollup_token_totals`.
+    if maintain_rollups && !newly_inserted.is_empty() {
+        let mut upsert = transaction.prepare(
             "INSERT INTO rollup_token_totals(
                session_key, hour_bucket, model, service_tier,
                input_tokens, cached_input_tokens, output_tokens, reasoning_output_tokens, total_tokens,
@@ -6218,33 +6303,8 @@ fn store_token_events(
                cache_creation_input_tokens = cache_creation_input_tokens + excluded.cache_creation_input_tokens,
                cache_creation_5m_input_tokens = cache_creation_5m_input_tokens + excluded.cache_creation_5m_input_tokens,
                cache_creation_1h_input_tokens = cache_creation_1h_input_tokens + excluded.cache_creation_1h_input_tokens",
-        )
-    }).transpose()?;
-    for (index, event) in events.iter().enumerate().skip(next_event_index) {
-        let event_key = token_event_key(event);
-        let inserted = statement.execute(params![
-            key,
-            event_key,
-            i64::try_from(index).context("token event index exceeded SQLite integer range")?,
-            event.timestamp.timestamp_millis(),
-            event.model,
-            event.service_tier,
-            event.request_input_tokens.map(to_i64).transpose()?,
-            to_i64(event.total_tokens)?,
-            to_i64(event.delta.input_tokens)?,
-            to_i64(event.delta.cached_input_tokens)?,
-            to_i64(event.delta.output_tokens)?,
-            to_i64(event.delta.reasoning_output_tokens)?,
-            to_i64(event.delta.total_tokens)?,
-            to_i64(event.delta.cache_creation_input_tokens)?,
-            to_i64(event.delta.cache_creation_5m_input_tokens)?,
-            to_i64(event.delta.cache_creation_1h_input_tokens)?,
-        ])?;
-        if inserted == 0 {
-            if let Some(request_input) = event.request_input_tokens {
-                update_evidence.execute(params![key, event_key, to_i64(request_input)?])?;
-            }
-        } else if let Some(upsert) = &mut upsert {
+        )?;
+        for event in newly_inserted {
             upsert.execute(params![
                 key,
                 hour_bucket(event.timestamp.timestamp_millis()),
@@ -15263,40 +15323,9 @@ mod tests {
     #[test]
     #[cfg(windows)]
     fn rebuild_deletes_a_differently_cased_stale_scan_cache_row_instead_of_leaving_it() {
-        // Issue #174 follow-up: a configured provider root can be spelled
-        // differently than the disk actually stores it (e.g. a root typed
-        // as `C:\users\...` over a disk that reports `C:\Users\...`).
-        // `scanner::scan_all` always keys a cache row off `WalkDir`'s raw
-        // path, which carries the *root's own* casing for the root
-        // portion — not necessarily the disk's — so a stale row cached
-        // under a misconfigured root can differ, in exactly that segment,
-        // from the canonical (disk-accurate) key
-        // `resolve_scan_cache_key_and_stamp` resolves for the very same
-        // session. Writing only under the canonical key would insert a
-        // second row and leave the real stale row completely untouched:
-        // the next scan (against the same still-misconfigured root) would
-        // hit it and replay pre-rebuild content straight back into the
-        // ledger — issue #174 reproducing in full, with this fix's own
-        // `cache_hits` assertion above still green, because that test's
-        // `tempdir()`-sourced root trivially already matches disk casing
-        // and is blind to this.
-        //
-        // This constructs the mismatch directly rather than depending on
-        // the OS to hand back a differently-cased root: Windows' filesystem
-        // is case-insensitive, so an uppercased root string still resolves
-        // every file underneath it, letting the cache be seeded with a
-        // stale row under a key no real disk casing would ever produce.
-        //
-        // `#[cfg(windows)]` is load-bearing, not incidental: on a
-        // case-sensitive filesystem (CI's `ubuntu-22.04` runner included —
-        // see `.github/workflows/ci.yml`), `misconfigured_root` would name
-        // a directory that genuinely does not exist, and — independent of
-        // that — `source_path_key`/`normalized_path_key` only fold case
-        // `cfg!(windows)`-conditionally, so two differently-cased strings
-        // are not "the same normalized path" anywhere else. The bug this
-        // pins is Windows-only by construction; there is no cross-platform
-        // way to exercise it, and gating rather than forcing it to "pass"
-        // elsewhere is the accurate reflection of that, not a workaround.
+        // Construct a source root that resolves to the same file on Windows
+        // but reaches the scan cache under a different spelling. Rebuild
+        // must remove the stale entry and the next scan must use the fresh one.
         use crate::provider::{ProviderSource, ProviderSourceSet};
 
         let (_directory, store) = store();
@@ -15405,15 +15434,11 @@ mod tests {
             |_, _| {},
         );
         assert_eq!(report.files, SESSION_COUNT);
-        // The deleted stale row can no longer be hit under the
-        // misconfigured root's own key: every file must cold-reparse
-        // exactly once — the cost the sweep spends in exchange for never
-        // leaving a stale row that would silently re-inflate the ledger.
         assert_eq!(
-            report.cache_hits, 0,
-            "the misconfigured root's key was deleted; nothing should be left to hit"
+            report.cache_hits, SESSION_COUNT as u64,
+            "the scan should hit the refreshed cache under the canonical path"
         );
-        assert_eq!(report.cache_misses, SESSION_COUNT as u64);
+        assert_eq!(report.cache_misses, 0);
 
         let after_scan_bytes = store.rebuild_evidence().unwrap().session_json_bytes;
         assert!(
@@ -15581,5 +15606,78 @@ mod transcript_source_tests {
         let limited = history.transcript_sources(&first.key).unwrap().unwrap();
         assert_eq!(limited.locations.len(), 8);
         assert!(limited.limited);
+    }
+
+    #[test]
+    fn observe_syncs_facts_when_ledger_dirty_even_if_snapshot_hash_matches() {
+        use crate::model::{TokenHistoryPoint, TokenTotals};
+        use std::path::PathBuf;
+        let dir = tempfile::tempdir().unwrap();
+        let store = super::HistoryStore::open(&dir.path().join("history.sqlite3")).unwrap();
+        let path = PathBuf::from("synthetic/codex/dirty.jsonl");
+        let mut p = crate::parser::SessionParser::new(path.clone(), false);
+        p.apply_line(r#"{"timestamp":"2026-01-01T00:00:00Z","type":"session_meta","payload":{"id":"dirty-1","timestamp":"2026-01-01T00:00:00Z"}}"#).unwrap();
+        p.apply_line(r#"{"timestamp":"2026-01-01T00:00:01Z","type":"turn_context","payload":{"turn_id":"t1","model":"gpt-5.4"}}"#).unwrap();
+        p.apply_line(r#"{"timestamp":"2026-01-01T00:00:02Z","type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":10,"output_tokens":5,"total_tokens":15},"last_token_usage":{"input_tokens":10,"output_tokens":5,"total_tokens":15}}}}"#).unwrap();
+        let mut s = p.session.unwrap();
+        store.observe(&path, &s, 1).unwrap();
+        // Advance snapshot via update_snapshot (sets ledger_dirty = 1 without writing facts).
+        s.tokens_history.push(TokenHistoryPoint {
+            timestamp: "2026-01-01T00:01:00Z".parse().unwrap(),
+            model: Some("gpt-5.4".into()),
+            service_tier: None,
+            request_input_tokens: Some(20),
+            total_tokens: 40,
+            delta: TokenTotals {
+                input_tokens: 20,
+                output_tokens: 5,
+                total_tokens: 25,
+                ..Default::default()
+            },
+        });
+        s.tokens_total.input_tokens += 20;
+        s.tokens_total.output_tokens += 5;
+        s.tokens_total.total_tokens += 25;
+        store.update_snapshot(&s).unwrap();
+        assert_eq!(store.dirty_session_keys().unwrap().len(), 1);
+        // Observe with identical snapshot hash must still sync facts before clearing ledger_dirty.
+        store.observe(&path, &s, 2).unwrap();
+        assert!(store.dirty_session_keys().unwrap().is_empty());
+        assert_eq!(store.stats().unwrap().token_events, 2);
+    }
+
+    #[test]
+    fn duplicate_event_key_collision_does_not_double_count_rollups() {
+        use std::path::PathBuf;
+        let dir = tempfile::tempdir().unwrap();
+        let store = super::HistoryStore::open(&dir.path().join("history.sqlite3")).unwrap();
+        let path = PathBuf::from("synthetic/codex/collide.jsonl");
+        let mut p = crate::parser::SessionParser::new(path.clone(), false);
+        p.apply_line(r#"{"timestamp":"2026-01-01T00:00:00Z","type":"session_meta","payload":{"id":"collide-1","timestamp":"2026-01-01T00:00:00Z"}}"#).unwrap();
+        p.apply_line(r#"{"timestamp":"2026-01-01T00:00:01Z","type":"turn_context","payload":{"turn_id":"t1","model":"gpt-5.4"}}"#).unwrap();
+        p.apply_line(r#"{"timestamp":"2026-01-01T00:00:02Z","type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":10,"output_tokens":5,"total_tokens":15},"last_token_usage":{"input_tokens":10,"output_tokens":5,"total_tokens":15}}}}"#).unwrap();
+        let mut s = p.session.unwrap();
+        store.observe(&path, &s, 1).unwrap();
+        // Append an exact duplicate event (same event_key).
+        let dup = s.tokens_history[0].clone();
+        s.tokens_history.push(dup);
+        store.observe(&path, &s, 2).unwrap();
+        let conn = store.connection().unwrap();
+        let fact_sum: i64 = conn
+            .query_row(
+                "SELECT COALESCE(SUM(total_tokens), 0) FROM durable_token_events",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let rollup_sum: i64 = conn
+            .query_row(
+                "SELECT COALESCE(SUM(total_tokens), 0) FROM rollup_token_totals",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(fact_sum, rollup_sum);
+        assert_eq!(rollup_sum, 15);
     }
 }

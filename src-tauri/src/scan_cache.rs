@@ -30,7 +30,7 @@ const LEGACY_CACHE_NAME: &str = "scan-cache.json";
 /// invalidate the cache — that was the old `APP_VERSION`-keyed behavior,
 /// and it turned every release into a full cold re-parse of every
 /// transcript.
-const PARSE_VERSION: u32 = 7;
+const PARSE_VERSION: u32 = 8;
 
 #[derive(Serialize, Deserialize, Clone)]
 pub struct CacheEntry {
@@ -98,6 +98,8 @@ pub struct ScanCache {
     /// holding volume's headroom can be sampled (issue #158). `None` when the
     /// cache is disabled, same as `pragmas`.
     path: Option<PathBuf>,
+    /// Keys hit during parallel lookups; flushed in one transaction inside `finish_scan`.
+    seen_keys: Mutex<Vec<String>>,
 }
 
 /// Default location for the scan cache, shared by every caller that opens
@@ -108,6 +110,11 @@ pub struct ScanCache {
 /// apart and silently stop sharing a cache file.
 pub fn default_path() -> Option<PathBuf> {
     dirs::cache_dir().map(|dir| dir.join("agent-odometer").join("scan-cache-v2.sqlite3"))
+}
+
+pub(crate) fn canonical_source_path(path: &Path) -> Option<PathBuf> {
+    let resolved = std::fs::canonicalize(path).ok()?;
+    Some(crate::paths::strip_verbatim_prefix(&resolved).into_owned())
 }
 
 /// (size, mtime in ms since epoch) for a file; None when it can't be stat'ed.
@@ -170,6 +177,7 @@ impl ScanCache {
             "PRAGMA journal_mode = WAL;
              PRAGMA synchronous = NORMAL;
              PRAGMA temp_store = MEMORY;
+             PRAGMA journal_size_limit = 67108864;
              CREATE TABLE IF NOT EXISTS cache_meta (
                  key TEXT PRIMARY KEY,
                  value TEXT NOT NULL
@@ -270,6 +278,7 @@ impl ScanCache {
             invalidation_ms,
             pragmas: Some(pragmas),
             path: Some(path.to_path_buf()),
+            seen_keys: Mutex::new(Vec::new()),
         })
     }
 
@@ -397,16 +406,18 @@ impl ScanCache {
             let connection = connection.lock().ok()?;
             connection
                 .query_row(
-                    "UPDATE sessions
-                     SET seen_generation = MAX(seen_generation, ?4)
-                     WHERE path = ?1 AND size = ?2 AND mtime_ms = ?3 AND (?5 IS NULL OR source_identity = ?5)
-                     RETURNING session_json",
-                    params![key, size, mtime_ms, self.generation, identity],
+                    "SELECT session_json
+                     FROM sessions
+                     WHERE path = ?1 AND size = ?2 AND mtime_ms = ?3 AND (?4 IS NULL OR source_identity = ?4)",
+                    params![key, size, mtime_ms, identity],
                     |row| row.get(0),
                 )
                 .optional()
                 .ok()??
         };
+        if let Ok(mut seen) = self.seen_keys.lock() {
+            seen.push(key.to_owned());
+        }
         let sql_ns = elapsed_ns(sql_started);
         let deserialize_started = Instant::now();
         match serde_json::from_slice(&raw) {
@@ -496,10 +507,44 @@ impl ScanCache {
         let Some(connection) = &self.connection else {
             return;
         };
-        let Ok(connection) = connection.lock() else {
+        let Ok(mut connection) = connection.lock() else {
             tracing::warn!("scan-cache lock poisoned during cleanup");
             return;
         };
+        let seen: Vec<String> = self
+            .seen_keys
+            .lock()
+            .map(|mut keys| std::mem::take(&mut *keys))
+            .unwrap_or_default();
+        if !seen.is_empty() {
+            match connection.transaction_with_behavior(TransactionBehavior::Immediate) {
+                Ok(tx) => {
+                    let mut ok = true;
+                    if let Ok(mut stmt) = tx.prepare(
+                        "UPDATE sessions SET seen_generation = MAX(seen_generation, ?1) WHERE path = ?2",
+                    ) {
+                        for key in &seen {
+                            if let Err(error) = stmt.execute(params![self.generation, key]) {
+                                tracing::warn!("could not touch scan-cache generation: {}", error);
+                                ok = false;
+                                break;
+                            }
+                        }
+                    } else {
+                        ok = false;
+                    }
+                    if ok {
+                        let _ = tx.commit();
+                    }
+                }
+                Err(error) => {
+                    tracing::warn!(
+                        "could not open scan-cache transaction for cleanup: {}",
+                        error
+                    );
+                }
+            }
+        }
         // Only the newest scan may prune. Older overlapping scans must not
         // delete rows touched by a newer generation, and generation touches
         // are monotonic for the same reason.

@@ -236,8 +236,20 @@ pub fn load_persisted_inventory() -> Option<InstructionInventory> {
     load_persisted_inventory_at(&inventory_path()?)
 }
 
+fn read_regular_bounded(path: &Path, limit: u64) -> std::io::Result<Option<Vec<u8>>> {
+    use std::io::Read;
+    let file = crate::transcript::open_regular(path)?;
+    let mut bytes = Vec::new();
+    file.take(limit.saturating_add(1)).read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > limit {
+        return Ok(None);
+    }
+    Ok(Some(bytes))
+}
+
 fn load_persisted_inventory_at(path: &Path) -> Option<InstructionInventory> {
-    let raw = std::fs::read(path).ok()?;
+    const MAX_INVENTORY_BYTES: u64 = 64 * 1024 * 1024;
+    let raw = read_regular_bounded(path, MAX_INVENTORY_BYTES).ok()??;
     serde_json::from_slice(&raw).ok()
 }
 
@@ -265,7 +277,12 @@ pub fn read_content(path: &Path) -> anyhow::Result<InstructionContent> {
             MAX_PREVIEW_BYTES / 1024 / 1024
         );
     }
-    let bytes = std::fs::read(path)?;
+    let Some(bytes) = read_regular_bounded(path, MAX_PREVIEW_BYTES)? else {
+        anyhow::bail!(
+            "instruction file exceeds the {} MiB preview limit",
+            MAX_PREVIEW_BYTES / 1024 / 1024
+        );
+    };
     let content = String::from_utf8(bytes)
         .map_err(|_| anyhow::anyhow!("instruction file is not valid UTF-8"))?;
     Ok(InstructionContent {
@@ -304,6 +321,9 @@ where
     let mut projects = BTreeMap::<String, ProjectContext>::new();
     for session in working_directories {
         ensure_scan_current(is_cancelled)?;
+        if crate::paths::is_unc_or_device_path(&session.working_directory) {
+            continue;
+        }
         let Some(path) = discover_project_root(&session.working_directory) else {
             continue;
         };
@@ -687,7 +707,10 @@ fn inspect_file(root: &ScanRoot, path: &Path) -> anyhow::Result<DiscoveredFile> 
     );
     let modified_at = metadata.modified().ok().map(DateTime::<Utc>::from);
     let content = if metadata.len() <= MAX_PREVIEW_BYTES {
-        std::fs::read_to_string(path).ok()
+        read_regular_bounded(path, MAX_PREVIEW_BYTES)
+            .ok()
+            .flatten()
+            .and_then(|bytes| String::from_utf8(bytes).ok())
     } else {
         None
     };

@@ -1,12 +1,15 @@
 use crate::model::SessionSummary;
-use crate::paths::strip_verbatim_prefix;
+use crate::paths::normalized_path_key;
 use crate::provider::{
     IncrementalProviderParser, ProviderAdapter, ProviderRegistry, ProviderSourceKind,
     ProviderSourceSet,
 };
 use crate::store::AppState;
 use dashmap::DashMap;
-use notify::EventKind;
+use notify::{
+    event::{ModifyKind, RenameMode},
+    EventKind,
+};
 use notify_debouncer_full::{new_debouncer, notify::RecursiveMode, DebounceEventResult};
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -132,7 +135,12 @@ fn event_handler(
 
         for event in events {
             let kind = event.kind;
-            for path in &event.paths {
+            if matches!(kind, EventKind::Access(_)) {
+                continue;
+            }
+            let is_rename_both =
+                matches!(kind, EventKind::Modify(ModifyKind::Name(RenameMode::Both)));
+            for (path_index, path) in event.paths.iter().enumerate() {
                 // Dropping a debouncer only signals shutdown. Serialize this path's
                 // observations, durable writes and events with source replacement.
                 let installed = state_cb.watcher.lock().unwrap();
@@ -160,30 +168,25 @@ fn event_handler(
                             ("changed".into(), changed.len().to_string()),
                         ]),
                     );
+                    let mut overlay_batch = Vec::with_capacity(changed.len());
+                    let mut changed_summaries = Vec::with_capacity(changed.len());
                     for id in changed {
-                        let Some(summary) = state_cb
+                        if let Some(summary) = state_cb
                             .sessions
                             .get(&id)
                             .map(|entry| entry.summary.clone())
-                        else {
-                            continue;
-                        };
-                        // Issue #141 field regression: this used to load
-                        // the full session (`full_session`, a ledger
-                        // read of turns/token histories/tool
-                        // observations) purely to hand it back to
-                        // `persist_session_metadata` for a one-field
-                        // change. `persist_thread_name_overlay_batch`
-                        // writes `thread_name` straight from the resident
-                        // summary instead — see the matching comment on
-                        // `commands::spawn_scan`'s session-index overlay
-                        // pass and `HistoryStore::overlay_thread_names`'s
-                        // doc comment for the investigation behind that.
-                        state_cb.persist_thread_name_overlay_batch(std::slice::from_ref(&(
-                            id.clone(),
-                            summary.thread_name.clone(),
-                        )));
-                        if let Err(e) = emit(&state_cb, &summary) {
+                        {
+                            overlay_batch.push((id, summary.thread_name.clone()));
+                            changed_summaries.push(summary);
+                        }
+                    }
+                    if !overlay_batch.is_empty() {
+                        // Issue #141 field regression: write `thread_name` straight from the
+                        // resident summary instead of loading the full session from the ledger.
+                        state_cb.persist_thread_name_overlay_batch(&overlay_batch);
+                    }
+                    for summary in &changed_summaries {
+                        if let Err(e) = emit(&state_cb, summary) {
                             tracing::warn!("emit session-updated failed: {}", e);
                         }
                     }
@@ -198,11 +201,29 @@ fn event_handler(
                 let adapter = ProviderRegistry::builtin()
                     .adapter(&provider_id)
                     .expect("validated provider source has a registered adapter");
-                if !adapter.accepts_path(path) {
-                    continue;
-                }
+                let companion_transcript;
+                let (path, removed) = if adapter.accepts_path(path) {
+                    let removed = if is_rename_both {
+                        path_index == 0
+                    } else {
+                        is_remove(&kind)
+                    };
+                    (path, removed)
+                } else {
+                    companion_transcript = adapter.transcript_for_companion(path);
+                    let Some(transcript) = companion_transcript.as_ref() else {
+                        continue;
+                    };
+                    if !transcript.is_file()
+                        || sources.resolve(transcript).map(|owner| owner.provider_id())
+                            != Some(&provider_id)
+                    {
+                        continue;
+                    }
+                    (transcript, false)
+                };
 
-                if is_remove(&kind) {
+                if removed {
                     // Bulk-scanned and idle-evicted files may not have a
                     // parser slot, so path ownership in AppState is the
                     // source of truth for removal.
@@ -314,19 +335,16 @@ fn event_handler(
 }
 
 fn is_remove(kind: &EventKind) -> bool {
-    matches!(kind, EventKind::Remove(_))
+    matches!(
+        kind,
+        EventKind::Remove(_) | EventKind::Modify(ModifyKind::Name(RenameMode::From))
+    )
 }
 
-/// Path equality that's robust against separator differences (notify produces
-/// backslash paths on Windows; our config paths may carry forward slashes from
-/// string literals joined onto the home directory) and against Windows
-/// verbatim prefixes (`\\?\`) that notify may add when long-path support is
-/// active. Operates only on path components after the prefix is stripped, so
-/// it doesn't require the files to exist on disk.
+/// Path equality that's robust against separator differences, Windows verbatim
+/// prefixes (`\\?\`), and Windows case insensitivity.
 fn paths_equivalent(a: &std::path::Path, b: &std::path::Path) -> bool {
-    strip_verbatim_prefix(a)
-        .components()
-        .eq(strip_verbatim_prefix(b).components())
+    normalized_path_key(a, true) == normalized_path_key(b, true)
 }
 
 #[cfg(test)]
@@ -502,6 +520,27 @@ mod tests {
         assert!(!paths_equivalent(
             Path::new(r"\\?\UNC\server\share\.codex\sessions.json"),
             Path::new(r"\\server\other\.codex\sessions.json"),
+        ));
+    }
+
+    #[test]
+    fn rename_from_is_treated_as_remove_and_windows_paths_ignore_case() {
+        use super::is_remove;
+        use notify::{
+            event::{ModifyKind, RemoveKind, RenameMode},
+            EventKind,
+        };
+        assert!(is_remove(&EventKind::Remove(RemoveKind::File)));
+        assert!(is_remove(&EventKind::Modify(ModifyKind::Name(
+            RenameMode::From
+        ))));
+        assert!(!is_remove(&EventKind::Modify(ModifyKind::Name(
+            RenameMode::To
+        ))));
+        #[cfg(windows)]
+        assert!(paths_equivalent(
+            Path::new(r"C:\Users\Dev\.codex\session_index.jsonl"),
+            Path::new(r"c:\users\dev\.codex\session_index.jsonl"),
         ));
     }
 }

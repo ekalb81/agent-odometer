@@ -17,6 +17,7 @@ test('source implementation and visual harness files trigger visual checks', () 
   assert.equal(isVisualImpactPath('src/App.svelte'), true);
   assert.equal(isVisualImpactPath('src/components/App.test.ts'), false);
   assert.equal(isVisualImpactPath('tests/visual/visual.spec.ts'), true);
+  assert.equal(isVisualImpactPath('scripts/prepare-visual-captures.mjs'), true);
   assert.equal(isVisualImpactPath('playwright.config.ts'), true);
   assert.equal(isVisualImpactPath('src-tauri/rates.json'), true);
   assert.equal(isVisualImpactPath('src-tauri/tauri.conf.json'), true);

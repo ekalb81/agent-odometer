@@ -120,7 +120,7 @@
         <label>Prompt identifier {variant.id}<input bind:value={variants[index].prompt_id} maxlength="128" oninput={invalidate} /></label>
         <label>Prompt version {variant.id}<input bind:value={variants[index].prompt_version} maxlength="128" oninput={invalidate} /></label>
         <label>Prompt text {variant.id}<textarea bind:value={variants[index].prompt} rows="3" maxlength="4096" oninput={invalidate}></textarea></label>
-        <label>Provider {variant.id}<select bind:value={variants[index].provider} onchange={invalidate}><option value="codex">Codex</option><option value="claude_code">Claude Code</option><option value="gemini_cli">Gemini CLI</option></select></label>
+        <label>Provider {variant.id}<select bind:value={variants[index].provider} onchange={invalidate}><option value="codex">Codex</option><option value="claude_code">Claude Code</option><option value="gemini_cli">Gemini CLI</option><option value="antigravity">Antigravity</option></select></label>
         <label>Model identifier {variant.id}<input bind:value={variants[index].model} maxlength="128" oninput={invalidate} /></label>
         <label>Service tier {variant.id}<select bind:value={variants[index].service_tier} onchange={invalidate}><option value="standard">Standard</option><option value="fast">Fast</option><option value="ultrafast">Ultrafast</option></select></label>
       </fieldset>{/each}

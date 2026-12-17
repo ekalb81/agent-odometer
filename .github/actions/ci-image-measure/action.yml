@@ -50,22 +50,22 @@ runs:
         test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
         python3 scripts/ci-image-report.py recipes
     - name: Setup identical Node
-      uses: actions/setup-node@v7
+      uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
       with:
         node-version: ${{ inputs.node }}
     - name: Setup identical Rust
-      uses: dtolnay/rust-toolchain@stable
+      uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
       with:
         toolchain: ${{ inputs.lane == 'msrv' && inputs.msrv || inputs.rust }}
         components: ${{ inputs.lane == 'coverage' && 'llvm-tools-preview' || inputs.lane == 'check' && 'clippy,rustfmt' || '' }}
     - name: Install frozen coverage tool
       if: inputs.lane == 'coverage'
-      uses: taiki-e/install-action@v2
+      uses: taiki-e/install-action@501bf3595e5fdb7b77ce4ef5d2296dfecfe6602c # v2
       with:
         tool: cargo-llvm-cov@${{ inputs.llvm-cov }}
     - name: Download exact immutable seed artifact
       if: inputs.seed != 'true'
-      uses: actions/download-artifact@v8
+      uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
       with:
         name: ${{ env.CI_IMAGE_SNAPSHOT }}
         path: ${{ runner.temp }}/ci-image-snapshot
@@ -114,7 +114,7 @@ runs:
     - name: Save snapshot outside production cache store
       id: save_snapshot
       if: inputs.seed == 'true'
-      uses: actions/upload-artifact@v7
+      uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
       with:
         name: ${{ env.CI_IMAGE_SNAPSHOT }}
         path: ${{ runner.temp }}/ci-image-snapshot
@@ -132,7 +132,7 @@ runs:
       run: docker logout ghcr.io
     - name: Preserve raw observations including failures
       if: always()
-      uses: actions/upload-artifact@v7
+      uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
       with:
         name: ci-image-${{ inputs.seed == 'true' && 'seed' || 'measure' }}-${{ inputs.lane }}-${{ inputs.arm }}-${{ inputs.repetition }}
         path: output/ci-image/observation

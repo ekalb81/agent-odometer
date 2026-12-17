@@ -1,10 +1,11 @@
 // Thin typed wrappers around @tauri-apps/api invoke + event.listen.
 // All IPC between the Svelte frontend and Rust backend goes through this module.
 
-import { invoke } from '@tauri-apps/api/core';
+import { Channel, invoke } from '@tauri-apps/api/core';
 import type { AnnotationIdentity, AnnotationEdit, OrganizationSummary, SessionAnnotation, SavedSearch, SavedSearchDefinition, RecordBookmark, RecordBookmarkList } from './types';
 import { listen, type UnlistenFn } from '@tauri-apps/api/event';
 import type { SummaryPricing } from './types';
+import type { BackupDiscovery, BackupDiscoveryProgress } from './types';
 import type { TranscriptPage, TranscriptRequest, ExecutionPage, TranscriptToolLookupRequest, TranscriptToolLookup, TranscriptChildLookupRequest, TranscriptChildLookup } from './types';
 import type { AcrossTranscriptSearchRequest, AcrossTranscriptSearchPage, TranscriptSearchRequest, TranscriptSearchPage, TranscriptSearchTarget, RetainedSearchLanding } from './types';
 import type { IntegrationClient, IntegrationScope, IntegrationChange, IntegrationCenterReport, IntegrationPreview, IntegrationApplyResult, IntegrationVerifyReport } from './types';
@@ -273,6 +274,14 @@ export function getConfig(): Promise<Config> {
   return invoke<Config>('get_config');
 }
 
+export function discoverBackupSessions(onProgress: (status: BackupDiscoveryProgress) => void) {
+  const channel = new Channel(onProgress);
+  return {
+    result: invoke<BackupDiscovery | null>('discover_backup_sessions', { onProgress: channel }),
+    cancel: () => invoke<void>('cancel_backup_search', { id: channel.id }),
+  };
+}
+
 /** Registered providers with display names and capability flags. */
 export function listProviders(): Promise<ProviderDescriptor[]> {
   return invoke<ProviderDescriptor[]>('list_providers');
@@ -442,6 +451,7 @@ export function scanGitOutcomes(postWindowHours = 24): Promise<GitOutcome[]> {
 export interface TrayTotals {
   quota?: string;
   gemini_plan?: string;
+  antigravity_usd?: string;
   provider?: string;
   recent?: string;
   tokens: string;
@@ -572,3 +582,5 @@ export function onTrayProviderSelected(cb: (provider: string) => void): Promise<
 
 export function getAmbientStatus(): Promise<import("./types").AmbientSnapshot> { return invoke("get_ambient_status"); }
 export function onQuotaPolicyUpdated(cb: () => void): Promise<UnlistenFn> { return listen("quota-policy-updated", cb); }
+export function getLiveQuotaStatus(): Promise<import("./liveQuota").LiveQuotaStatus> { return invoke("get_live_quota_status"); }
+export function onLiveQuotaUpdated(cb: () => void): Promise<UnlistenFn> { return listen("live-quota-updated", cb); }

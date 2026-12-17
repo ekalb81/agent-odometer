@@ -4,14 +4,14 @@ import type { AmbientSnapshot } from '../types';
 export const ambient = writable<AmbientSnapshot | null>(null);
 let generation = 0;
 let collecting: Promise<void> | null = null;
-export function invalidateAmbient(): void { generation++; ambient.set(null); }
+export function invalidateAmbient(): void { generation++; collecting = null; ambient.set(null); }
 export function refreshAmbient(): Promise<void> {
   if (collecting) return collecting;
   const request = ++generation;
   collecting = (async () => {
     try { const result = await checkAmbientAlerts(); if (request === generation) ambient.set(result); }
     catch { if (request === generation) ambient.set(null); }
-  })().finally(() => { collecting = null; });
+  })().finally(() => { if (request === generation) collecting = null; });
   return collecting;
 }
 export async function readAmbient(): Promise<void> {

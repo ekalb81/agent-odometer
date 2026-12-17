@@ -127,12 +127,17 @@ pub fn current_pricing(
         )
         .expect("allowance table applies"),
         api_estimate: price_buckets_detailed(rates, harness, buckets, RateTable::ApiEstimate, now)
-            .unwrap_or(PricedSurface {
-                total: 0.0,
-                converted: None,
-                by_model: Vec::new(),
-                missing_models: buckets.iter().map(|b| b.model.clone()).collect(),
-                unpriced_models: buckets.iter().map(|b| b.model.clone()).collect(),
+            .unwrap_or_else(|| {
+                let mut models: Vec<String> = buckets.iter().map(|b| b.model.clone()).collect();
+                models.sort();
+                models.dedup();
+                PricedSurface {
+                    total: 0.0,
+                    converted: None,
+                    by_model: Vec::new(),
+                    missing_models: models.clone(),
+                    unpriced_models: models,
+                }
             }),
     })
 }
@@ -175,8 +180,9 @@ pub fn price_turn(
     table: RateTable,
     now: DateTime<Utc>,
 ) -> TurnPrice {
-    let unpriced =
-        model.is_some_and(|model| rates.unpriced_models.iter().any(|value| value == model));
+    let unpriced = model
+        .is_some_and(|model| rates.unpriced_models.iter().any(|value| value == model))
+        || (harness == "antigravity" && model.is_none() && tokens.total_tokens > 0);
     let mut result = TurnPrice {
         cost: 0.0,
         fallback_used: false,
@@ -459,11 +465,31 @@ pub fn time_aware_surface(
         };
         let resolution =
             rates.resolve_model_pricing(model, session.harness.as_str(), table, event.timestamp);
-        // A catalog can directly evidence a model missing from the flat map.
-        // A fallback must never borrow the fallback model's historical rules.
-        let canonical = if resolution.fallback_used || resolution.basis == PricingBasis::Unavailable
-        {
+        if resolution.basis == PricingBasis::FreeLocal {
+            if let Some(existing) = result
+                .pricing
+                .by_model
+                .iter_mut()
+                .find(|entry| entry.model == model)
+            {
+                existing.basis = PricingBasis::FreeLocal;
+            } else {
+                result.pricing.by_model.push(PricedModel {
+                    model: model.to_owned(),
+                    cost: 0.0,
+                    basis: PricingBasis::FreeLocal,
+                    unpriced: false,
+                });
+            }
+            continue;
+        }
+        // A catalog can directly evidence a model missing from the flat map or
+        // whose flat reference expired. A fallback must never borrow the
+        // fallback model's historical rules.
+        let canonical = if resolution.fallback_used {
             model
+        } else if resolution.basis == PricingBasis::Unavailable {
+            rates.resolve_alias_name(model)
         } else {
             resolution.resolved_model.as_str()
         };
@@ -472,6 +498,25 @@ pub fn time_aware_surface(
             .request_input_tokens
             .map(|input| catalog.modifiers_for_request(surface, canonical, event.timestamp, input))
             .unwrap_or_default();
+        // When multiple RequestInputTokenThreshold modifiers match, keep only
+        // the highest threshold rather than multiplying overlapping tiers.
+        let highest_threshold = modifiers
+            .iter()
+            .filter_map(|m| match m.condition {
+                crate::rates::PricingCondition::RequestInputTokenThreshold {
+                    greater_than, ..
+                } => Some(greater_than),
+                _ => None,
+            })
+            .max();
+        if let Some(max_t) = highest_threshold {
+            modifiers.retain(|m| match m.condition {
+                crate::rates::PricingCondition::RequestInputTokenThreshold {
+                    greater_than, ..
+                } => greater_than == max_t,
+                _ => true,
+            });
+        }
         let tier = match event.service_tier.as_deref() {
             None | Some("default" | "standard") => "standard",
             Some("fast") => "fast",
@@ -536,8 +581,16 @@ pub fn time_aware_surface(
             },
         );
         result.pricing.total += cost;
+        let base_basis = if matches!(
+            resolution.basis,
+            PricingBasis::Aliased | PricingBasis::FloatingAlias
+        ) {
+            resolution.basis
+        } else {
+            PricingBasis::Direct
+        };
         let basis = crate::query::cache_creation_pricing_basis(
-            PricingBasis::Direct,
+            base_basis,
             session.harness.as_str(),
             &period.rate,
             &event.delta,

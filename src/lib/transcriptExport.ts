@@ -26,10 +26,11 @@ export function redactTranscriptText(text: string, phrases: string[]): { text: s
     text = text.replace(pattern, () => { count++; return `[${label} redacted]`; });
   };
   // Remove the whole material, not just the header or first line.
-  replace(/-----BEGIN [^-\r\n]*PRIVATE KEY-----[\s\S]*?(?:-----END [^-\r\n]*PRIVATE KEY-----|$)/g, 'private key');
-  replace(/\b(?:sk-(?:proj-)?[A-Za-z0-9_-]{8,}|(?:gh[pousr]_|github_pat_)[A-Za-z0-9_]{8,}|AKIA[A-Z0-9]{16})\b/g, 'credential');
-  replace(/\bBearer\s+[^\s"'<>,;]+/gi, 'authorization');
-  replace(/["']?(?:api[-_]?key|password|passwd|secret|client_secret|access_token|refresh_token|token)["']?\s*[:=]\s*(?:"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|[^\s,;}]+)/gi, 'credential field');
+  replace(/-----BEGIN [^-\r\n]*(?:PRIVATE KEY|CERTIFICATE)-----[\s\S]*?(?:-----END [^-\r\n]*(?:PRIVATE KEY|CERTIFICATE)-----|$)/g, 'private key');
+  replace(/\b(?:sk-(?:proj-|ant-[A-Za-z0-9-]+-)?[A-Za-z0-9_-]{8,}|(?:gh[pousr]_|github_pat_)[A-Za-z0-9_]{8,}|AKIA[A-Z0-9]{16}|ASIA[A-Z0-9]{16}|AIza[0-9A-Za-z_-]{35}|xox[baprs]-[0-9A-Za-z-]{10,}|glpat-[0-9A-Za-z_-]{20,})\b/g, 'credential');
+  replace(/\beyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b/g, 'token');
+  replace(/\b(?:Bearer|Basic)\s+[^\s"'<>,;]+/gi, 'authorization');
+  replace(/["']?(?:api[-_]?key|password|passwd|secret|client_secret|access_token|refresh_token|session_token|aws_secret_access_key|token)["']?\s*[:=]\s*(?:"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|[^\s,;}]+)/gi, 'credential field');
   replace(/(?:https?|file):\/\/[^\s<>"']+/gi, 'URL');
   replace(/(?:[A-Za-z]:[\\/]|\\\\)[^\r\n<>"'|]+/g, 'local path');
   replace(/(?:^|(?<=[\s("'=]))\/(?!\/)[^\s<>"',;)]+/gm, 'local path');

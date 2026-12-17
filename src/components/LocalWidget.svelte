@@ -15,7 +15,7 @@
   let interval: ReturnType<typeof setInterval> | null = null;
   let lastRead = 0;
   let settingsGeneration = 0;
-  const labels = { codex: 'Codex', claude_code: 'Claude Code', gemini_cli: 'Gemini CLI' };
+  const labels: Record<string, string> = { codex: 'Codex', claude_code: 'Claude Code', gemini_cli: 'Gemini CLI', antigravity: 'Antigravity' };
   function stopTimers() { if (scheduled) clearTimeout(scheduled); if (interval) clearInterval(interval); scheduled = null; interval = null; }
   function configure(next: WidgetSettings) {
     if (!alive) return;

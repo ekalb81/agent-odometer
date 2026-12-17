@@ -25,3 +25,14 @@ updates:
     # the compiler compatibility floor being tested.
     ignore:
       - dependency-name: dtolnay/rust-toolchain
+  - package-ecosystem: npm
+    directory: /extensions/vscode
+    schedule:
+      interval: weekly
+    groups:
+      vscode-npm-minor-patch:
+        update-types: [minor, patch]
+  - package-ecosystem: docker
+    directory: /.github/docker
+    schedule:
+      interval: weekly

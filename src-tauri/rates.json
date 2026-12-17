@@ -1,12 +1,24 @@
 {
-  "version": 16,
+  "version": 17,
   "currency": "credits",
   "unit": "per_1m_tokens",
   "source_url": "https://help.openai.com/en/articles/20001106-codex-rate-card",
-  "fetched_at": "2026-10-04",
-  "_refresh_note": "2026-11-28 targeted update for Claude cache-write durations. Other rates retain their own verification dates.",
+  "fetched_at": "2026-11-29",
+  "_refresh_note": "2026-11-29 v17 update adding Antigravity provider mapping and Gemini 4 Neon and Hydrogen flat rates/aliases on top of v16 Claude cache-write durations. Other rates retain their own verification dates.",
   "_note": "Flat rows are current Standard paid-text reference estimates, not historical invoices. Haiku 5.5 is a USD reference for up to 100K request input tokens with observed cache-write durations. Its dated catalog covers the above-100K multiplier. The 2026-10-08 update adds only Haiku 5.5 and documented GPT-5.6 Sol Fast rules and alias; existing rows retain their evidence dates. New October rows have independent credit/API provider evidence in rate_provenance; historical rows retain earlier dates and are not reverified. Claude cache reads and writes are disjoint input subsets. Writes with an unrecorded duration are estimated at the five-minute rate. Reasoning is included in output. Other service tiers, long context, modalities, cache storage and tools require separate evidence and remain estimated/unavailable (issue #248). Gemini 2.5 Pro and 3.1 Pro Preview are deliberately not given flat rows because prompt-size tiers cannot be represented here. Gemini 3.8 Flash doubles on January 1, 2027: the dated catalog encodes the change and the temporary flat reference expires. Daybreak mappings are bounded assumptions from the credit card; API aliases can depend on approved access and change, so they must be reviewed and expire. The opaque historical codex-auto-review id is excluded from current pricing rather than rewritten to the model currently used for auto review. Version-11 defaults are recognized only by equality with the archived bundle; indistinguishable identical user entries follow the default policy, differing values are preserved for review. Earlier unknown bundles retain existing values and dates. Reset replaces the full card after explicit confirmation. No provider fetch is performed.",
   "rate_provenance": {
+    "models/gemini-4-neon": {
+      "evidence": "Published Gemini Developer API Standard rates",
+      "source_url": "https://ai.google.dev/gemini-api/docs/pricing#gemini-4-neon",
+      "verified_at": "2026-11-29T00:00:00Z",
+      "note": "USD API reference only. Antigravity plan quota and billing are separate."
+    },
+    "models/gemini-4-hydrogen": {
+      "evidence": "Published Gemini Developer API Standard rates",
+      "source_url": "https://ai.google.dev/gemini-api/docs/pricing#gemini-4-hydrogen",
+      "verified_at": "2026-11-29T00:00:00Z",
+      "note": "USD API reference only. Antigravity plan quota and billing are separate."
+    },
     "models/gpt-6.2-astra": {
       "evidence": "Published Codex Standard credit rates",
       "source_url": "https://learn.chatgpt.com/docs/pricing?codex-pricing-plans=individual#token-rates",
@@ -405,18 +417,25 @@
   "currencies": {
     "codex": "credits",
     "claude_code": "USD",
-    "gemini_cli": "USD"
+    "gemini_cli": "USD",
+    "antigravity": "USD"
   },
   "fallback_models": {
     "codex": "gpt-5.6-sol",
     "claude_code": "claude-opus-4-8",
-    "gemini_cli": "gemini-2.5-flash"
+    "gemini_cli": "gemini-2.5-flash",
+    "antigravity": "gemini-4-hydrogen"
   },
   "unpriced_models": [
     "gpt-5.3-codex-spark",
-    "codex-auto-review"
+    "codex-auto-review",
+    "Unreported model"
   ],
   "model_aliases": {
+    "gemini-4-neon-high": "gemini-4-neon",
+    "gemini-4-neon-medium": "gemini-4-neon",
+    "gemini-4-neon-xhigh": "gemini-4-neon",
+    "gemini-4-hydrogen-tiered-high": "gemini-4-hydrogen",
     "gpt-5.6": "gpt-5.6-sol",
     "claude-opus-4-5": "claude-opus-4-5-20251101",
     "claude-sonnet-4-5": "claude-sonnet-4-5-20250929"
@@ -2718,6 +2737,8 @@
     "gpt-6-luna": {"input": 2.5, "cached_input": 0.25, "output": 12.5, "reasoning": 12.5, "cache_creation_input": 0 },
     "claude-opus-5-5": {"input": 4, "cached_input": 0.2, "output": 20, "reasoning": 20, "cache_creation_input": 5, "cache_creation_1h_input": 8},
     "claude-sonnet-5-5": {"input": 2, "cached_input": 0.1, "output": 10, "reasoning": 10, "cache_creation_input": 2.5, "cache_creation_1h_input": 4},
+    "gemini-4-neon": {"input": 3, "cached_input": 0.15, "output": 15, "reasoning": 15},
+    "gemini-4-hydrogen": {"input": 1.5, "cached_input": 0.075, "output": 7.5, "reasoning": 7.5},
     "gemini-3.8-flash": {"input": 0.75, "cached_input": 0.075, "output": 3.75, "reasoning": 3.75},
     "gemini-3.5-flash": {"input": 1.5, "cached_input": 0.15, "output": 9, "reasoning": 9},
     "gemini-3.5-flash-lite": {"input": 0.3, "cached_input": 0.03, "output": 2.5, "reasoning": 2.5},

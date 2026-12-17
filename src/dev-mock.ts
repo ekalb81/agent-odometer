@@ -407,7 +407,7 @@ function providerDiagnostics(): DiagnosticsReport {
     ledger: { history_store_available: true, durable_sessions: 42, available_sessions: 42, collision_sessions: 0 },
     pricing: { models_observed: 3, models_priced: 3, unpriced_models_used: [], fallback_models_used: [], fallback_used: false, rates_fetched_at: generatedAt, rates_stale: false },
     retention: { level: 'none', supports_archive: true, archive_roots_configured: 1 },
-    quota: { status: 'not_available', reason_code: 'quota_source_not_implemented', message: 'Odometer does not read a live quota or rate-limit API for this provider yet.' },
+    quota: { status: 'not_available', reason_code: 'quota_source_not_available', message: 'Odometer does not read a live quota or rate-limit API for this provider yet.' },
   };
   const degraded: ProviderDiagnostic = {
     id: 'claude_code',
@@ -425,7 +425,7 @@ function providerDiagnostics(): DiagnosticsReport {
     ledger: { history_store_available: true, durable_sessions: 16, available_sessions: 16, collision_sessions: 0 },
     pricing: { models_observed: 2, models_priced: 1, unpriced_models_used: [], fallback_models_used: ['claude-preview'], fallback_used: true, rates_fetched_at: generatedAt, rates_stale: false },
     retention: { level: 'moderate', supports_archive: false, archive_roots_configured: 0 },
-    quota: { status: 'not_available', reason_code: 'quota_source_not_implemented', message: 'Odometer does not read a live quota or rate-limit API for this provider yet.' },
+    quota: { status: 'not_available', reason_code: 'quota_source_not_available', message: 'Odometer does not read a live quota or rate-limit API for this provider yet.' },
   };
   return {
     generated_at: generatedAt,
@@ -667,22 +667,25 @@ mockIPC((cmd, payload) => {
       if (!widgetSettings.preferences.visible) throw new Error('Widget disabled');
       const result: WidgetSnapshot = { settings: structuredClone(widgetSettings), computed_at: new Date(now).toISOString(), quota: null, usage: null };
       if (widgetSettings.preferences.kind === 'quota') {
-        const quota = quotaSnapshots().find(value => value.provider === widgetSettings.preferences.provider)!;
-        result.quota = { provenance: quota.provenance, unavailable: quota.unavailable, windows_omitted: 0,
-          windows: quota.windows.slice(0, 8).map(window => ({ kind: window.kind, unit: window.unit,
-            used: window.used, remaining: window.remaining, unlimited: window.unlimited,
-            observed_at: visualScenario === 'widget-stale' ? new Date(now - DAY).toISOString() : window.observed_at,
-            resets_at: visualScenario === 'widget-stale' ? new Date(now - 3_600_000).toISOString() : window.resets_at,
-            stale: visualScenario === 'widget-stale' || window.stale, unavailable: window.unavailable })) };
+        const quota = quotaSnapshots().find(value => value.provider === widgetSettings.preferences.provider);
+        result.quota = quota
+          ? { provenance: quota.provenance, unavailable: quota.unavailable, windows_omitted: 0,
+              windows: quota.windows.slice(0, 8).map(window => ({ kind: window.kind, unit: window.unit,
+                used: window.used, remaining: window.remaining, unlimited: window.unlimited,
+                observed_at: visualScenario === 'widget-stale' ? new Date(now - DAY).toISOString() : window.observed_at,
+                resets_at: visualScenario === 'widget-stale' ? new Date(now - 3_600_000).toISOString() : window.resets_at,
+                stale: visualScenario === 'widget-stale' || window.stale, unavailable: window.unavailable })) }
+          : { provenance: 'transcript_derived', unavailable: 'no_observation', windows_omitted: 0, windows: [] };
       } else {
         const rows = visualScenario === 'widget-empty' ? [] : visibleFixtures().filter(f => {
           const row = summary(f); return row.harness === widgetSettings.preferences.provider && (row.source_availability ?? 'present') === 'present' && (row.lifecycle ?? 'present') === 'present';
         });
         const prices = rows.map(f => mockSummaryPricing(pricingKey(f)).pricing);
+        const hasApi = prices.some(value => value.api != null);
         result.usage = { session_count: rows.length, total_tokens: rows.reduce((sum, f) => sum + summary(f).tokens_total.total_tokens, 0),
-          latest_activity_at: rows.length ? rows.map(f => summary(f).last_event_at).sort().at(-1)! : null,
+          latest_activity_at: rows.length ? rows.map(f => summary(f).last_event_at).sort((a, b) => Date.parse(a) - Date.parse(b)).at(-1)! : null,
           plan_amount: prices.length ? prices.reduce((sum, value) => sum + value.plan.total, 0) : null,
-          api_amount_usd: prices.length ? prices.reduce((sum, value) => sum + (value.api?.total ?? 0), 0) : null,
+          api_amount_usd: hasApi ? prices.reduce((sum, value) => sum + (value.api?.total ?? 0), 0) : null,
           plan_currency: currentRates().currencies?.[widgetSettings.preferences.provider] ?? 'credits',
           estimate_partial: prices.some(value => value.plan.missing_models.length > 0 || value.plan.unpriced_models.length > 0),
           scan_complete: visualScenario !== 'widget-usage' };
@@ -896,6 +899,8 @@ mockIPC((cmd, payload) => {
         { provider: 'gemini_cli', source_url: null, state: 'unsupported', current_indicator: null, last_known_indicator: null, checked_at: null, source_updated_at: null, last_attempt_at: null, next_attempt_at: null, failure: null },
       ] };
     case 'get_config': return publicStatusConfig();
+    case 'discover_backup_sessions': return null;
+    case 'cancel_backup_search': return;
     case 'set_provider_status_enabled':
       if (visualScenario === 'settings-save-error') return Promise.reject(new Error('Fixture settings save failed.'));
       publicStatusEnabled = (payload as { enabled: boolean }).enabled;

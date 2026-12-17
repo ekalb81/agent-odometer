@@ -87,15 +87,38 @@ pub fn config_path(client: Client, scope: Scope, project: Option<&Path>) -> Resu
         },
         Scope::Project => {
             let project = project.context("Select a project directory for project scope.")?;
+            if crate::paths::is_unc_or_device_path(project) {
+                bail!("Project scope does not allow remote or device paths.");
+            }
             if !project.is_absolute() || !project.is_dir() {
                 bail!("Project scope requires an existing absolute directory.");
             }
-            Ok(match client {
+            reject_link_ancestors(project)?;
+            let target = match client {
                 Client::Codex => project.join(".codex/config.toml"),
                 Client::ClaudeCode => project.join(".mcp.json"),
-            })
+            };
+            reject_link_parent(&target)?;
+            Ok(target)
         }
     }
+}
+
+fn reject_link_ancestors(dir: &Path) -> Result<()> {
+    for ancestor in dir.ancestors() {
+        #[cfg(target_os = "macos")]
+        if matches!(ancestor.to_str(), Some("/var" | "/tmp" | "/etc")) {
+            continue;
+        }
+        match std::fs::symlink_metadata(ancestor) {
+            Ok(metadata) if metadata.file_type().is_symlink() => {
+                bail!("Project directory cannot traverse symbolic links; use manual setup for linked roots.");
+            }
+            Ok(_) => {}
+            Err(error) => return Err(error.into()),
+        }
+    }
+    Ok(())
 }
 
 fn reject_link_parent(path: &Path) -> Result<()> {
@@ -479,7 +502,17 @@ pub fn cards(scope: Scope, project: Option<&Path>) -> Result<Vec<ClientCard>> {
             let previous = history.get(&path);
             let instructions = instructions(client);
             let command = if cfg!(windows) {
-                format!("& '{}' mcp", server.to_string_lossy().replace('\'', "''"))
+                let escaped: String = server
+                    .to_string_lossy()
+                    .chars()
+                    .flat_map(|ch| match ch {
+                        '\'' | '\u{2018}' | '\u{2019}' | '\u{201A}' | '\u{201B}' => {
+                            vec![ch, ch]
+                        }
+                        _ => vec![ch],
+                    })
+                    .collect();
+                format!("& '{escaped}' mcp")
             } else {
                 format!(
                     "'{}' mcp",
@@ -535,9 +568,23 @@ fn discover(client: Client) -> Option<PathBuf> {
         }
     }
     candidates.into_iter().find(|path| {
-        path.is_absolute()
-            && path.is_file()
-            && (client == Client::Codex || path.file_stem().is_some_and(|name| name == "claude"))
+        if !path.is_absolute() {
+            return false;
+        }
+        let Ok(meta) = std::fs::metadata(path) else {
+            return false;
+        };
+        if !meta.is_file() {
+            return false;
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            if meta.permissions().mode() & 0o111 == 0 {
+                return false;
+            }
+        }
+        client == Client::Codex || path.file_stem().is_some_and(|name| name == "claude")
     })
 }
 
