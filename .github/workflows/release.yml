@@ -288,6 +288,9 @@ jobs:
     needs: [preflight, publish]
     runs-on: ubuntu-22.04
     timeout-minutes: 5
+    # GitHub's releases API omits draft releases without contents: write.
+    permissions:
+      contents: write
 
     steps:
       - name: Checkout
