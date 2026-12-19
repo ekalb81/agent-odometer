@@ -56,6 +56,98 @@ pub(crate) fn transcript_for_database(path: &Path) -> Option<PathBuf> {
     })
 }
 
+fn collect_from_brain_dir(brain_dir: &Path, out: &mut Vec<PathBuf>) {
+    let Ok(entries) = std::fs::read_dir(brain_dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(id) = name.to_str() else {
+            continue;
+        };
+        if !conversation_id(id) {
+            continue;
+        }
+        // Skip symlinks to match `scanner`'s `follow_links(false)` invariant.
+        let Ok(file_type) = entry.file_type() else {
+            continue;
+        };
+        if !file_type.is_dir() {
+            continue;
+        }
+        let candidate = entry
+            .path()
+            .join(".system_generated")
+            .join("logs")
+            .join(TRANSCRIPT);
+        if std::fs::symlink_metadata(&candidate).is_ok_and(|meta| meta.is_file())
+            && conversation(&candidate).is_some()
+        {
+            out.push(candidate);
+        }
+    }
+}
+
+/// Discovers Antigravity transcripts directly from `<root>/brain/<uuid>/…`
+/// without traversing sibling `worktrees/`, `scratch/`, `cache/`, or other
+/// non-transcript subtrees that can contain tens of thousands of entries.
+pub(crate) fn discover_files(root: &Path) -> Vec<PathBuf> {
+    if !root.exists() {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    if root.file_name().and_then(|name| name.to_str()) == Some("brain") {
+        collect_from_brain_dir(root, &mut out);
+        return out;
+    }
+    let brain = root.join("brain");
+    if brain.is_dir() {
+        collect_from_brain_dir(&brain, &mut out);
+        return out;
+    }
+    // Support 1-level wrapper roots (e.g. a backup parent holding
+    // `antigravity/` and `antigravity-cli/`).
+    let Ok(children) = std::fs::read_dir(root) else {
+        return out;
+    };
+    for child in children.flatten() {
+        let Ok(file_type) = child.file_type() else {
+            continue;
+        };
+        if !file_type.is_dir() {
+            continue;
+        }
+        let nested_brain = child.path().join("brain");
+        if nested_brain.is_dir() {
+            collect_from_brain_dir(&nested_brain, &mut out);
+        }
+    }
+    out
+}
+
+/// Scopes filesystem watches to Antigravity's `brain` (recursive) and
+/// `conversations` (non-recursive) subtrees so unrelated `worktrees/`,
+/// `scratch/`, and `cache/` activity never floods or stalls the watcher.
+pub(crate) fn watch_targets(root: &Path) -> Vec<(PathBuf, notify::RecursiveMode)> {
+    use notify::RecursiveMode;
+    if root.file_name().and_then(|name| name.to_str()) == Some("brain") {
+        return vec![(root.to_path_buf(), RecursiveMode::Recursive)];
+    }
+    let brain = root.join("brain");
+    let conversations = root.join("conversations");
+    let mut targets = Vec::new();
+    if brain.is_dir() {
+        targets.push((brain, RecursiveMode::Recursive));
+    }
+    if conversations.is_dir() {
+        targets.push((conversations, RecursiveMode::NonRecursive));
+    }
+    if targets.is_empty() {
+        targets.push((root.to_path_buf(), RecursiveMode::Recursive));
+    }
+    targets
+}
+
 pub(crate) struct AntigravityParser {
     path: PathBuf,
     session: Option<Session>,
@@ -371,5 +463,79 @@ fn apply_response(
                 .started_at
                 .and_then(|start| (step.created_at - start).num_milliseconds().try_into().ok());
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn discover_files_scopes_to_brain_uuid_logs_and_skips_siblings() {
+        let dir = tempfile::tempdir().unwrap();
+        let id_a = "11111111-2222-3333-4444-555555555555";
+        let id_b = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee";
+
+        let make_transcript = |path: &Path| {
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, "{}\n").unwrap();
+        };
+
+        // Direct antigravity root layout.
+        let desktop = dir.path().join("antigravity");
+        let valid_a = desktop
+            .join("brain")
+            .join(id_a)
+            .join(".system_generated/logs")
+            .join(TRANSCRIPT);
+        make_transcript(&valid_a);
+        // Decoy transcripts under worktrees, scratch, non-UUID brain dir, and non-logs path.
+        make_transcript(
+            &desktop
+                .join("worktrees/repo/brain")
+                .join(id_a)
+                .join(".system_generated/logs")
+                .join(TRANSCRIPT),
+        );
+        make_transcript(
+            &desktop
+                .join("scratch/proj/brain")
+                .join(id_a)
+                .join(".system_generated/logs")
+                .join(TRANSCRIPT),
+        );
+        make_transcript(
+            &desktop
+                .join("brain/not-a-uuid/.system_generated/logs")
+                .join(TRANSCRIPT),
+        );
+        make_transcript(
+            &desktop
+                .join("brain")
+                .join(id_a)
+                .join("other")
+                .join(TRANSCRIPT),
+        );
+
+        assert_eq!(discover_files(&desktop), vec![valid_a.clone()]);
+        assert_eq!(
+            discover_files(&desktop.join("brain")),
+            vec![valid_a.clone()]
+        );
+
+        // 1-level wrapper root holding both `antigravity/` and `antigravity-cli/`.
+        let cli = dir.path().join("antigravity-cli");
+        let valid_b = cli
+            .join("brain")
+            .join(id_b)
+            .join(".system_generated/logs")
+            .join(TRANSCRIPT);
+        make_transcript(&valid_b);
+
+        let mut discovered = discover_files(dir.path());
+        discovered.sort();
+        let mut expected = vec![valid_a, valid_b];
+        expected.sort();
+        assert_eq!(discovered, expected);
     }
 }

@@ -85,7 +85,14 @@ pub fn scan_jsonl_files(root: &Path) -> Vec<PathBuf> {
 }
 
 fn scan_provider_files(root: &Path, adapter: &dyn ProviderAdapter) -> Vec<PathBuf> {
-    scan_files(root, |path| adapter.accepts_path(path))
+    adapter.discover_files(root)
+}
+
+pub(crate) fn walk_provider_files(
+    root: &Path,
+    accepts_path: impl Fn(&Path) -> bool,
+) -> Vec<PathBuf> {
+    scan_files(root, accepts_path)
 }
 
 fn scan_files(root: &Path, accepts_path: impl Fn(&Path) -> bool) -> Vec<PathBuf> {

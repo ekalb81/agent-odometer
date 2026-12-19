@@ -10,7 +10,11 @@ use notify::{
     event::{ModifyKind, RenameMode},
     EventKind,
 };
-use notify_debouncer_full::{new_debouncer, notify::RecursiveMode, DebounceEventResult};
+use notify_debouncer_full::{
+    new_debouncer_opt,
+    notify::{Config as NotifyConfig, RecommendedWatcher, RecursiveMode},
+    DebounceEventResult, NoCache,
+};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -20,6 +24,16 @@ use tauri::AppHandle;
 pub struct WatcherHandle {
     _inner: Box<dyn std::any::Any + Send + Sync>,
     identity: Arc<()>,
+}
+
+impl WatcherHandle {
+    #[cfg(test)]
+    pub(crate) fn dummy_for_test() -> Self {
+        Self {
+            _inner: Box::new(()),
+            identity: Arc::new(()),
+        }
+    }
 }
 
 /// A parser plus when it last saw activity. Each parser holds a full Session
@@ -74,19 +88,43 @@ pub fn start(
         identity.clone(),
         move |state, summary| crate::commands::emit_session_summary(&app, state, summary),
     );
-    let mut debouncer = new_debouncer(Duration::from_millis(250), None, callback)
-        .map_err(|e| anyhow::anyhow!("failed to create debouncer: {}", e))?;
+    // Use `NoCache` instead of the platform default `FileIdMap` on Windows and
+    // macOS: `FileIdMap::add_path` synchronously runs `WalkDir::follow_links(true)`
+    // + `get_file_id` on every file under every watched root (and rescans on
+    // dropped events), which stalls startup for tens of seconds on large trees.
+    // `event_handler` already handles separate `RenameMode::From`/`To` and
+    // `RenameMode::Both` events without a file-ID map (matching Linux's default).
+    let mut debouncer = new_debouncer_opt::<_, RecommendedWatcher, NoCache>(
+        Duration::from_millis(250),
+        None,
+        callback,
+        NoCache::new(),
+        NotifyConfig::default(),
+    )
+    .map_err(|e| anyhow::anyhow!("failed to create debouncer: {}", e))?;
 
-    // Watch all roots recursively. Skip roots that don't exist yet — the user
-    // may not have Codex installed, or the directory will be created later.
+    // Watch all roots using each provider's scoped watch targets. Skip targets
+    // that don't exist yet — the user may not have a provider installed, or the
+    // directory will be created later.
+    let registry = ProviderRegistry::builtin();
     for source in sources.iter() {
         let root = source.root();
         if !root.exists() {
             tracing::info!("watch root {:?} does not exist yet, skipping", root);
             continue;
         }
-        if let Err(e) = debouncer.watch(root, RecursiveMode::Recursive) {
-            tracing::warn!("could not watch {:?}: {}", root, e);
+        let targets = match registry.adapter(source.provider_id()) {
+            Some(adapter) => adapter.watch_targets(root),
+            None => vec![(root.to_path_buf(), RecursiveMode::Recursive)],
+        };
+        for (target, mode) in targets {
+            if !target.exists() {
+                tracing::info!("watch target {:?} does not exist yet, skipping", target);
+                continue;
+            }
+            if let Err(e) = debouncer.watch(&target, mode) {
+                tracing::warn!("could not watch {:?}: {}", target, e);
+            }
         }
     }
 
@@ -542,5 +580,93 @@ mod tests {
             Path::new(r"C:\Users\Dev\.codex\session_index.jsonl"),
             Path::new(r"c:\users\dev\.codex\session_index.jsonl"),
         ));
+    }
+
+    #[test]
+    fn antigravity_watch_targets_exclude_worktrees_scratch_and_cache() {
+        use crate::provider::{antigravity_provider_id, ProviderRegistry};
+        use notify::RecursiveMode;
+
+        let dir = tempfile::tempdir().unwrap();
+        let brain = dir.path().join("brain");
+        let conversations = dir.path().join("conversations");
+        std::fs::create_dir_all(&brain).unwrap();
+        std::fs::create_dir_all(&conversations).unwrap();
+        std::fs::create_dir_all(dir.path().join("worktrees")).unwrap();
+        std::fs::create_dir_all(dir.path().join("scratch")).unwrap();
+        std::fs::create_dir_all(dir.path().join("cache")).unwrap();
+
+        let adapter = ProviderRegistry::builtin()
+            .adapter(&antigravity_provider_id())
+            .unwrap();
+        let targets = adapter.watch_targets(dir.path());
+        assert_eq!(
+            targets,
+            vec![
+                (brain.clone(), RecursiveMode::Recursive),
+                (conversations, RecursiveMode::NonRecursive),
+            ]
+        );
+        assert_eq!(
+            adapter.watch_targets(&brain),
+            vec![(brain, RecursiveMode::Recursive)]
+        );
+    }
+
+    #[test]
+    fn nocache_debouncer_delivers_create_modify_and_remove_events() {
+        use super::*;
+        use std::sync::mpsc;
+
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("nested").join("event.jsonl");
+        // Create the nested directory before starting the watcher so Linux
+        // inotify installs a watch on it before the file write races ahead.
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        let (tx, rx) = mpsc::channel();
+        let mut debouncer = new_debouncer_opt::<_, RecommendedWatcher, NoCache>(
+            Duration::from_millis(80),
+            None,
+            move |result: DebounceEventResult| {
+                if let Ok(events) = result {
+                    for event in events {
+                        let _ = tx.send((event.kind, event.paths.clone()));
+                    }
+                }
+            },
+            NoCache::new(),
+            NotifyConfig::default(),
+        )
+        .unwrap();
+        debouncer
+            .watch(dir.path(), RecursiveMode::Recursive)
+            .unwrap();
+
+        std::fs::write(&file, "first\n").unwrap();
+        std::fs::write(&file, "first\nsecond\n").unwrap();
+        let mut saw_write = false;
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline && !saw_write {
+            if let Ok((kind, paths)) = rx.recv_timeout(Duration::from_millis(200)) {
+                if matches!(kind, EventKind::Create(_) | EventKind::Modify(_))
+                    && paths.iter().any(|path| paths_equivalent(path, &file))
+                {
+                    saw_write = true;
+                }
+            }
+        }
+        assert!(saw_write, "expected create or modify event with NoCache");
+
+        std::fs::remove_file(&file).unwrap();
+        let mut saw_remove = false;
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline && !saw_remove {
+            if let Ok((kind, paths)) = rx.recv_timeout(Duration::from_millis(200)) {
+                if is_remove(&kind) && paths.iter().any(|path| paths_equivalent(path, &file)) {
+                    saw_remove = true;
+                }
+            }
+        }
+        assert!(saw_remove, "expected remove event with NoCache");
     }
 }
