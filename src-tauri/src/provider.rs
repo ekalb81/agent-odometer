@@ -360,6 +360,14 @@ pub trait ProviderAdapter: Send + Sync {
         true
     }
 
+    fn discover_files(&self, root: &Path) -> Vec<PathBuf> {
+        crate::scanner::walk_provider_files(root, |path| self.accepts_path(path))
+    }
+
+    fn watch_targets(&self, root: &Path) -> Vec<(PathBuf, notify::RecursiveMode)> {
+        vec![(root.to_path_buf(), notify::RecursiveMode::Recursive)]
+    }
+
     fn parse_file(&self, path: &Path, kind: ProviderSourceKind) -> anyhow::Result<Option<Session>>;
 
     fn incremental_parser(
@@ -576,6 +584,14 @@ impl ProviderAdapter for AntigravityAdapter {
 
     fn uses_scan_cache(&self) -> bool {
         false
+    }
+
+    fn discover_files(&self, root: &Path) -> Vec<PathBuf> {
+        crate::antigravity_parser::discover_files(root)
+    }
+
+    fn watch_targets(&self, root: &Path) -> Vec<(PathBuf, notify::RecursiveMode)> {
+        crate::antigravity_parser::watch_targets(root)
     }
 
     fn parse_file(&self, path: &Path, kind: ProviderSourceKind) -> anyhow::Result<Option<Session>> {

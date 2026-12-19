@@ -1,7 +1,11 @@
 use crate::correlation::{project_scope_identity, ExternalEvent};
 use crate::store::AppState;
 use chrono::Utc;
-use notify_debouncer_full::{new_debouncer, notify::RecursiveMode, DebounceEventResult};
+use notify_debouncer_full::{
+    new_debouncer_opt,
+    notify::{Config as NotifyConfig, RecommendedWatcher, RecursiveMode},
+    DebounceEventResult, NoCache,
+};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::io::{BufReader, Write};
@@ -644,7 +648,9 @@ pub fn start(
     // AppState owns this watcher handle; avoid a strong-reference cycle.
     let state_cb = Arc::downgrade(&state);
     let roots_cb = roots.clone();
-    let mut debouncer = new_debouncer(
+    // Use `NoCache` so Windows/macOS never run `FileIdMap`'s synchronous
+    // `WalkDir::follow_links(true)` + `get_file_id` walk when watching config trees.
+    let mut debouncer = new_debouncer_opt::<_, RecommendedWatcher, NoCache>(
         Duration::from_millis(500),
         None,
         move |result: DebounceEventResult| {
@@ -660,6 +666,8 @@ pub fn start(
                 }
             }
         },
+        NoCache::new(),
+        NotifyConfig::default(),
     )?;
     let mut watched = BTreeSet::new();
     for root in &roots {

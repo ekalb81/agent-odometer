@@ -1927,10 +1927,126 @@ fn preserve_backend_owned_config(previous: &Config, next: &mut Config) {
     }
 }
 
+/// Installs a startup-constructed session watcher unless a `set_config`
+/// transition has already advanced `scan_generation` (in which case the newer
+/// watcher owns the session roots and `handle` is dropped).
+pub(crate) fn install_startup_session_watcher(
+    state: &AppState,
+    generation: u64,
+    handle: crate::watcher::WatcherHandle,
+) -> bool {
+    let _transition = state.config_transition.lock().unwrap();
+    if state.current_scan_generation() != generation {
+        drop(handle);
+        return false;
+    }
+    let previous = state.watcher.lock().unwrap().replace(handle);
+    drop(previous);
+    true
+}
+
+/// Installs a startup-constructed config watcher unless a `set_config`
+/// transition already superseded `generation` or installed a watcher.
+pub(crate) fn install_startup_config_watcher(
+    state: &AppState,
+    generation: u64,
+    handle: crate::config_events::ConfigWatcherHandle,
+) -> bool {
+    let _transition = state.config_transition.lock().unwrap();
+    if state.current_scan_generation() != generation {
+        drop(handle);
+        return false;
+    }
+    let mut installed = state.config_watcher.lock().unwrap();
+    if installed.is_some() {
+        drop(handle);
+        return false;
+    }
+    *installed = Some(handle);
+    true
+}
+
+/// Starts the live session and config watchers off the GUI main thread before
+/// running the initial bulk scan, preserving the invariant that live watching
+/// begins before bulk discovery while keeping the window responsive immediately.
+pub fn spawn_startup_watchers_and_scan(
+    app: AppHandle,
+    state: Arc<AppState>,
+    config: Config,
+    provider_sources: crate::provider::ProviderSourceSet,
+    source_configuration_valid: bool,
+) {
+    let generation = state.current_scan_generation();
+    state.scanned.store(false, Ordering::Release);
+    state.scan_done.store(0, Ordering::Release);
+    state.scan_total.store(0, Ordering::Release);
+    *state.cold_reason.lock().unwrap() = None;
+
+    std::thread::spawn(move || {
+        let watcher_started = Instant::now();
+        let watcher_result = crate::watcher::start(
+            app.clone(),
+            state.clone(),
+            provider_sources.clone(),
+            config.session_index_path.clone(),
+        );
+        state.performance.record_backend(
+            "startup.session_watcher",
+            watcher_started,
+            watcher_result.is_ok(),
+            Default::default(),
+        );
+        match watcher_result {
+            Ok(handle) => {
+                if !install_startup_session_watcher(&state, generation, handle) {
+                    return;
+                }
+            }
+            Err(error) => {
+                tracing::warn!("session watcher unavailable: {}", error);
+            }
+        }
+
+        let config_watcher_started = Instant::now();
+        match crate::config_events::start(app.clone(), state.clone(), &config) {
+            Ok(handle) => {
+                let _ = install_startup_config_watcher(&state, generation, handle);
+                state.performance.record_backend(
+                    "startup.config_watcher",
+                    config_watcher_started,
+                    true,
+                    Default::default(),
+                );
+            }
+            Err(error) => {
+                state.performance.record_backend(
+                    "startup.config_watcher",
+                    config_watcher_started,
+                    false,
+                    Default::default(),
+                );
+                tracing::warn!("config watcher unavailable: {}", error);
+            }
+        }
+
+        if state.current_scan_generation() != generation {
+            return;
+        }
+        run_scan_body(
+            app,
+            state,
+            config,
+            provider_sources,
+            source_configuration_valid,
+            generation,
+        );
+    });
+}
+
 /// Scans all configured roots on a background thread, inserting sessions
 /// into state and emitting a "session-updated" summary for each as it
 /// parses. Applies the session-index name overlay and sets `scanned` when
-/// done. Shared by startup (lib.rs) and set_config.
+/// done. Shared by `set_config` and `spawn_startup_watchers_and_scan`.
 pub fn spawn_scan(
     app: AppHandle,
     state: Arc<AppState>,
@@ -1945,6 +2061,26 @@ pub fn spawn_scan(
     *state.cold_reason.lock().unwrap() = None;
 
     std::thread::spawn(move || {
+        run_scan_body(
+            app,
+            state,
+            config,
+            provider_sources,
+            source_configuration_valid,
+            generation,
+        );
+    });
+}
+
+fn run_scan_body(
+    app: AppHandle,
+    state: Arc<AppState>,
+    config: Config,
+    provider_sources: crate::provider::ProviderSourceSet,
+    source_configuration_valid: bool,
+    generation: u64,
+) {
+    {
         // The durable archive may still be opening/migrating (#116):
         // AppState starts `Pending` and only `spawn_history_open` resolves
         // it. Waiting here — rather than treating Pending like a
@@ -2360,7 +2496,7 @@ pub fn spawn_scan(
         // now done, so this is the app's first opportunity to look like it
         // will at steady state — a single sample, not a before/after pair.
         crate::memory::record_phase_sample(&state.performance, "idle", "point");
-    });
+    }
 }
 
 /// Snapshot of the bulk scan's progress, for the UI's startup indicator.
@@ -3827,6 +3963,35 @@ mod tests {
     use std::collections::BTreeMap;
     use std::collections::HashMap;
     use std::path::{Path, PathBuf};
+
+    #[test]
+    fn startup_session_watcher_refuses_to_overwrite_after_generation_advance() {
+        let state = crate::store::isolated_test_state();
+        let initial_gen = state.current_scan_generation();
+        // Simulate a concurrent `set_config` transition advancing the generation
+        // and installing a newer watcher before startup finishes initializing.
+        state.replace_session_watcher(crate::watcher::WatcherHandle::dummy_for_test());
+        assert!(state.current_scan_generation() > initial_gen);
+
+        let installed = super::install_startup_session_watcher(
+            &state,
+            initial_gen,
+            crate::watcher::WatcherHandle::dummy_for_test(),
+        );
+        assert!(
+            !installed,
+            "stale startup watcher must not overwrite a newer generation's watcher"
+        );
+        assert!(state.watcher.lock().unwrap().is_some());
+
+        // Current generation installs normally.
+        let current_gen = state.current_scan_generation();
+        assert!(super::install_startup_session_watcher(
+            &state,
+            current_gen,
+            crate::watcher::WatcherHandle::dummy_for_test(),
+        ));
+    }
 
     #[test]
     fn workflow_errors_preserve_accounting_contract_and_redact_other_details() {

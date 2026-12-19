@@ -303,8 +303,8 @@ pub fn run() {
             // open.
             commands::spawn_history_open(app.handle().clone(), state_for_setup.clone());
 
-            // Start the live watcher first so changes made during the initial
-            // scan are not missed; store the handle so set_config can restart it.
+            // Start watchers and the initial bulk scan on a background thread so
+            // directory watching never blocks the GUI main thread during setup.
             let (provider_sources, source_configuration_valid) = match config.provider_sources() {
                 Ok(sources) => (sources, true),
                 Err(error) => {
@@ -318,43 +318,6 @@ pub fn run() {
                     (provider::ProviderSourceSet::empty(), false)
                 }
             };
-            let watcher_started = Instant::now();
-            let handle_result = watcher::start(
-                app.handle().clone(),
-                state_for_setup.clone(),
-                provider_sources.clone(),
-                config.session_index_path.clone(),
-            );
-            state_for_setup.performance.record_backend(
-                "startup.session_watcher",
-                watcher_started,
-                handle_result.is_ok(),
-                Default::default(),
-            );
-            let handle = handle_result?;
-            *state_for_setup.watcher.lock().unwrap() = Some(handle);
-
-            let config_watcher_started = Instant::now();
-            match config_events::start(app.handle().clone(), state_for_setup.clone(), &config) {
-                Ok(handle) => {
-                    *state_for_setup.config_watcher.lock().unwrap() = Some(handle);
-                    state_for_setup.performance.record_backend(
-                        "startup.config_watcher",
-                        config_watcher_started,
-                        true,
-                        Default::default(),
-                    );
-                }
-                Err(error) => {
-                    state_for_setup.performance.record_backend(
-                        "startup.config_watcher",
-                        config_watcher_started,
-                        false,
-                        Default::default(),
-                    );
-                    tracing::warn!("config watcher unavailable: {}", error);
-                }
-            }
 
             let tray_started = Instant::now();
             if let Err(error) = tray::start(app.handle(), &state_for_setup) {
@@ -377,11 +340,9 @@ pub fn run() {
             // Restore only an explicitly enabled local widget.
             widget::restore_window(app.handle());
 
-            // Bulk-load existing sessions on a background thread, emitting a
-            // summary per parsed file. Keeping this out of setup means the
-            // window is interactive immediately instead of after ~10s of
-            // parsing on a large corpus.
-            commands::spawn_scan(
+            // Start live watchers first and then bulk-load existing sessions on
+            // the same background thread, emitting a summary per parsed file.
+            commands::spawn_startup_watchers_and_scan(
                 app.handle().clone(),
                 state_for_setup.clone(),
                 config,
