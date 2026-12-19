@@ -619,6 +619,10 @@ mod tests {
         use std::sync::mpsc;
 
         let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("nested").join("event.jsonl");
+        // Create the nested directory before starting the watcher so Linux
+        // inotify installs a watch on it before the file write races ahead.
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
         let (tx, rx) = mpsc::channel();
         let mut debouncer = new_debouncer_opt::<_, RecommendedWatcher, NoCache>(
             Duration::from_millis(80),
@@ -638,8 +642,6 @@ mod tests {
             .watch(dir.path(), RecursiveMode::Recursive)
             .unwrap();
 
-        let file = dir.path().join("nested").join("event.jsonl");
-        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
         std::fs::write(&file, "first\n").unwrap();
         std::fs::write(&file, "first\nsecond\n").unwrap();
         let mut saw_write = false;
