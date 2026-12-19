@@ -168,7 +168,16 @@
         {#each projects as project (project.key)}<option value={project.key}>{project.label}</option>{/each}
       </select>
     </label>
-    <button type="button" class="text-[11px] text-accent underline disabled:opacity-50" disabled={loading || !!error || !days.length || !active || evidence.state === 'pending' || evidence.state === 'unavailable'} onclick={previewSummary}>Preview summary card</button>
+    <button type="button" class="text-[11px] text-accent-cost underline disabled:opacity-50" disabled={loading || !!error || !days.length || !active || evidence.state === 'pending' || evidence.state === 'unavailable'} onclick={previewSummary}>Preview summary card</button>
+    <span class="ml-auto inline-flex items-center gap-1 text-[10px] text-ink-faint" aria-hidden="true">
+      Less
+      <span class="inline-block size-2.5 rounded-[2px] bg-track border border-edge"></span>
+      <span class="inline-block size-2.5 rounded-[2px] bg-accent opacity-25"></span>
+      <span class="inline-block size-2.5 rounded-[2px] bg-accent opacity-50"></span>
+      <span class="inline-block size-2.5 rounded-[2px] bg-accent opacity-75"></span>
+      <span class="inline-block size-2.5 rounded-[2px] bg-accent"></span>
+      More
+    </span>
   </div>
   {#if summaryError}<p role="alert" class="mt-1 text-[11px] text-neg">{summaryError}</p>{/if}
   <p class="mt-1 text-[10px] text-ink-faint">Uses the current provider and session filters · {selectedProject?.label ?? 'all projects'}. {from ? 'Selected date range' : 'Latest 90 calendar days'} · {zone === 'utc' ? 'UTC' : localZone}. Choose dates above to inspect up to 366 days. Click a day to show its event sessions.</p>

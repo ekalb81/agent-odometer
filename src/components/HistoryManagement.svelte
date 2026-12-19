@@ -2,7 +2,7 @@
   import { onMount } from 'svelte';
   import { getHistoryRecoveryStatus, getRetentionStatus, setRetentionPolicy, previewHistoryPurge, purgeRetainedHistory, recoverHistory, retryHistoryOpen, onHistoryProgress } from '../lib/ipc';
   import type { HistoryRecoveryStatus, RetentionStatus, PurgePreview } from '../lib/types';
-  import { formatBytes } from '../lib/format';
+  import { formatBytes, formatShortDateTime } from '../lib/format';
 
   let health = $state<HistoryRecoveryStatus | null>(null);
   let retention = $state<RetentionStatus | null>(null);
@@ -77,7 +77,7 @@
   }
 
   function confirmRecovery() {
-    if (recoveryConfirmation !== 'REBUILD READABLE HISTORY') return;
+    if (recoveryConfirmation !== 'REBUILD') return;
     void action(async () => {
       await recoverHistory(recoveryConfirmation);
       recoveryReview = false;
@@ -126,14 +126,47 @@
     {/if}
 
     {#if preview}
-      <div class="border border-amber-500/40 rounded-sm p-3 space-y-2" aria-label="Purge preview">
+      <div class="border border-amber-500/40 rounded-sm p-3 space-y-2.5" aria-label="Purge preview">
         <p class="text-xs text-ink-muted">{count(preview.sessions)} retained {preview.sessions === 1 ? 'session' : 'sessions'} in {count(preview.identity_groups)} identity {preview.identity_groups === 1 ? 'group' : 'groups'} with activity before {preview.cutoff_utc_day} UTC. Selected snapshots contain {formatBytes(preview.snapshot_bytes)}.</p>
-        <p class="text-xs text-amber-500">This removes their local snapshots, usage facts, rollups, session-specific project assignments, pins, tags, and private notes. Human outcome labels, record bookmarks, and curated examples from these sessions are also removed. Saved searches and tag definitions remain. Historical coverage becomes incomplete, so token and money budgets become unavailable. Provider files and earlier recovery backups remain. Minimal fingerprint exclusions prevent copied, moved, or resumed erased history from reimporting. New fingerprints can be imported.</p>
+        {#if preview.sample_sessions && preview.sample_sessions.length > 0}
+          <div class="rounded-sm border border-edge bg-app max-h-40 overflow-y-auto divide-y divide-edgerow text-[11px]" aria-label="Candidate sessions to purge">
+            {#each preview.sample_sessions as item (item.storage_id)}
+              <div class="flex items-center gap-2 px-2.5 py-1.5">
+                <span class="font-medium text-ink truncate min-w-0 flex-1" title={item.title}>{item.title}</span>
+                <span class="px-1.5 py-px rounded-sm bg-card border border-edge text-[10px] text-ink-muted shrink-0">{item.harness.replaceAll('_', ' ')}</span>
+                <span class="font-mono text-ink-faint shrink-0">{formatShortDateTime(item.last_event_at)}</span>
+                <span class="font-mono text-ink-muted shrink-0">{count(item.total_tokens)} tok</span>
+              </div>
+            {/each}
+            {#if preview.sessions > preview.sample_sessions.length}
+              <div class="px-2.5 py-1 text-ink-faint">…and {count(preview.sessions - preview.sample_sessions.length)} more {preview.sessions - preview.sample_sessions.length === 1 ? 'session' : 'sessions'}.</div>
+            {/if}
+          </div>
+        {/if}
+        <div class="grid grid-cols-1 sm:grid-cols-2 gap-2 text-xs">
+          <div class="rounded-sm border border-amber-500/30 bg-amber-500/5 p-2">
+            <p class="font-semibold text-amber-500 mb-1">Removed</p>
+            <ul class="list-disc pl-4 space-y-0.5 text-[11px] text-ink-2">
+              <li>Local snapshots, usage facts, and rollups for these sessions</li>
+              <li>Session project assignments, pins, tags, and private notes</li>
+              <li>Human outcome labels, record bookmarks, and curated examples</li>
+              <li>Complete historical coverage (token and money budgets become unavailable)</li>
+            </ul>
+          </div>
+          <div class="rounded-sm border border-edge bg-app p-2">
+            <p class="font-semibold text-ink mb-1">Kept</p>
+            <ul class="list-disc pl-4 space-y-0.5 text-[11px] text-ink-muted">
+              <li>Original provider source files and earlier recovery backups</li>
+              <li>Saved searches and tag definitions</li>
+              <li>Minimal fingerprint exclusions so erased history is not reimported</li>
+            </ul>
+          </div>
+        </div>
         {#if preview.sessions > 0}
           <label class="block text-xs text-ink-muted">Type PURGE {preview.sessions} to confirm
             <input aria-label="Purge confirmation" class="block w-full mt-1 px-2 py-1.5 bg-card border border-edge rounded-sm" bind:value={confirmation} disabled={busy} autocomplete="off" />
           </label>
-          <button class="px-3 py-1.5 text-xs border border-red-500/50 rounded-sm text-red-500 disabled:opacity-50" disabled={busy || confirmation !== `PURGE ${preview.sessions}`} onclick={confirmPurge}>Purge reviewed history</button>
+          <button class="px-3 py-1.5 text-xs font-medium border border-red-500/60 bg-red-500/10 rounded-sm text-red-600 dark:text-red-400 disabled:border-edge disabled:bg-app disabled:text-ink-faint disabled:cursor-not-allowed" disabled={busy || confirmation !== `PURGE ${preview.sessions}`} onclick={confirmPurge}>Purge reviewed history</button>
         {:else}<p class="text-xs text-ink-faint">No retained history is eligible under this policy.</p>{/if}
         <button class="ml-3 text-xs text-ink-muted hover:underline" disabled={busy} onclick={() => { preview = null; confirmation = ''; }}>Cancel review</button>
       </div>
@@ -142,10 +175,10 @@
     {#if recoveryReview}
       <div class="border border-amber-500/40 rounded-sm p-3 space-y-2" aria-label="Recovery review">
         <p class="text-xs text-amber-500">The original database and SQLite sidecars will be preserved in a new local backup. A replacement can rebuild readable configured sources only. Missing-source history remains in the backup and will not count as recovered. Verified purge exclusions are preserved; unverifiable exclusions stop recovery.</p>
-        <label class="block text-xs text-ink-muted">Type REBUILD READABLE HISTORY to confirm
+        <label class="block text-xs text-ink-muted">Type REBUILD to confirm
           <input aria-label="Recovery confirmation" class="block w-full mt-1 px-2 py-1.5 bg-card border border-edge rounded-sm" bind:value={recoveryConfirmation} disabled={busy} autocomplete="off" />
         </label>
-        <button class="px-3 py-1.5 text-xs border border-amber-500/50 rounded-sm disabled:opacity-50" disabled={busy || recoveryConfirmation !== 'REBUILD READABLE HISTORY'} onclick={confirmRecovery}>Preserve and rebuild</button>
+        <button class="px-3 py-1.5 text-xs font-medium border border-amber-500/60 bg-amber-500/10 text-amber-600 dark:text-amber-400 rounded-sm disabled:border-edge disabled:bg-app disabled:text-ink-faint disabled:cursor-not-allowed" disabled={busy || recoveryConfirmation !== 'REBUILD'} onclick={confirmRecovery}>Preserve and rebuild</button>
         <button class="ml-3 text-xs text-ink-muted hover:underline" disabled={busy} onclick={() => { recoveryReview = false; }}>Cancel recovery</button>
       </div>
     {/if}

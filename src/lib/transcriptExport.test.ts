@@ -21,6 +21,7 @@ describe('sanitized offline transcript export', () => {
     expect(output.querySelectorAll('img,script,object,iframe,form')).toHaveLength(0);
     expect(output.querySelector('pre')?.textContent).toContain('<img');
     for (const secret of ['PRIVATE RAW', 'private command', 'private output', 'private reasoning', 'binary attachment', 'unclassified reasoning', 'https://example.invalid']) expect(preview.html).not.toContain(secret);
+    expect(preview.html).not.toContain('Tool payloads may contain sensitive information.');
     expect(output.querySelector('meta[http-equiv]')?.getAttribute('content')).toContain("default-src 'none'");
     expect(read).toHaveBeenCalledWith(expect.objectContaining({ session_id: 'synthetic', max_records: 25, max_bytes: 131_072 }));
   });
@@ -38,6 +39,7 @@ describe('sanitized offline transcript export', () => {
     const output = doc(result.html);
     expect(output.body.textContent).toContain('safe result');
     expect(output.body.textContent).toContain('safe command');
+    expect(result.html).toContain('Tool payloads may contain sensitive information.');
     expect(result.html).not.toContain('private-call-id');
     const links = [...output.querySelectorAll<HTMLAnchorElement>('a[href]')];
     expect(links.length).toBeGreaterThan(3);

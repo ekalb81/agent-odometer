@@ -133,7 +133,10 @@
   <div class="search">
     <header><div><h2 id="content-search-heading">{selection ? 'Search transcripts' : 'Search session content'}</h2><p>Local, literal search · conversation messages selected by default</p></div><button type="button" onclick={() => dialog.close()}>Close search</button></header>
     <form onsubmit={(event) => { event.preventDefault(); if (selection) void searchAcross(true); else void search(); }}>
-      <label class="query">Find text <input bind:value={query} oninput={invalidate} maxlength="256" placeholder={selection ? 'Search messages in matching sessions' : 'Search this session’s messages'} /></label>
+      <div class="query-row">
+        <label class="query">Find text <input bind:value={query} oninput={invalidate} maxlength="256" placeholder={selection ? 'Search messages in matching sessions' : 'Search this session’s messages'} /></label>
+        <button type="submit" class="primary" disabled={!query.trim() || emptyScope || (selection && (!candidates.length || loading || opening))}>Search</button>
+      </div>
       {#if selection}
         <div class="search-filters">
           <label>Provider <select bind:value={provider} onchange={() => { project = ''; invalidate(); }}><option value="">Any visible provider</option>{#each providers as [id, name] (id)}<option value={id}>{name}</option>{/each}</select></label>
@@ -146,7 +149,6 @@
         <label><input type="checkbox" bind:checked={toolCalls} onchange={invalidate} /> Tool call arguments</label>
         <label><input type="checkbox" bind:checked={toolResults} onchange={invalidate} /> Tool results and errors</label>
       </fieldset>
-      <button type="submit" disabled={!query.trim() || emptyScope || (selection && (!candidates.length || loading || opening))}>Search from start</button>
     </form>
     <div class="results" aria-busy={loading}>
       {#if loading}<p role="status">{selection ? 'Searching transcripts…' : 'Searching a bounded content page…'}</p>{/if}
@@ -155,7 +157,7 @@
       {#if selection && candidates.length === 0}<p>No sessions are in this search scope.</p>{/if}
       {#if acrossPage}
         <h3 bind:this={acrossHeading} tabindex="-1">Matching sessions</h3>
-        <p role="status">{finished} of {candidates.length} sessions checked · {matches} {matches === 1 ? 'matching session' : 'matching sessions'} so far. Shows one match per session.</p>
+        <p role="status">{finished} of {candidates.length} sessions checked · {matches} {matches === 1 ? 'matching session' : 'matching sessions'}{hasMoreAcross ? ' so far' : ''}. Shows one match per session.</p>
         <p>Examined {acrossPage.scanned_records} source records and {acrossPage.scanned_messages} retained fields in this pass.</p>
         {#if incomplete}<p>Incomplete source coverage in {incomplete} {incomplete === 1 ? 'session' : 'sessions'} without a match. Unsearched content may contain additional matches.</p>{/if}
         {#if acrossPage.hits.length === 0}<p>No matches in this search pass.</p>{/if}
@@ -202,14 +204,15 @@
   h2 { font-size: 18px; font-weight: 600; } h3 { font-size: 14px; font-weight: 600; }
   p { margin: 8px 0; font-size: 12px; color: var(--muted); }
   form { display: grid; gap: 12px; margin: 16px 0; flex-shrink: 0; }
-  .query { display: grid; gap: 6px; font-size: 13px; }
+  .query-row { display: flex; align-items: end; gap: 8px; }
+  .query { display: grid; gap: 6px; font-size: 13px; flex: 1; min-width: 0; }
   .search-filters { display: flex; flex-wrap: wrap; gap: 8px 16px; }
   .search-filters label { display: grid; gap: 4px; min-width: 0; max-width: 100%; }
   .search-filters select { max-width: min(100%, 20rem); }
   .scope { margin: 0; }
   input:not([type]), select { background: var(--card); border: 1px solid var(--border); border-radius: 6px; padding: 8px; }
   fieldset { display: flex; gap: 14px; flex-wrap: wrap; font-size: 12px; } legend { margin-bottom: 6px; color: var(--muted); } fieldset label { display: flex; gap: 6px; align-items: center; }
-  button { font-size: 12px; color: var(--accent); background: var(--card); border: 1px solid var(--border); padding: 6px 10px; border-radius: 6px; width: fit-content; } button:disabled { opacity: .45; } button:hover:enabled { background: var(--panel); }
+  button { font-size: 12px; color: var(--accent-action, var(--accent-cost)); background: var(--card); border: 1px solid var(--border); padding: 6px 10px; border-radius: 6px; width: fit-content; font-weight: 500; } button.primary { background: var(--accent-tab); color: #fff; border-color: transparent; padding: 8px 14px; } button:disabled { opacity: .55; cursor: not-allowed; } button:hover:enabled { background: var(--panel); } button.primary:hover:enabled { opacity: .9; background: var(--accent-tab); }
   article, .landing { background: var(--card); border: 1px solid var(--border); padding: 12px; margin: 12px 0; border-radius: 8px; }
   pre { white-space: pre-wrap; overflow-wrap: anywhere; font-size: 12px; margin: 10px 0 0; font-family: inherit; }
   mark { background: #a68e2440; color: inherit; }

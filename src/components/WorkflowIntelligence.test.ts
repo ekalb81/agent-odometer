@@ -103,7 +103,7 @@ it('keeps finding limitations visible and follows opaque evidence identity', asy
   await screen.findByText(/History coverage: incomplete/);
   expect(screen.getByText(/low sample size.*incomplete coverage/)).toBeTruthy();
   expect(screen.getByText(/First 20 evidence anchors/)).toBeTruthy();
-  await fireEvent.click(screen.getByRole('button', { name: 'Review session evidence 1' }));
+  await fireEvent.click(screen.getByRole('button', { name: 'Review evidence 1' }));
   expect(onReview).toHaveBeenCalledWith('codex:one');
 });
 

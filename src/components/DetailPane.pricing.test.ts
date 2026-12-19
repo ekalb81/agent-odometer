@@ -159,8 +159,8 @@ describe('DetailPane server pricing', () => {
     render(DetailPane, { session: session(), onclose: () => {} });
     expect(screen.getAllByText('$42.50').length).toBeGreaterThan(0);
     expect(screen.getByTitle('#1 · $42.50')).toBeInTheDocument();
-    expect(screen.getByText('17.25 legacy credits')).toBeInTheDocument();
-    expect(screen.getByText(/Reference: 17.25 legacy credits à-la-carte equivalent/)).toBeInTheDocument();
+    expect(screen.getByText('17.25 credits')).toBeInTheDocument();
+    expect(screen.getByText(/Reference: 17.25 credits à-la-carte equivalent/)).toBeInTheDocument();
   });
 
   it('does not reconstruct absent server pricing from tokens or the local card', () => {
@@ -177,7 +177,7 @@ describe('DetailPane server pricing', () => {
     value.pricing!.flat_api = null;
     value.pricing!.turn_prices.one.api = null;
     render(DetailPane, { session: value, onclose: () => {} });
-    expect(screen.getByTitle('#1 · 17.25 legacy credits')).toBeInTheDocument();
+    expect(screen.getByTitle('#1 · 17.25 credits')).toBeInTheDocument();
     expect(screen.queryByText('$42.50')).not.toBeInTheDocument();
   });
 

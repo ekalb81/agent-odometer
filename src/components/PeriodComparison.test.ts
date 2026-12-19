@@ -58,7 +58,7 @@ it('compares chosen range bounds, isolates currencies, and opens the actual cont
   expect(screen.getByText(/Overlapping dates contribute to both periods/)).toBeInTheDocument();
   expect(usd.getByRole('row', { name: /Estimated cost/ })).toHaveTextContent('$2.00$3.00$1.00');
   expect(usd.getByRole('row', { name: /Cost per 100/ })).toHaveTextContent('$50.00$100.00$50.00');
-  expect(credits.getByRole('row', { name: /Estimated cost/ })).toHaveTextContent('10.00 legacy creditsUnavailableUnavailable');
+  expect(credits.getByRole('row', { name: /Estimated cost/ })).toHaveTextContent('10.00 creditsUnavailableUnavailable');
   expect(credits.getByRole('row', { name: /Cost per 100/ })).toHaveTextContent('UnavailableUnavailableUnavailable');
   await fireEvent.click(usd.getByRole('button', { name: 'By model' }));
   const model = usd.getByRole('button', { name: 'synthetic-model' });

@@ -97,14 +97,14 @@
 
 {#if loading || events.length > 0 || error}
   <details class="bg-card border border-edge rounded-lg px-3 py-2">
-    <summary class="cursor-pointer text-xs font-semibold text-ink">{title} · {events.length} recent changes</summary>
+    <summary class="cursor-pointer text-xs font-semibold text-ink">{title} · {events.length} recent {events.length === 1 ? 'change' : 'changes'}</summary>
     {#if loading}<p class="text-xs text-ink-faint py-2">Loading local change history…</p>{/if}
     {#if error}<p data-testid="accounting-correlation-status" role="status" class="text-xs text-neg py-2">{error}</p>{/if}
     <div class="mt-2 max-h-56 overflow-y-auto space-y-1.5">
       {#each displayEvents as event (event.id)}
         {@const correlation = correlations.find((item) => item.event.id === event.id)}
         <div class="border-t border-edgerow pt-1.5 text-[11px]">
-          <div class="flex gap-2"><span class="font-mono text-ink-faint">{new Date(event.timestamp).toLocaleString()}</span><span class="font-semibold text-ink">{event.kind}</span><span class="text-ink-muted">{providersStore.displayName(event.metadata.harness)}</span></div>
+          <div class="flex gap-2"><span class="font-mono text-ink-faint">{new Date(event.timestamp).toLocaleString()}</span><span class="font-semibold text-ink">{event.kind.replaceAll('_', ' ')}</span><span class="text-ink-muted">{providersStore.displayName(event.metadata.harness)}</span></div>
           <div class="text-ink-faint">{event.scope ? 'project' : 'global'} · {event.metadata.safe_diff ?? 'redacted content change'}</div>
           {#if revertLabels.has(event.id)}<div class="text-amber-500">{revertLabels.get(event.id)}</div>{/if}
           {#if correlation}

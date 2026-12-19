@@ -136,6 +136,15 @@ pub struct RetentionStatus {
     pub recovered_at: Option<DateTime<Utc>>,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PurgePreviewSession {
+    pub storage_id: String,
+    pub harness: String,
+    pub title: String,
+    pub last_event_at: String,
+    pub total_tokens: u64,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct PurgePreview {
     pub cutoff_utc_day: String,
@@ -148,6 +157,9 @@ pub struct PurgePreview {
     pub tokens: TokenTotals,
     /// Optimistic revision of the exact candidate set, not a credential.
     pub revision: String,
+    /// Bounded, deterministically ordered preview of candidate sessions.
+    #[serde(default)]
+    pub sample_sessions: Vec<PurgePreviewSession>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -516,6 +528,7 @@ fn purge_candidates(
     );
     let mut tokens = TokenTotals::default();
     let mut bytes = 0;
+    let mut all_samples: Vec<PurgePreviewSession> = Vec::new();
     while let Some(row) = rows.next()? {
         if candidates.len() >= 100_000 {
             bail!("purge candidate limit exceeded; select a shorter retention duration");
@@ -529,10 +542,48 @@ fn purge_candidates(
         let raw: Vec<u8> = row.get(6)?;
         let summary: SessionSummary = serde_json::from_slice(&raw)?;
         tokens += &summary.tokens_total;
+        let title = summary
+            .thread_name
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| {
+                summary
+                    .first_user_message
+                    .as_deref()
+                    .filter(|s| !s.trim().is_empty())
+            })
+            .or_else(|| {
+                summary
+                    .agent_nickname
+                    .as_deref()
+                    .filter(|s| !s.trim().is_empty())
+            })
+            .unwrap_or(&summary.id);
+        let truncated_title: String = title.chars().take(120).collect();
+        all_samples.push(PurgePreviewSession {
+            storage_id: if summary.storage_id.is_empty() {
+                key.clone()
+            } else {
+                summary.storage_id.clone()
+            },
+            harness: serde_json::to_value(&summary.harness)
+                .ok()
+                .and_then(|v| v.as_str().map(str::to_owned))
+                .unwrap_or_else(|| format!("{:?}", summary.harness).to_lowercase()),
+            title: truncated_title,
+            last_event_at: summary.last_event_at.to_rfc3339(),
+            total_tokens: summary.tokens_total.total_tokens,
+        });
         revision.push_str(&format!("\u{1f}{key}\u{1f}{hash}\u{1f}{state}"));
         groups.insert((identity.clone(), fingerprint.clone()));
         candidates.push((key, identity, fingerprint));
     }
+    all_samples.sort_by(|a, b| {
+        a.last_event_at
+            .cmp(&b.last_event_at)
+            .then_with(|| a.storage_id.cmp(&b.storage_id))
+    });
+    all_samples.truncate(20);
     Ok((
         PurgePreview {
             cutoff_utc_day: cutoff.to_owned(),
@@ -542,6 +593,7 @@ fn purge_candidates(
             snapshot_bytes: bytes,
             tokens,
             revision: stable_hash(&revision),
+            sample_sessions: all_samples,
         },
         candidates,
     ))

@@ -7,7 +7,7 @@
   import ConvertedCost from './ConvertedCost.svelte';
   import { onDestroy } from 'svelte';
   import { openUrl } from '@tauri-apps/plugin-opener';
-  import { safeHttpsUrl } from '../lib/format';
+  import { formatCompactTokens, formatShortDate, formatShortDateTime, formatTimeOnly, safeHttpsUrl } from '../lib/format';
   import { openTaskInChatGPT, revealInFileManager } from '../lib/ipc';
   import { providersStore } from '../lib/stores/providers.svelte';
   import { projectStore } from '../lib/stores/projects.svelte';
@@ -73,21 +73,41 @@
   }
 
   function fmtDatetime(iso: string): string {
-    return new Date(iso).toLocaleString();
+    return formatShortDateTime(iso);
   }
 
   function fmtTime(iso: string | null): string {
-    if (!iso) return '—';
-    const d = new Date(iso);
-    const pad = (n: number) => String(n).padStart(2, '0');
-    return `${pad(d.getHours())}:${pad(d.getMinutes())}`;
+    return formatTimeOnly(iso);
   }
 
-  /** Catalog windows are UTC half-open intervals: [from, to). Keep that
-   * explicit so a limited-time price is not mistaken for a current default. */
   function fmtPricingWindow(from: string, to: string | null): string {
-    const date = (iso: string) => `${iso.slice(0, 10)} UTC`;
-    return `[${date(from)}, ${to ? date(to) : 'open-ended'})`;
+    return `Effective ${formatShortDate(from, true)} – ${to ? formatShortDate(to, true) : 'present'}`;
+  }
+
+  const TIER_LABELS: Record<string, string> = {
+    standard: 'Standard',
+    priority: 'Fast (2×)',
+    fast: 'Fast',
+    ultrafast: 'Ultrafast',
+  };
+  const ORIGIN_LABELS: Record<string, string> = {
+    codex_cli_rs: 'Codex CLI',
+    codex_exec: 'Codex Exec',
+    exec: 'Exec',
+    cli: 'CLI',
+    desktop: 'Desktop app',
+  };
+  function formatTier(tier: string): string {
+    return TIER_LABELS[tier.toLowerCase()] ?? tier.replaceAll('_', ' ');
+  }
+  function formatOrigin(value: string): string {
+    return ORIGIN_LABELS[value.toLowerCase()] ?? value.replaceAll('_', ' ');
+  }
+  function billingDisclaimer(harness: string): string {
+    if (harness === 'codex') return 'not a claim about Codex or ChatGPT subscription billing.';
+    if (harness === 'claude_code') return 'not a claim about Claude subscription or API billing.';
+    if (harness === 'gemini_cli' || harness === 'antigravity') return 'not a claim about Google AI subscription or API billing.';
+    return 'not a claim about provider subscription or API billing.';
   }
 
   function fmtDurationMs(ms: number | null): string {
@@ -239,10 +259,11 @@
   );
   const heroSurface = $derived(session?.harness === 'codex' ? sessionApiCost ?? sessionCredits : sessionCredits);
   const priceQualifications = $derived(heroSurface ? [
-    heroSurface.unpriced_models.length ? `${heroSurface.unpriced_models.length} unpriced models excluded` : '',
-    heroSurface.missing_models.length ? `${heroSurface.missing_models.length} fallback rates used` : '',
-    ...new Set(heroSurface.by_model.filter(row => !row.unpriced && row.basis !== 'direct' && row.basis !== 'fallback').map(row => row.basis.replace(/_/g, ' '))),
+    heroSurface.unpriced_models.length ? `${heroSurface.unpriced_models.length} unpriced ${heroSurface.unpriced_models.length === 1 ? 'model' : 'models'} excluded` : '',
+    heroSurface.missing_models.length ? `${heroSurface.missing_models.length} fallback ${heroSurface.missing_models.length === 1 ? 'rate' : 'rates'} used` : '',
+    ...new Set(heroSurface.by_model.filter(row => !row.unpriced && row.basis !== 'direct' && row.basis !== 'fallback').map(row => row.basis === 'estimated' ? 'cache writes estimated at base input rate' : row.basis.replace(/_/g, ' '))),
   ].filter(Boolean).join(' · ') : 'Pricing unavailable');
+  const hasCacheWrites = $derived(session ? Object.values(session.tokens_by_model).some((t) => (t.cache_creation_input_tokens ?? 0) > 0) : false);
 
   // Per-turn costs, priced from the same table as the headline figure —
   // api_models when the pane is in API-USD mode, plan credits otherwise —
@@ -299,7 +320,7 @@
         </div>
         <button
           onclick={onclose}
-          class="shrink-0 px-2 py-1 rounded-sm text-xs text-ink-muted hover:text-ink transition-colors"
+          class="shrink-0 px-2.5 py-1 rounded-sm border border-edge bg-card text-xs text-ink-muted hover:text-ink hover:bg-app transition-colors"
           aria-label="Close session details"
           title="Close details"
         >
@@ -315,7 +336,7 @@
         >{copied ? 'copied ✓' : session.id.slice(0, 18)}</button>
         {#if session.credits_unlimited}
           <span class="text-[10px] font-semibold px-[9px] py-[2px] rounded-full bg-(--positive-chip-bg) text-pos border border-(--positive-chip-border)">
-            unlimited{#if session.plan_type}&nbsp;· {session.plan_type}{/if}
+            Included{#if session.plan_type}&nbsp;· {session.plan_type.charAt(0).toUpperCase() + session.plan_type.slice(1)}{/if}
           </span>
         {/if}
         {#if childCount > 0}
@@ -336,9 +357,10 @@
           <button
             onclick={handleOpenTask}
             class="ml-auto text-[10px] font-medium px-2 py-[2px] rounded-full border border-edge text-ink-muted hover:text-ink transition-colors whitespace-nowrap"
+            title={session.parent_thread_id ? 'Open parent task in ChatGPT web' : 'Opens this thread in ChatGPT web (Codex desktop app does not expose a local thread URL)'}
             aria-label={session.parent_thread_id ? 'Open parent task in ChatGPT' : 'Open task in ChatGPT'}
           >
-            {session.parent_thread_id ? 'Open parent ↗' : 'Open in ChatGPT ↗'}
+            {session.parent_thread_id ? 'Open parent ↗' : 'Open in ChatGPT web ↗'}
           </button>
         {/if}
       </div>
@@ -356,15 +378,15 @@
       </div>
     {/if}
 
-    <div class="px-5 py-2 border-b border-edge shrink-0 space-x-4"><button type="button" class="text-xs text-accent hover:underline" onclick={() => { contextAnchor = null; inspectorOpen = true; }}>Inspect transcript</button><button type="button" class="text-xs text-accent hover:underline" onclick={() => { contentSearchOpen = true; }}>Search content</button><button type="button" class="text-xs text-accent hover:underline" onclick={() => { contextOpen = true; }}>Explain context</button><button type="button" class="text-xs text-accent hover:underline" onclick={() => { exportOpen = true; }}>Export transcript</button><button type="button" class="text-xs text-accent hover:underline" onclick={() => handoffOpen = true}>Prepare handoff</button></div>
+    <div class="px-5 py-2 border-b border-edge shrink-0 flex flex-wrap gap-x-4 gap-y-1"><button type="button" class="text-xs text-accent-cost hover:underline disabled:opacity-45 disabled:no-underline disabled:cursor-not-allowed" disabled={sourceMissing} title={sourceMissing ? 'Original transcript source is missing' : undefined} onclick={() => { contextAnchor = null; inspectorOpen = true; }}>Inspect transcript</button><button type="button" class="text-xs text-accent-cost hover:underline" onclick={() => { contentSearchOpen = true; }}>Search content</button><button type="button" class="text-xs text-accent-cost hover:underline disabled:opacity-45 disabled:no-underline disabled:cursor-not-allowed" disabled={sourceMissing} title={sourceMissing ? 'Original transcript source is missing' : undefined} onclick={() => { contextOpen = true; }}>Explain context</button><button type="button" class="text-xs text-accent-cost hover:underline disabled:opacity-45 disabled:no-underline disabled:cursor-not-allowed" disabled={sourceMissing} title={sourceMissing ? 'Original transcript source is missing' : undefined} onclick={() => { exportOpen = true; }}>Export transcript</button><button type="button" class="text-xs text-accent-cost hover:underline" onclick={() => handoffOpen = true}>Prepare handoff</button></div>
     {#if contextOpen}<ContextExplanation sessionId={session.storage_id} onclose={() => { contextOpen = false; }} oninspect={(anchor) => { contextOpen = false; contextAnchor = anchor; inspectorOpen = true; }} />{/if}
     {#if exportOpen}
-      <TranscriptExport sessionId={session.storage_id} onclose={() => { exportOpen = false; }} />
+      <TranscriptExport sessionId={session.storage_id} sessionTitle={sessionName(session)} onclose={() => { exportOpen = false; }} />
     {/if}
     {#if handoffOpen}<TranscriptHandoff {session} onclose={() => handoffOpen = false} />{/if}
     {#if contentSearchOpen}<TranscriptSearch sessionId={session.storage_id} onclose={() => { contentSearchOpen = false; }} />{/if}
     {#if inspectorOpen}
-      <TranscriptInspector sessionId={session.storage_id} recordId={contextAnchor ?? transcriptAnchor} onclose={() => { inspectorOpen = false; }} />
+      <TranscriptInspector sessionId={session.storage_id} sessionTitle={sessionName(session)} recordId={contextAnchor ?? transcriptAnchor} onclose={() => { inspectorOpen = false; }} />
     {/if}
 
     <!-- Keep the stat grid in the body so short windows can still reach turns. -->
@@ -410,11 +432,18 @@
               {fmtK(session.latest_context_tokens!)} / {fmtK(session.context_window!)} · {pctFmt.format(ctxPercent)}%
             </span>
           </div>
-          <div class="h-[6px] bg-track rounded-[3px] overflow-hidden">
+          <div class="relative h-[6px] bg-track rounded-[3px] overflow-visible">
             <div
               class="h-[6px] rounded-[3px] {ctxPercent > 90 ? 'bg-amber-500' : 'bg-accent'}"
               style="width: {ctxBarWidth}%"
             ></div>
+            {#if session.harness === 'codex' && (session.context_window ?? 0) > 272_000}
+              <div
+                class="absolute top-[-3px] bottom-[-3px] w-[1.5px] bg-amber-500"
+                style:left={`${(272_000 / session.context_window!) * 100}%`}
+                title="272K OpenAI API long-context threshold (2× input / 1.5× output on API; does not apply to Codex credits)"
+              ></div>
+            {/if}
           </div>
         </div>
       {/if}
@@ -439,6 +468,10 @@
           </div>
           <div class="flex justify-between text-[10px] text-ink-faint font-mono mt-1">
             <span>#{turnCosts[0].index} · {fmtMoney(turnCosts[0].cost)}</span>
+            {#if turnCosts.length >= 4}
+              {@const mid = turnCosts[Math.floor(turnCosts.length / 2)]}
+              <span>#{mid.index} · {fmtMoney(mid.cost)}</span>
+            {/if}
             <span>#{turnCosts[turnCosts.length - 1].index} · {fmtMoney(turnCosts[turnCosts.length - 1].cost)}</span>
           </div>
         </div>
@@ -552,7 +585,7 @@
                     </span>
                     <span class="flex items-center gap-1.5 shrink-0">
                       {#if credit}
-                        <span class="font-mono text-pos">{credit.unpriced && credit.cost === 0 ? 'Unavailable' : fmtMoney(credit.cost)}</span>
+                        <span class="font-mono text-accent-cost">{credit.unpriced && credit.cost === 0 ? 'Unavailable' : fmtMoney(credit.cost)}</span>
                         {#if credit.unpriced && turn.tokens.total_tokens > 0}
                           <span class="text-amber-500" title="Excluded because the model, service tier, or pricing period has no supported rate">◇</span>
                         {:else if credit.basis === 'aliased' && turn.tokens.total_tokens > 0}
@@ -667,6 +700,7 @@
                   <th class="text-left py-1 pr-2 font-medium">Model</th>
                   <th class="text-right py-1 px-1 font-medium">Input</th>
                   <th class="text-right py-1 px-1 font-medium">Cached</th>
+                  {#if hasCacheWrites}<th class="text-right py-1 px-1 font-medium">Cache write</th>{/if}
                   <th class="text-right py-1 px-1 font-medium">Output</th>
                   <th class="text-right py-1 pl-1 font-medium">Total</th>
                   <th class="text-right py-1 pl-1 font-medium">Cost</th>
@@ -692,6 +726,7 @@
                     </td>
                     <td class="py-1 px-1 text-right font-mono text-ink-2">{fmt(t.input_tokens)}</td>
                     <td class="py-1 px-1 text-right font-mono text-ink-muted">{fmt(t.cached_input_tokens)}</td>
+                    {#if hasCacheWrites}<td class="py-1 px-1 text-right font-mono text-ink-muted">{fmt(t.cache_creation_input_tokens ?? 0)}</td>{/if}
                     <td class="py-1 px-1 text-right font-mono text-ink-2">{fmt(t.output_tokens)}</td>
                     <td class="py-1 pl-1 text-right font-mono text-ink">{fmt(t.total_tokens)}</td>
                     <td class="py-1 pl-1 text-right font-mono text-ink-2">{modelCredit ? (modelCredit.unpriced ? 'Unavailable' : fmtCredit(modelCredit.cost)) : '—'}</td>
@@ -699,6 +734,9 @@
                 {/each}
               </tbody>
             </table>
+            {#if sessionCredits?.by_model.some((mc) => mc.basis === 'estimated')}
+              <p class="mt-1 text-[10px] text-ink-faint"><span class="text-sky-500">≈</span> Includes cache-write tokens estimated at the base input rate.</p>
+            {/if}
             {#if session.credits_unlimited === true && sessionCredits}
               <p class="mt-1.5 text-[11px] text-ink-faint">
                 Reference: {surfaceMoney(sessionCredits)} à-la-carte equivalent
@@ -733,7 +771,7 @@
             {#if flatApiReference}
               <p class="mt-1.5 text-[11px] text-ink-faint">
                 Flat {session.harness === 'codex' ? 'OpenAI ' : session.harness === 'gemini_cli' ? 'Gemini ' : session.harness === 'claude_code' ? 'Anthropic ' : ''}API reference: <span class="text-accent-cost">{surfaceMoney(flatApiReference, true)}</span>
-                at the legacy rate table{#if session.harness === 'codex' && session.plan_type}&nbsp;— informational on the {session.plan_type} plan{/if}
+                using the bundled rate card{#if session.harness === 'codex' && session.plan_type}&nbsp;— informational on the {session.plan_type} plan{/if}
               </p>
               {#if flatApiReference.unpriced_models.length > 0}
                 <p class="mt-1 text-[11px] text-amber-500">
@@ -744,7 +782,7 @@
             {#if timeAwareApiScenario}
               <p class="mt-1.5 text-[11px] text-ink-faint">
                 Time-aware API scenario: <span class="text-accent-cost">{surfaceMoney(timeAwareApiScenario, true)}</span>
-                — not a claim about Codex or ChatGPT subscription billing.
+                — {billingDisclaimer(session.harness)}
               </p>
               {#if timeAwarePricingRules.length > 0}
                 <p class="mt-1 text-[11px] text-ink-faint">
@@ -753,8 +791,8 @@
                       {rule.label} · {fmtPricingWindow(rule.from, rule.to)} · verified {rule.provenance.verified_at.slice(0, 10)} UTC
                       {#if safeHttpsUrl(rule.provenance.source_url)}
                         {@const safeSourceUrl = safeHttpsUrl(rule.provenance.source_url)!}
-                        <a class="ml-1 text-accent hover:underline" href={safeSourceUrl} target="_blank" rel="noopener noreferrer" onclick={(event) => { event.preventDefault(); void openUrl(safeSourceUrl).catch(() => {}); }} title={rule.provenance.note ?? rule.provenance.evidence}>source</a>
-                      {/if}{#if rule !== timeAwarePricingRules[timeAwarePricingRules.length - 1]}; {/if}
+                        <a class="ml-1 text-accent-cost hover:underline" href={safeSourceUrl} target="_blank" rel="noopener noreferrer" onclick={(event) => { event.preventDefault(); void openUrl(safeSourceUrl).catch(() => {}); }} title={rule.provenance.note ?? rule.provenance.evidence}>source</a>
+                      {/if}{#if rule !== timeAwarePricingRules[timeAwarePricingRules.length - 1]}<span class="mx-1.5">·</span>{/if}
                     </span>
                   {/each}
                 </p>
@@ -784,8 +822,12 @@
 
           <!-- Tokens over time -->
           {#if session.tokens_history && session.tokens_history.length > 0}
+            {@const maxHist = Math.max(...session.tokens_history.map((p) => p.total_tokens))}
             <div>
-              <div class="section-label mb-2">Tokens over time</div>
+              <div class="flex items-baseline justify-between mb-2">
+                <span class="section-label">Tokens over time</span>
+                <span class="text-[10px] font-mono text-ink-faint">0 – {formatCompactTokens(maxHist)} tok</span>
+              </div>
               <div class="text-accent">
                 <Sparkline points={session.tokens_history} width={368} height={48} />
               </div>
@@ -802,7 +844,7 @@
               <div class="flex items-start gap-2">
                 <dt class="text-ink-faint w-20 shrink-0">Workspace</dt>
                 <dd class="font-mono text-ink-2 break-all min-w-0">{session.working_directory}</dd>
-                <button onclick={handleRevealWorkspace} class="shrink-0 text-ink-faint hover:text-ink transition-colors" title="Open in file manager">Reveal</button>
+                <button onclick={handleRevealWorkspace} class="shrink-0 px-1.5 py-0.5 rounded-sm border border-edge bg-card text-[10px] text-ink-muted hover:text-ink transition-colors" title="Open in file manager">Reveal</button>
               </div>
             {/if}
             <div class="flex items-start gap-2">
@@ -811,7 +853,7 @@
               {#if sourceMissing}
                 <span class="shrink-0 text-amber-500" title="The saved transcript source is currently unavailable">Missing</span>
               {:else}
-                <button onclick={handleRevealTranscript} class="shrink-0 text-ink-faint hover:text-ink transition-colors" title="Reveal in file manager">Reveal</button>
+                <button onclick={handleRevealTranscript} class="shrink-0 px-1.5 py-0.5 rounded-sm border border-edge bg-card text-[10px] text-ink-muted hover:text-ink transition-colors" title="Reveal in file manager">Reveal</button>
               {/if}
             </div>
             {#if session.agent_path || session.agent_nickname}
@@ -824,7 +866,7 @@
               <div class="flex items-start gap-2">
                 <dt class="text-ink-faint w-20 shrink-0">Model</dt>
                 <dd class="font-mono text-ink-2">
-                  {session.model}{#if session.service_tier}&nbsp;· {session.service_tier}{/if}
+                  {session.model}{#if session.service_tier}&nbsp;· {formatTier(session.service_tier)}{/if}
                   {#if session.model_provider}&nbsp;({session.model_provider}){/if}
                 </dd>
               </div>
@@ -839,7 +881,7 @@
               <div class="flex items-start gap-2">
                 <dt class="text-ink-faint w-20 shrink-0">Source</dt>
                 <dd class="text-ink-2">
-                  {[session.originator, session.source].filter(Boolean).join(' · ')}
+                  {[session.originator, session.source].filter(Boolean).map((v) => formatOrigin(String(v))).join(' · ')}
                   {#if session.cli_version}<span class="font-mono">&nbsp;· {session.cli_version}</span>{/if}
                 </dd>
               </div>

@@ -1169,6 +1169,7 @@ fn merge_older_override(mut disk: RateCard, bundled: RateCard) -> RateCard {
         14 => serde_json::from_str(include_str!("../rate-history/v14.json")).ok(),
         15 => serde_json::from_str(include_str!("../rate-history/v15.json")).ok(),
         16 => serde_json::from_str(include_str!("../rate-history/v16.json")).ok(),
+        17 => serde_json::from_str(include_str!("../rate-history/v17.json")).ok(),
         _ => None,
     };
     merge_default_entries(
@@ -1257,8 +1258,23 @@ fn merge_older_override(mut disk: RateCard, bundled: RateCard) -> RateCard {
     for (harness, currency) in bundled.currencies {
         disk.currencies.entry(harness).or_insert(currency);
     }
+    if previous
+        .as_ref()
+        .is_some_and(|card| card.fallback_model == disk.fallback_model)
+    {
+        disk.fallback_model = bundled.fallback_model.clone();
+    }
     for (harness, model) in bundled.fallback_models {
-        disk.fallback_models.entry(harness).or_insert(model);
+        let prev_default = previous
+            .as_ref()
+            .and_then(|card| card.fallback_models.get(&harness));
+        match disk.fallback_models.get_mut(&harness) {
+            Some(existing) if prev_default == Some(&*existing) => *existing = model,
+            Some(_) => {}
+            None => {
+                disk.fallback_models.insert(harness, model);
+            }
+        }
     }
     for model in bundled.unpriced_models {
         let user_supplied_rate = [
@@ -1583,7 +1599,7 @@ mod tests {
     #[test]
     fn v13_upgrade_adds_haiku_and_sol_fast_rules_without_losing_custom_rates() {
         let bundled = RateCard::load_bundled().unwrap();
-        assert_eq!(bundled.version, 17);
+        assert_eq!(bundled.version, 18);
         let mut saved: RateCard =
             serde_json::from_str(include_str!("../rate-history/v13.json")).unwrap();
         saved.models.get_mut("gpt-5.6-sol").unwrap().input = 77.0;
@@ -1595,7 +1611,7 @@ mod tests {
         let custom_modifier = saved.pricing_catalog.conditional_modifiers[0].clone();
         let merged = merge_older_override(saved, bundled);
         merged.validate().unwrap();
-        assert_eq!(merged.version, 17);
+        assert_eq!(merged.version, 18);
         assert_eq!(merged.models["gpt-5.6-sol"].input, 77.0);
         assert_eq!(merged.api_models["gpt-5.6-sol"].input, 9.0);
         assert_eq!(merged.models["my-model"], rate(3.0));
@@ -1686,7 +1702,7 @@ mod tests {
         let bundled = RateCard::load_bundled().unwrap();
         let merged = merge_older_override(saved.clone(), bundled.clone());
         merged.validate().unwrap();
-        assert_eq!(merged.version, 17);
+        assert_eq!(merged.version, 18);
         assert_eq!(merged.models["claude-sonnet-5-5"].cached_input, 0.1);
         assert_eq!(merged.models["gpt-6.2-sol"].output, 250.0);
         assert_eq!(merged.models["claude-fable-5-2"].output, 40.0);
@@ -1724,7 +1740,7 @@ mod tests {
         let bundled = RateCard::load_bundled().unwrap();
         let merged = merge_older_override(saved, bundled);
         merged.validate().unwrap();
-        assert_eq!(merged.version, 17);
+        assert_eq!(merged.version, 18);
         assert_eq!(
             merged.models["claude-sonnet-5-5"].cache_creation_1h_rate(),
             4.0
@@ -2442,13 +2458,13 @@ mod tests {
     #[test]
     fn v16_upgrade_adds_antigravity_and_gemini_4_without_losing_custom_rates() {
         let bundled = RateCard::load_bundled().unwrap();
-        assert_eq!(bundled.version, 17);
+        assert_eq!(bundled.version, 18);
         let mut saved: RateCard =
             serde_json::from_str(include_str!("../rate-history/v16.json")).unwrap();
         saved.models.insert("custom-local".into(), rate(99.0));
         let merged = merge_older_override(saved, bundled);
         merged.validate().unwrap();
-        assert_eq!(merged.version, 17);
+        assert_eq!(merged.version, 18);
         assert_eq!(
             merged.currencies.get("antigravity").map(String::as_str),
             Some("USD")
@@ -2477,6 +2493,42 @@ mod tests {
     }
 
     #[test]
+    fn v17_upgrade_adds_v18_models_and_updates_untouched_fallbacks() {
+        let bundled = RateCard::load_bundled().unwrap();
+        assert_eq!(bundled.version, 18);
+        let mut saved: RateCard =
+            serde_json::from_str(include_str!("../rate-history/v17.json")).unwrap();
+        saved.models.insert("custom-local".into(), rate(99.0));
+        saved
+            .fallback_models
+            .insert("gemini_cli".into(), "gemini-3.5-flash".into());
+        let merged = merge_older_override(saved, bundled);
+        merged.validate().unwrap();
+        assert_eq!(merged.version, 18);
+        assert!(merged.models.contains_key("gemini-4-carbon"));
+        assert!(merged.models.contains_key("gpt-6.3-astra"));
+        assert!(merged.api_models.contains_key("gpt-6.3-astra"));
+        assert!(merged.models.contains_key("gpt-6.2-sol-work"));
+        assert_eq!(merged.fallback_model, "gpt-6.2-sol");
+        assert_eq!(
+            merged.fallback_models.get("codex").map(String::as_str),
+            Some("gpt-6.2-sol")
+        );
+        assert_eq!(
+            merged
+                .fallback_models
+                .get("claude_code")
+                .map(String::as_str),
+            Some("claude-sonnet-5-5")
+        );
+        assert_eq!(
+            merged.fallback_models.get("gemini_cli").map(String::as_str),
+            Some("gemini-3.5-flash")
+        );
+        assert_eq!(merged.models["custom-local"], rate(99.0));
+    }
+
+    #[test]
     fn version_ten_override_gains_new_releases_without_losing_custom_prices() {
         let bundled = RateCard::load_bundled().unwrap();
         let mut disk = bundled.clone();
@@ -2489,7 +2541,7 @@ mod tests {
         disk.model_aliases.remove("claude-opus-4-5");
         disk.models.get_mut("gpt-5.5").unwrap().input = 123.0;
         let merged = merge_older_override(disk, bundled);
-        assert_eq!(merged.version, 17);
+        assert_eq!(merged.version, 18);
         assert_eq!(merged.models["gpt-6-astra"].input, 250.0);
         assert_eq!(merged.api_models["gpt-6-astra"].input, 10.0);
         assert_eq!(merged.models["claude-fable-5-1"].cached_input, 0.25);

@@ -2,6 +2,8 @@
   import { get } from 'svelte/store';
   import { config } from '../lib/stores/config';
   import { getProviderServiceStatus, setProviderStatusEnabled } from '../lib/ipc';
+  import { formatShortDateTime, safeHttpsUrl } from '../lib/format';
+  import { openUrl } from '@tauri-apps/plugin-opener';
   import type { ProviderServiceStatusSnapshot, ProviderStatusIndicator } from '../lib/types';
 
   let { active = true }: { active?: boolean } = $props();
@@ -14,8 +16,16 @@
     operational: 'Operational', minor: 'Minor incident', major: 'Major incident',
     critical: 'Critical incident', maintenance: 'Maintenance',
   };
+  const sourceLabels: Record<string, string> = { codex: 'OpenAI Status ↗', claude_code: 'Anthropic Status ↗', gemini_cli: 'Google Cloud Status ↗', antigravity: 'Google Cloud Status ↗' };
+  const pillClass: Record<ProviderStatusIndicator, string> = {
+    operational: 'pill-ok',
+    minor: 'pill-warn',
+    maintenance: 'pill-warn',
+    major: 'pill-err',
+    critical: 'pill-err',
+  };
   function time(value: string | null): string {
-    return value && Number.isFinite(Date.parse(value)) ? new Date(value).toLocaleString() : 'Not observed';
+    return value && Number.isFinite(Date.parse(value)) ? formatShortDateTime(value) : 'Not observed';
   }
   async function refresh(request: number): Promise<void> {
     const currentPoll = ++poll;
@@ -53,7 +63,7 @@
   }
 </script>
 
-<section id="provider-status-settings" aria-labelledby="provider-status-heading">
+<section id="provider-status-settings" class="max-w-3xl" aria-labelledby="provider-status-heading">
   <h2 id="provider-status-heading" class="text-sm font-semibold uppercase tracking-wider text-ink-muted mb-2">Provider service status</h2>
   <div class="status-panel">
     <label><input type="checkbox" checked={$config.provider_status_enabled === true} onchange={toggle} disabled={saving} /> Check public provider service status</label>
@@ -64,14 +74,24 @@
     {:else if snapshot}
       {#each snapshot.providers as provider (provider.provider)}
         <article>
-          <strong>{names[provider.provider] ?? 'Provider'}</strong>
-          {#if provider.current_indicator && provider.state === 'current'}
-            <span>{labels[provider.current_indicator]}</span>
-          {:else}
-            <span>{provider.state === 'pending' ? 'Checking public source…' : provider.state === 'unsupported' ? 'Unavailable · no supported public source' : provider.state === 'disabled' ? 'Checks disabled' : provider.state === 'stale' ? 'Unavailable · last check is stale' : 'Unavailable · public source could not be checked'}</span>
+          <div class="row-head">
+            <strong>{names[provider.provider] ?? 'Provider'}</strong>
+            {#if provider.current_indicator && provider.state === 'current'}
+              <span class="pill {pillClass[provider.current_indicator]}">{labels[provider.current_indicator]}</span>
+            {:else}
+              <span class="pill pill-muted">{provider.state === 'pending' ? 'Checking…' : provider.state === 'unsupported' ? 'Unavailable' : provider.state === 'disabled' ? 'Disabled' : provider.state === 'stale' ? 'Stale' : 'Unavailable'}</span>
+            {/if}
+          </div>
+          {#if !(provider.current_indicator && provider.state === 'current')}
+            {#if provider.state === 'unsupported'}<p>No supported public status feed.</p>
+            {:else if provider.state === 'stale'}<p>Last check is stale.</p>
+            {:else if provider.state !== 'pending' && provider.state !== 'disabled'}<p>Public source could not be checked.</p>{/if}
             {#if provider.last_known_indicator}<p>Last known: {labels[provider.last_known_indicator]} · {time(provider.checked_at)}. This is not a current reading.</p>{/if}
           {/if}
-          {#if provider.source_url}<p class="source">Source: {provider.source_url}</p>{/if}
+          {#if provider.source_url && safeHttpsUrl(provider.source_url)}
+            {@const safeStatusUrl = safeHttpsUrl(provider.source_url)!}
+            <p class="source"><a href={safeStatusUrl} target="_blank" rel="noopener noreferrer" onclick={(event) => { event.preventDefault(); void openUrl(safeStatusUrl).catch(() => {}); }} title={safeStatusUrl}>{sourceLabels[provider.provider] ?? 'Provider status page ↗'}</a></p>
+          {/if}
           {#if provider.state !== 'unsupported'}
             <p>Last successful check: {time(provider.checked_at)} · Source updated: {time(provider.source_updated_at)}</p>
             <p>Last attempt: {time(provider.last_attempt_at)} · Next check no earlier than: {time(provider.next_attempt_at)}</p>
@@ -89,6 +109,14 @@
   label { display: flex; gap: .5rem; align-items: center; }
   p { color: var(--muted); overflow-wrap: anywhere; }
   article { display: flex; flex-direction: column; gap: .375rem; padding: .75rem 0; border-top: 1px solid var(--border); }
-  .source { font-family: monospace; font-size: .6875rem; }
+  .source { font-size: .7rem; }
+  .source a { color: var(--accent-action, var(--accent-cost)); text-decoration: underline; }
+  .row-head { display: flex; align-items: center; gap: .5rem; flex-wrap: wrap; }
+  .pill { font-size: .65rem; font-weight: 600; padding: 1px 7px; border-radius: 999px; border: 1px solid var(--border); }
+  .pill-ok { color: var(--positive); background: var(--positive-chip-bg); border-color: var(--positive-chip-border); }
+  .pill-warn { color: #d97706; background: rgba(217, 119, 6, 0.12); border-color: rgba(217, 119, 6, 0.3); }
+  :global(:root[data-theme='light']) .pill-warn { color: #9a4d00; }
+  .pill-err { color: var(--negative); background: rgba(200, 55, 55, 0.12); border-color: rgba(200, 55, 55, 0.3); }
+  .pill-muted { color: var(--muted); background: var(--bg); }
   input:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
 </style>

@@ -24,15 +24,15 @@ it('stays offline by default and only reads public status after the explicit set
   await userEvent.click(screen.getByRole('checkbox'));
   expect(mocks.setProviderStatusEnabled).toHaveBeenCalledWith(true);
   await screen.findByText('Major incident');
-  expect(screen.getByText(/no supported public source/)).toBeInTheDocument();
-  expect(screen.getByText('Source: https://status.openai.com/api/v2/status.json')).toBeInTheDocument();
+  expect(screen.getByText(/No supported public status feed/)).toBeInTheDocument();
+  expect(screen.getByRole('link', { name: 'OpenAI Status ↗' })).toHaveAttribute('href', 'https://status.openai.com/api/v2/status.json');
   expect(screen.getByText(/Last successful check:/)).toBeInTheDocument();
 });
 it('labels stale and failed last-known status without presenting it as current or a zero', async () => {
   config.set({ ...initial, provider_status_enabled: true });
   mocks.getProviderServiceStatus.mockResolvedValue({ ...result, providers: [{ ...result.providers[0], state: 'unavailable', current_indicator: null, last_known_indicator: 'operational', failure: 'rate_limited' }] });
   render(ProviderStatus);
-  await screen.findByText('Unavailable · public source could not be checked');
+  await screen.findByText('Public source could not be checked.');
   expect(screen.getByText(/Last known: Operational.*not a current reading/)).toBeInTheDocument();
   expect(screen.queryByText('Operational', { exact: true })).not.toBeInTheDocument();
   expect(screen.getByText('Rate limited; waiting before retry.')).toBeInTheDocument();

@@ -300,7 +300,7 @@
   }
 </script>
 
-<details class="mt-2" data-testid="quota-budgets-panel">
+<details class="mt-2 bg-card border border-edge rounded-lg px-3 py-2" data-testid="quota-budgets-panel">
   <summary class="text-[11px] font-semibold text-ink-muted cursor-pointer select-none">Soft budgets &amp; alerts</summary>
   <div class="mt-1.5 flex flex-col gap-1.5">
     {#if loadError}<p role="alert" class="text-[11px] text-neg">{loadError}</p>{/if}

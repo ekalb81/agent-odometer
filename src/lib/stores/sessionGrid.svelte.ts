@@ -51,6 +51,23 @@ export const DEFAULT_COLUMN_IDS: readonly SessionGridColumnId[] = [
   'started',
 ];
 
+const SPLIT_HIDE_ORDER: readonly SessionGridColumnId[] = ['started', 'repository', 'agent', 'parent', 'duration'];
+
+/** Drop lower-priority columns in desktop split view so trailing cells do not clip mid-character. */
+export function splitModeColumns(columns: readonly SessionGridColumn[]): SessionGridColumn[] {
+  if (columns.length <= 4) return [...columns];
+  const hidden = new Set<SessionGridColumnId>();
+  let remaining = columns.length;
+  for (const id of SPLIT_HIDE_ORDER) {
+    if (remaining <= 4) break;
+    if (columns.some((col) => col.id === id)) {
+      hidden.add(id);
+      remaining -= 1;
+    }
+  }
+  return columns.filter((col) => !hidden.has(col.id));
+}
+
 interface StoredPreferences {
   columns?: unknown;
   groupByRepository?: unknown;

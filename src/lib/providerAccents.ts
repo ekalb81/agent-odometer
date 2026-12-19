@@ -10,7 +10,7 @@ export interface ProviderAccent {
   /** CSS class that scopes the `--accent*` custom properties (app.css); null
    * when the id has no dedicated accent — callers fall back to whatever
    * accent class already wraps the page. */
-  accentClass: 'accent-codex' | 'accent-claude' | null;
+  accentClass: 'accent-codex' | 'accent-claude' | 'accent-gemini' | 'accent-antigravity' | null;
 }
 
 const NEUTRAL_ACCENT: ProviderAccent = { tabFill: 'bg-ink text-app!', accentClass: null };
@@ -18,6 +18,8 @@ const NEUTRAL_ACCENT: ProviderAccent = { tabFill: 'bg-ink text-app!', accentClas
 const PROVIDER_ACCENTS: Record<string, ProviderAccent> = {
   codex: { tabFill: 'bg-[#2b58c9]', accentClass: 'accent-codex' },
   claude_code: { tabFill: 'bg-[#e8935a]', accentClass: 'accent-claude' },
+  gemini_cli: { tabFill: 'bg-[#0f8b74]', accentClass: 'accent-gemini' },
+  antigravity: { tabFill: 'bg-[#635bff]', accentClass: 'accent-antigravity' },
 };
 
 export function providerAccent(id: string): ProviderAccent {

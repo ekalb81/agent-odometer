@@ -2899,7 +2899,7 @@ pub async fn recover_history(
     confirmation: String,
 ) -> Result<crate::history_store::RecoveryReceipt, String> {
     require_main_window(&window)?;
-    if confirmation != "REBUILD READABLE HISTORY" {
+    if confirmation != "REBUILD" {
         return Err("confirm the reviewed recovery before rebuilding".into());
     }
     let state = state.inner().clone();

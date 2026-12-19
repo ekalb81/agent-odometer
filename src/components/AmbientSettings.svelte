@@ -62,8 +62,10 @@
         {/each}
         <label><input type="checkbox" bind:checked={quiet} /> Quiet hours in this computer's local time</label>
         {#if quiet}
-          <label>Start hour <input type="number" min="0" max="23" bind:value={start} /></label>
-          <label>End hour <input type="number" min="0" max="23" bind:value={end} /></label>
+          <div class="quiet-row">
+            <label>Start hour (0–23) <input type="number" min="0" max="23" bind:value={start} /></label>
+            <label>End hour (0–23) <input type="number" min="0" max="23" bind:value={end} /></label>
+          </div>
           <p>Start is included; end is excluded. A later start wraps through midnight. Equal hours disable the quiet interval.</p>
         {/if}
         <p>Disabled, quiet, expired, and startup observations are consumed without delayed replay. Provider alerts use cached public observations; this setting starts no background polling.</p>
@@ -83,5 +85,7 @@
 </section>
 <style>
   .panel { display: flex; flex-direction: column; gap: .75rem; padding: .875rem; border: 1px solid var(--border); border-radius: 8px; font-size: .75rem; }
-  p { color: var(--muted); } label { display: block; margin: .5rem 0; } input[type=number] { width: 4rem; border: 1px solid var(--border); } button { margin-right: .5rem; padding: .25rem .5rem; border: 1px solid var(--border); border-radius: 4px; } h3 { font-weight: 600; }
+  .quiet-row { display: flex; flex-wrap: wrap; gap: 1rem; align-items: center; margin: .25rem 0; }
+  .quiet-row label { display: flex; align-items: center; gap: .5rem; margin: 0; }
+  p { color: var(--muted); } label { display: block; margin: .5rem 0; } input[type=number] { width: 4.5rem; padding: .2rem .4rem; border: 1px solid var(--border); border-radius: 4px; background: var(--bg); color: var(--text); text-align: right; font-variant-numeric: tabular-nums; } button { margin-right: .5rem; padding: .25rem .5rem; border: 1px solid var(--border); border-radius: 4px; } h3 { font-weight: 600; }
 </style>

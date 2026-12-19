@@ -7,6 +7,7 @@
   import { rates } from '../lib/stores/rates';
   import { projectStore } from '../lib/stores/projects.svelte';
   import { findingRuleTitle } from '../lib/optimization';
+  import { sessionName } from '../lib/sessionProjection';
   import type { ControlledActionPreview, WorkflowFinding, WorkflowMetric, WorkflowReport } from '../lib/types';
 
   interface Props {
@@ -28,8 +29,12 @@
   let hypotheticalReduction = $state('10');
   let actionPreview = $state<{ findingId: string; value: ControlledActionPreview } | null>(null);
   let actionError = $state<{ findingId: string; message: string } | null>(null);
-  const afterCalls = $derived(report?.after.drilldowns.filter((row) => row.dimension === 'project')
-    .reduce((sum, row) => sum + row.tool_calls, 0) ?? 0);
+  const afterCalls = $derived.by(() => {
+    const fromDrilldown = report?.after.drilldowns.filter((row) => row.dimension === 'project')
+      .reduce((sum, row) => sum + row.tool_calls, 0) ?? 0;
+    if (fromDrilldown > 0) return fromDrilldown;
+    return report?.after.ledger_metrics.metrics.find((m) => m.id === 'tool_failure_rate')?.denominator ?? 0;
+  });
   const selectionKey = $derived(JSON.stringify(sessionIds));
   const labels: Record<string, string> = {
     tool_failure_rate: 'Tool failure rate', mutation_rework_rate: 'Mutation rework rate',
@@ -47,7 +52,11 @@
       : `${metric.value.toLocaleString(undefined, { maximumFractionDigits: 1 })}${metric.id === 'median_time_to_first_edit' ? ' ms' : ''}`;
   }
   function utcDate(timestamp: string): string {
-    return new Date(timestamp).toLocaleDateString(undefined, { timeZone: 'UTC' });
+    return new Date(timestamp).toLocaleDateString(undefined, { month: 'short', day: 'numeric', timeZone: 'UTC' });
+  }
+  function utcStamp(timestamp: string): string {
+    const d = new Date(timestamp);
+    return Number.isFinite(d.getTime()) ? `${d.toLocaleDateString(undefined, { month: 'short', day: 'numeric', timeZone: 'UTC' })} ${String(d.getUTCHours()).padStart(2, '0')}:${String(d.getUTCMinutes()).padStart(2, '0')}` : '—';
   }
   async function load(ids: string[], days: number, token: number, record = false): Promise<void> {
     const mutation = sessionsStore.mutationLog.generation;
@@ -157,7 +166,7 @@
       <div class="rounded-sm border border-edge bg-panel p-2 text-ink-muted">
         <p>History coverage: {report.coverage_complete ? 'complete' : 'incomplete'} · {report.selected_sessions} selected sessions</p>
         <p>Current normalized evidence: {report.after.analyzed_sessions} analyzed · {report.after.unavailable_sessions} unavailable</p>
-        <p>Before {utcDate(report.before.from)}–{utcDate(report.before.to)} · after {utcDate(report.after.from)}–{utcDate(report.after.to)} · UTC</p>
+        <p>Before: {utcStamp(report.before.from)} – {utcStamp(report.before.to)} UTC · After: {utcStamp(report.after.from)} – {utcStamp(report.after.to)} UTC</p>
       </div>
       <div class="overflow-x-auto">
         <p class="mb-1 text-ink-muted sm:hidden">Scroll sideways for the evidence column.</p>
@@ -203,12 +212,16 @@
         {/each}</ul>
       </details>
       <div class="rounded-sm border border-edge p-2 text-ink-muted">
-        <label for="workflow-hypothetical">Illustrative call reduction assumption</label>
-        <select id="workflow-hypothetical" bind:value={hypotheticalReduction} class="ml-2 rounded-sm border border-edge bg-panel px-2 py-1 text-ink">
-          <option value="10">10%</option><option value="25">25%</option>
-        </select>
-        <p class="mt-1">{afterCalls} observed calls × {hypotheticalReduction}% = {Math.floor(afterCalls * Number(hypotheticalReduction) / 100)} hypothetical calls avoided over this period.</p>
-        <p class="text-ink-muted">This is a scenario, not measured or causal savings. Token, cost, quality and delivery effects are unknown.</p>
+        {#if afterCalls > 0}
+          <label for="workflow-hypothetical">Illustrative call reduction assumption</label>
+          <select id="workflow-hypothetical" bind:value={hypotheticalReduction} class="ml-2 rounded-sm border border-edge bg-panel px-2 py-1 text-ink">
+            <option value="10">10%</option><option value="25">25%</option>
+          </select>
+          <p class="mt-1">{afterCalls.toLocaleString()} observed calls × {hypotheticalReduction}% = {Math.floor(afterCalls * Number(hypotheticalReduction) / 100).toLocaleString()} hypothetical calls avoided over this period.</p>
+          <p class="text-ink-muted">This is a scenario, not measured or causal savings. Token, cost, quality and delivery effects are unknown.</p>
+        {:else}
+          <p>No observed tool calls in this period to model a hypothetical call reduction.</p>
+        {/if}
       </div>
       {#if report.findings.length === 0}
         <p class="text-ink-muted">No findings in these periods. This is not a quality verdict.</p>
@@ -238,7 +251,8 @@
               <p class="text-ink-muted">{finding.comparison.limitations.map((reason) => reason.replaceAll('_', ' ')).join(' · ')}</p>
               <div class="mt-1 flex flex-wrap gap-2">
                 {#each finding.evidence as evidence, index (`${evidence.session_id}:${evidence.turn_id}:${index}`)}
-                  <button type="button" onclick={() => onReview(evidence.session_id)} class="rounded-sm border border-edge px-2 py-1 text-ink">Review session evidence {index + 1}</button>
+                  {@const matched = sessionsStore.map.get(evidence.session_id)}
+                  <button type="button" onclick={() => onReview(evidence.session_id)} class="rounded-sm border border-edge px-2 py-1 text-ink hover:bg-panel max-w-xs truncate" title={matched ? sessionName(matched) : evidence.session_id}>Review evidence {index + 1}{matched ? `: ${sessionName(matched)}` : ''}</button>
                 {/each}
               </div>
               {#if finding.evidence_truncated}<p class="text-ink-muted">First 20 evidence anchors shown.</p>{/if}

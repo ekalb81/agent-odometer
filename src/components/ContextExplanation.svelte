@@ -83,10 +83,10 @@
           {#if record.issue}<p>Source gap: {record.issue.replaceAll('_', ' ')}.</p>{/if}
           {#if record.context_evidence}
             {@const evidence = record.context_evidence}
-            {#if evidence.compaction}<h3>Recorded compaction boundary</h3><p>Recorded pre-compaction tokens: {evidence.pre_compaction_tokens ?? 'unavailable'}. Post-compaction context size: unavailable. Adjacent usage records are observations, not proof of a compaction reduction.</p>{/if}
-            {#if evidence.contributors.length}<p>Recorded contributors: {evidence.contributors.join(', ')}. Token attribution unavailable.</p>{/if}
+            {#if evidence.compaction}<h3>Recorded compaction boundary</h3><p>Recorded pre-compaction tokens: {evidence.pre_compaction_tokens?.toLocaleString() ?? 'unavailable'}. Post-compaction context size: unavailable. Adjacent usage records are observations, not proof of a compaction reduction.</p>{/if}
+            {#if evidence.contributors.length}<p>Recorded contributors: {evidence.contributors.map((c) => c.replaceAll('_', ' ')).join(', ')}. Token attribution unavailable.</p>{/if}
             {#if evidence.input_tokens !== null || evidence.output_tokens !== null || evidence.context_window !== null}
-              <p>Recorded per-call input: {evidence.input_tokens ?? 'unavailable'} · output: {evidence.output_tokens ?? 'unavailable'} · context window: {evidence.context_window ?? 'unavailable'}.</p>
+              <p>Recorded per-call input: {evidence.input_tokens?.toLocaleString() ?? 'unavailable'} · output: {evidence.output_tokens?.toLocaleString() ?? 'unavailable'} · context window: {evidence.context_window?.toLocaleString() ?? 'unavailable'}.</p>
             {/if}
             {#if evidence.unsupported}<p>Context interpretation unavailable for this record type.</p>{/if}
           {:else}<p>Context evidence unavailable for this record.</p>{/if}
@@ -98,11 +98,15 @@
 </dialog>
 
 <style>
-  dialog { width: min(900px, calc(100vw - 32px)); max-height: calc(100vh - 32px); overflow: auto; background: var(--panel); color: var(--text); border: 1px solid var(--border); border-radius: 8px; padding: 20px; }
+  dialog { width: min(900px, calc(100vw - 32px)); max-height: calc(100vh - 32px); margin: auto; overflow: auto; background: var(--panel); color: var(--text); border: 1px solid var(--border); border-radius: 10px; padding: 20px; }
   dialog::backdrop { background: #0009; }
-  header, nav { display: flex; gap: 16px; justify-content: space-between; flex-wrap: wrap; }
-  h2 { font-size: 18px; } h3 { font-size: 15px; }
-  p { margin: 12px 0; font-size: 13px; } button { color: var(--accent); border: 1px solid var(--border); background: var(--card); border-radius: 4px; padding: 4px 8px; font-size: 13px; } button:disabled { opacity: .45; }
+  header, nav { display: flex; gap: 12px; align-items: center; justify-content: space-between; flex-wrap: wrap; }
+  header { padding-bottom: 12px; border-bottom: 1px solid var(--border); }
+  h2 { font-size: 18px; font-weight: 600; } h3 { font-size: 14px; font-weight: 600; }
+  p { margin: 10px 0; font-size: 12.5px; color: var(--text-2); }
+  button { color: var(--accent-action, var(--accent-cost)); border: 1px solid var(--border); background: var(--card); border-radius: 5px; padding: 5px 10px; font-size: 12px; font-weight: 500; }
+  button:hover:enabled { background: var(--row-hover); }
+  button:disabled { color: var(--faint); background: var(--bg); opacity: .75; cursor: not-allowed; }
   button:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
   .cache-miss-section { border-top: 1px solid var(--border); padding: 12px 0; }
   .cache-miss-section ul { display: grid; gap: 8px; margin-top: 8px; }

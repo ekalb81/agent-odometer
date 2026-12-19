@@ -4,6 +4,7 @@
   import type { ToolDimensionKind, ToolImpactCohort, ToolImpactResult, ToolImpactTarget } from '../lib/types';
   import { topDimensionValues, type DimensionTotals } from '../lib/toolDimensions';
   import { dimensionExportRows } from '../lib/sessionProjection';
+  import { formatBytes } from '../lib/format';
 
   interface Props {
     active?: boolean;
@@ -362,33 +363,33 @@
         <p class="text-[11px] font-semibold text-ink">{panel.label}</p>
         {#if !panel.available}
           <p class="text-[11px] text-ink-faint italic">
-            Unavailable — no provider in this view is corroborated to supply this dimension.
+            Unavailable — no provider in this view records this dimension.
           </p>
         {:else if panel.rows.length === 0}
           <p class="text-[11px] text-ink-faint">No {panel.label.toLowerCase()} data in this view.</p>
         {:else}
           <div class="overflow-x-auto">
-            <table class="w-full text-[11px] font-mono">
+            <table class="w-full table-fixed text-[11px] font-mono">
               <thead class="text-ink-muted">
                 <tr>
                   <th class="text-left py-0.5">Value</th>
-                  <th class="text-right">{panel.unit === 'tokens' ? 'Tokens' : 'Calls'}</th>
+                  <th class="text-right w-24">{panel.unit === 'tokens' ? 'Tokens' : 'Calls'}</th>
                   {#if panel.unit === 'calls'}
-                    <th class="text-right">Failures</th>
-                    <th class="text-right">Output bytes</th>
+                    <th class="text-right w-20">Failures</th>
+                    <th class="text-right w-24">Output size</th>
                   {/if}
                 </tr>
               </thead>
               <tbody>
                 {#each panel.rows as row (row.value)}
                   <tr class="border-t border-edgerow">
-                    <td class="py-1 text-ink">{dimensionValueLabel(panel.kind, row.value)}</td>
+                    <td class="py-1 pr-2 text-ink truncate" title={dimensionValueLabel(panel.kind, row.value)}>{dimensionValueLabel(panel.kind, row.value)}</td>
                     <td class="text-right font-semibold">
                       {compactNumber(panel.unit === 'tokens' ? row.metrics.tokens : row.metrics.calls)}
                     </td>
                     {#if panel.unit === 'calls'}
                       <td class="text-right">{compactNumber(row.metrics.failures)}</td>
-                      <td class="text-right">{compactNumber(row.metrics.output_bytes)}</td>
+                      <td class="text-right" title={`${row.metrics.output_bytes.toLocaleString()} bytes`}>{formatBytes(row.metrics.output_bytes)}</td>
                     {/if}
                   </tr>
                 {/each}

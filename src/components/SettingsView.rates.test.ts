@@ -41,7 +41,7 @@ afterEach(() => { cleanup(); rates.set(null); vi.unstubAllGlobals(); });
 it('preserves alias expiry and review metadata on save, removes edited-row evidence, and resets only after confirmation', async () => {
   render(SettingsView, { request: { section: 'pricing', revision: 1 } });
   expect(screen.getByText(/Retained custom or unverified entries/)).toHaveTextContent('floating_model_aliases/synthetic-latest');
-  expect(screen.getByText(/^card reference/)).toHaveTextContent('2026-09-10');
+  expect(screen.getByText(/^bundled reference/)).toHaveTextContent('Sep 10, 2026');
   const row = screen.getByRole('cell', { name: /^synthetic-model/ }).closest('tr')!;
   await fireEvent.input(row.querySelector('input')!, { target: { value: '7' } });
   await fireEvent.click(within(row.closest('section')!).getByRole('button', { name: /^Save$/ }));

@@ -6,7 +6,7 @@
   import { organizationStore } from '../lib/stores/organization.svelte';
   import { matchesOrganization } from '../lib/organization';
   import { sessionsStore, type TrackedSession } from '../lib/stores/sessions.svelte';
-  import { sessionGridStore, type SessionGridColumnId } from '../lib/stores/sessionGrid.svelte';
+  import { sessionGridStore, splitModeColumns, type SessionGridColumnId } from '../lib/stores/sessionGrid.svelte';
   import { sessionDetailPaneStore } from '../lib/stores/sessionDetailPane.svelte';
   import { projectStore } from '../lib/stores/projects.svelte';
   import { historyStore } from '../lib/stores/history.svelte';
@@ -769,6 +769,7 @@
       parentOf: displayParentStorageId,
       collapsed: collapsedParents,
       flat: flatMode,
+      childrenChronological: sortKey === 'started' || sortKey === null,
     }),
   );
 
@@ -1649,28 +1650,25 @@
       ? (showApiCost ? `API base estimate · ${windowLabel}` : `Purchased-credit estimate · ${windowLabel}`)
       : `Est. spend · ${windowLabel}`,
   );
-  const spendCardNote = $derived(
-    harness === 'all'
-      ? !allUsdAvailable
-        ? 'unavailable · configure USD rates'
-        : windowTotals.unpricedModels.length > 0
-          ? `estimate · ${windowTotals.unpricedModels.length} unpriced model${windowTotals.unpricedModels.length === 1 ? '' : 's'} excluded`
-          : windowTotals.fallbackModels.length > 0
-            ? `estimate · ${windowTotals.fallbackModels.length} fallback rate${windowTotals.fallbackModels.length === 1 ? '' : 's'} used`
-            : 'Combined provider API estimates · USD'
-      : harness === 'codex'
-      ? (windowTotals.unpricedModels.length > 0
-          ? `estimate · ${windowTotals.unpricedModels.length} unpriced model${windowTotals.unpricedModels.length === 1 ? '' : 's'} excluded`
-          : windowTotals.fallbackModels.length > 0
-            ? `estimate · ${windowTotals.fallbackModels.length} fallback rate${windowTotals.fallbackModels.length === 1 ? '' : 's'} used`
-            : windowStats.allUnlimited ? 'à la carte · all sessions unlimited'
-            : showApiCost ? 'current API base rate reference' : 'current purchased-credit reference')
-      : windowTotals.unpricedModels.length > 0
-        ? `estimate · ${windowTotals.unpricedModels.length} unpriced model${windowTotals.unpricedModels.length === 1 ? '' : 's'} excluded`
-        : windowTotals.fallbackModels.length > 0
-          ? `estimate · ${windowTotals.fallbackModels.length} fallback rate${windowTotals.fallbackModels.length === 1 ? '' : 's'} used`
-          : `${providersStore.displayName(harness)} API rates · USD`,
-  );
+  const spendCardNote = $derived((() => {
+    if (harness === 'all' && !allUsdAvailable) return 'unavailable · configure USD rates';
+    const parts = [
+      windowTotals.unpricedModels.length > 0
+        ? `${windowTotals.unpricedModels.length} unpriced model${windowTotals.unpricedModels.length === 1 ? '' : 's'} excluded`
+        : '',
+      windowTotals.fallbackModels.length > 0
+        ? `${windowTotals.fallbackModels.length} fallback rate${windowTotals.fallbackModels.length === 1 ? '' : 's'} used`
+        : '',
+    ].filter(Boolean);
+    if (parts.length > 0) return `estimate · ${parts.join(' · ')}`;
+    if (harness === 'all') return 'Combined provider API estimates · USD';
+    if (harness === 'codex') {
+      return windowStats.allUnlimited
+        ? 'à la carte · all sessions unlimited'
+        : showApiCost ? 'current API base rate reference' : 'current purchased-credit reference';
+    }
+    return `${providersStore.displayName(harness)} API rates · USD`;
+  })());
   const spendCardNoteTitle = $derived([
     windowTotals.fallbackModels.length > 0
       ? `Fallback rate used for: ${windowTotals.fallbackModels.join(', ')}`
@@ -2097,29 +2095,38 @@
   }
   const usageState = $derived(analyticsError ? 'Unavailable' : !analyticsAccountingReady ? 'Preparing complete usage' : !analyticsReady ? 'Refreshing prices' : analyticsRefreshing ? 'Previous verified usage · refreshing' : null);
 
-  const visibleColumns = $derived(sessionGridStore.columns);
+  let showOverviewInSplit = $state(false);
+  const initialScanning = $derived(!scanStore.status.complete && allSessions.length === 0);
+  const visibleColumns = $derived(isWide && detailShown ? splitModeColumns(sessionGridStore.columns) : sessionGridStore.columns);
   const gridCols = $derived(`grid-template-columns: ${visibleColumns.map((column) => column.width).join(' ')};`);
+  const costColumnHeader = $derived(harness === 'all' ? 'Est. USD' : moneyIsUsd ? 'Est. USD' : 'Est. credits');
 </script>
 
 {#snippet overviewCards()}
-  <div class="overview-grid grid gap-3.5 p-4">
+  <div class="overview-grid grid gap-3 px-4 py-2.5">
     <!-- Spend card -->
-    <div class="bg-card border border-edge rounded-xl px-5 pt-4 pb-3 min-w-0">
-      <div class="flex flex-wrap items-baseline gap-x-4 gap-y-2">
+    <div class="bg-card border border-edge rounded-xl px-4 pt-3 pb-2.5 min-w-0">
+      <div class="flex flex-wrap items-baseline gap-x-3 gap-y-1">
         <div>
           <div class="text-xs text-ink-muted font-medium">{spendCardLabel}</div>
-          <div class="text-[30px] font-bold tracking-[-0.03em] font-mono mt-0.5 {showApiCost ? 'text-accent-cost' : 'text-ink'}">
-            {usageState && !analyticsReady ? usageState : (harness === 'all' && !allUsdAvailable) || costIsUnmeasured(windowTotals.unpricedModels, windowTotals.cost) ? 'Unavailable' : fmtMoney(windowTotals.cost)}
+          <div class="text-[28px] font-bold tracking-[-0.03em] font-mono mt-0.5 {showApiCost ? 'text-accent-cost' : 'text-ink'}">
+            {#if initialScanning}
+              <span class="inline-block h-7 w-28 rounded-sm bg-track animate-pulse align-middle" aria-label="Scanning sessions"></span>
+            {:else}
+              {usageState && !analyticsReady ? usageState : (harness === 'all' && !allUsdAvailable) || costIsUnmeasured(windowTotals.unpricedModels, windowTotals.cost) ? 'Unavailable' : fmtMoney(windowTotals.cost)}
+            {/if}
           </div>
         </div>
-        {#if costDelta !== null}
+        {#if costDelta !== null && !initialScanning}
           <span class="text-[11px] font-semibold bg-accent-chipbg text-accent-chipfg rounded-full px-[9px] py-[2px] whitespace-nowrap">
             {costDelta >= 0 ? '▲' : '▼'} {Math.abs(costDelta)}% vs previous {windowLabel === 'Last 7 days' ? 'week' : 'period'}
           </span>
         {/if}
-        <span class="ml-auto text-[13px] text-ink-muted cursor-help" title={spendCardNoteTitle}>{spendCardNote}</span>
+        <span class="ml-auto text-xs text-ink-muted cursor-help" title={spendCardNoteTitle}>{initialScanning ? 'Scanning sessions…' : spendCardNote}</span>
+        {#if haikuPricingNote}
+          <span class="text-xs text-ink-faint cursor-help" title={haikuPricingNote} aria-label={haikuPricingNote}>ⓘ Haiku 5.5 tier note</span>
+        {/if}
       </div>
-      {#if haikuPricingNote}<p class="mt-2 text-[13px] text-ink-muted">{haikuPricingNote}</p>{/if}
       <div class="mt-3 flex justify-between text-ink-muted"><span>{chartUnit} per bucket</span><span>Max {analyticsReady ? fmtMoney(chartMax) : 'refreshing'}</span></div>
       <svg width="100%" height="72" viewBox="0 0 700 72" preserveAspectRatio="none" class="mt-2 block" aria-hidden="true"
         onpointermove={(event) => { const rect = event.currentTarget.getBoundingClientRect(); chartHover = Math.max(0, Math.min(spendSeries.length - 1, Math.round((event.clientX - rect.left) / rect.width * (spendSeries.length - 1)))); }} onpointerleave={() => chartHover = null}>
@@ -2136,7 +2143,15 @@
           </line>
         {/each}
       </svg>
-      <div class="text-ink-muted">0 {moneyIsUsd ? 'USD' : 'credits'}</div>
+      <div class="flex items-center justify-between text-ink-muted text-[11px]">
+        <span>0 {moneyIsUsd ? 'USD' : 'credits'}</span>
+        {#if chartConfigMarkers.length > 0}
+          <span class="inline-flex items-center gap-1 text-[10px] text-amber-500" title="Dashed vertical lines mark recorded configuration or instruction file changes">
+            <span class="inline-block w-0 h-2.5 border-l border-dashed border-amber-500" aria-hidden="true"></span>
+            Config change
+          </span>
+        {/if}
+      </div>
       <div class="flex justify-between text-xs text-ink-muted mt-[5px] font-mono">
         {#each chartLabels as label}
           <span>{label}</span>
@@ -2160,7 +2175,13 @@
       <div class="text-xs text-ink-muted font-medium mb-3">
         {harness === 'codex' ? 'Cost by model' : harness === 'all' ? 'USD spend by model' : 'Spend by model'} · {windowLabel}
       </div>
-      {#if !Number.isFinite(windowTotals.cost)}
+      {#if initialScanning}
+        <div class="flex flex-col gap-2.5" aria-label="Scanning sessions">
+          <div class="h-3 w-3/4 rounded-sm bg-track animate-pulse"></div>
+          <div class="h-3 w-1/2 rounded-sm bg-track animate-pulse"></div>
+          <div class="h-3 w-2/3 rounded-sm bg-track animate-pulse"></div>
+        </div>
+      {:else if !Number.isFinite(windowTotals.cost)}
         <div class="text-[11px] text-ink-faint">Pricing unavailable</div>
       {:else if harness === 'all' && !allUsdAvailable}
         <div class="text-[11px] text-ink-faint">Combined USD unavailable · configure USD rates for every provider</div>
@@ -2202,26 +2223,40 @@
         <div class="text-xs text-ink-muted font-medium">Sessions · {windowLabel}</div>
         <p class="text-ink-muted mt-1">Included in usage summary</p>
         <div class="text-xl font-bold font-mono mt-0.5 text-ink">
-          {analyticsAccountingReady ? windowStats.sessionCount : 'unavailable'}
-          <span class="block text-[13px] text-ink-muted font-sans font-normal">Available before filters: {allSessions.length}</span>
+          {#if initialScanning}
+            <span class="inline-block h-6 w-12 rounded-sm bg-track animate-pulse align-middle"></span>
+          {:else}
+            {analyticsAccountingReady ? windowStats.sessionCount : 'unavailable'}
+          {/if}
+          <span class="block text-xs text-ink-muted font-sans font-normal">{initialScanning ? (scanStore.status.total > 0 ? `Scanning ${scanStore.status.done} / ${scanStore.status.total} files…` : 'Scanning sessions…') : `Available before filters: ${allSessions.length}`}</span>
         </div>
       </div>
       <details class="text-ink-muted"><summary class="cursor-pointer">What counts as included?</summary><p class="mt-1">Sessions with non-zero verified usage in this window and an available pricing record. Zero-token and unavailable records are excluded. Subagents count as separate sessions when included by your filters. Available before filters is the provider inventory.</p></details>
       <div>
         <div class="text-xs text-ink-muted font-medium">Tokens · {windowLabel}</div>
         <div class="text-xl font-bold font-mono mt-0.5 text-ink">
-          {formatCompactTokens(windowTotals.tokens)}
-          {#if tokensDelta !== null}
-            <span class="text-[11px] font-medium {tokensDelta >= 0 ? 'text-pos' : 'text-ink-faint'}">
-              {tokensDelta >= 0 ? '▲' : '▼'} {Math.abs(tokensDelta)}%
-            </span>
+          {#if initialScanning}
+            <span class="inline-block h-6 w-20 rounded-sm bg-track animate-pulse align-middle"></span>
+          {:else}
+            {formatCompactTokens(windowTotals.tokens)}
+            {#if tokensDelta !== null}
+              <span class="text-[11px] font-medium {tokensDelta >= 0 ? 'text-pos' : 'text-ink-faint'}">
+                {tokensDelta >= 0 ? '▲' : '▼'} {Math.abs(tokensDelta)}%
+              </span>
+            {/if}
           {/if}
         </div>
       </div>
       {#if harness === 'codex' || harness === 'all'}
         <div>
           <div class="text-xs text-ink-muted font-medium">Purchased-credit estimate · {windowLabel}</div>
-          <div class="text-xl font-bold font-mono mt-0.5 text-ink">{purchasedCreditSummary.value}</div>
+          <div class="text-xl font-bold font-mono mt-0.5 text-ink">
+            {#if initialScanning}
+              <span class="inline-block h-6 w-20 rounded-sm bg-track animate-pulse align-middle"></span>
+            {:else}
+              {purchasedCreditSummary.value}{#if purchasedCreditSummary.value !== 'Unavailable'}<span class="ml-1 text-xs font-sans font-normal text-ink-muted">credits</span>{/if}
+            {/if}
+          </div>
           {#if analyticsReady && purchasedCreditSummary.note}<p class="text-xs leading-relaxed text-ink-muted mt-1" title={purchasedCreditSummary.title}>{purchasedCreditSummary.note}</p>{/if}
           {#if windowStats.credits.unlimitedCount > 0}<p class="text-[11px] text-ink-faint">{windowStats.allUnlimited ? 'all sessions unlimited' : `${windowStats.credits.unlimitedCount} unlimited excluded`}</p>{/if}
         </div>
@@ -2278,12 +2313,15 @@
       <button type="button" class="workspace-tab" aria-pressed={!analyticsOpen} onclick={() => analyticsOpen = false}>Sessions</button>
       <button type="button" class="workspace-tab" aria-pressed={analyticsOpen} onclick={() => analyticsOpen = true}>Analytics</button>
     </nav>
-    <span class="text-ink-muted">{harness === 'all' ? 'All providers' : providersStore.displayName(harness)} · {windowLabel} · {filtered.length} matching sessions</span>
     {#if !analyticsOpen}
       <button type="button" class="workspace-tab" onclick={openContentSearch}>Search transcripts</button>
     {/if}
+    {#if detailShown && !analyticsOpen}
+      <button type="button" class="workspace-tab" aria-pressed={showOverviewInSplit} onclick={() => { showOverviewInSplit = !showOverviewInSplit; }}>{showOverviewInSplit ? 'Hide overview' : 'Show overview'}</button>
+    {/if}
     {#if returnToAnalytics && !analyticsOpen}<button type="button" class="text-accent-chipfg underline" onclick={() => analyticsOpen = true}>Back to analytics</button>{/if}
-    <details class="ml-auto relative projection-export">
+    <span class="ml-auto text-xs text-ink-muted">{harness === 'all' ? 'All providers' : providersStore.displayName(harness)} · {windowLabel} · {initialScanning ? 'Scanning…' : `${filtered.length} matching ${filtered.length === 1 ? 'session' : 'sessions'}`}</span>
+    <details class="relative projection-export">
       <summary class="cursor-pointer rounded-md border border-edge px-3 py-1">Export projection</summary>
       <div class="absolute right-0 z-30 mt-1 w-80 max-w-[90vw] rounded-lg border border-edge bg-card p-3">
       <div class="flex flex-wrap items-center gap-2 text-xs">
@@ -2503,7 +2541,7 @@
         {#if haikuPricingNote}<span class="w-full text-ink-muted">{haikuPricingNote}</span>{/if}
       </div>
     {/if}
-    <details hidden={detailShown} class="session-overview shrink-0 max-h-[50%] overflow-y-auto" bind:open={overviewOpen}>
+    <details hidden={detailShown && !showOverviewInSplit} class="session-overview shrink-0 max-h-[60vh] overflow-y-auto border-b border-edgerow" bind:open={overviewOpen}>
       <summary class="mx-4 my-2 cursor-pointer text-ink-muted">Overview · {windowLabel}</summary>
       {@render overviewCards()}
     </details>
@@ -2572,7 +2610,7 @@
           >
             {#each visibleColumns as column (column.id)}
               <span role="columnheader" aria-sort={ariaSortAttr(column.id)} class={column.align === 'right' ? 'text-right' : 'text-left'}>
-                <button class="uppercase tracking-[0.07em] hover:text-ink transition-colors" title={column.id === 'cost' && showApiCost ? 'Current API base rate reference; excludes request-specific long-context premiums' : undefined} onclick={() => toggleSort(column.id)}>{column.id === 'cost' ? (harness === 'all' ? 'Est. USD' : showApiCost ? 'Est. $' : 'Cost') : column.label}{caretFor(column.id)}</button>
+                <button class="uppercase tracking-[0.07em] hover:text-ink transition-colors" title={column.id === 'cost' && showApiCost ? 'Current API base rate reference; excludes request-specific long-context premiums' : undefined} onclick={() => toggleSort(column.id)}>{column.id === 'cost' ? costColumnHeader : column.label}{caretFor(column.id)}</button>
               </span>
             {/each}
           </div>
@@ -2665,7 +2703,7 @@
                     <span class="text-right font-mono text-xs text-ink">{Number.isFinite(rowTokens.total_tokens) ? fmt.format(rowTokens.total_tokens) : 'unavailable'}{#if combined !== undefined}<span class="block text-[10px] text-ink-faint font-normal cursor-help" title="Including visible descendants"><span class="sr-only">Including visible descendants: </span>Σ {Number.isFinite(combined.tokens) ? fmt.format(combined.tokens) : 'unavailable'}</span>{/if}</span>
                   {:else if column.id === 'cost'}
                     {@const unpricedOnly = costIsUnmeasured(display?.unpricedModels, costOf(session.storage_id))}
-                    <span class="text-right font-mono text-xs leading-[13px] text-accent-cost {selected ? 'font-semibold' : ''}">
+                    <span class="text-right font-mono text-xs leading-[13px] text-accent-cost {!allUsdAvailable || unpricedOnly || !Number.isFinite(costOf(session.storage_id)) ? 'text-ink-faint!' : ''} {selected ? 'font-semibold' : ''}">
                       {#if !allUsdAvailable || unpricedOnly}unavailable{:else}{fmtAmount(costOf(session.storage_id))}{/if}
                       {#if allUsdAvailable && display && (display.unpricedModels.length > 0 || display.missingModels.length > 0)}
                         <span class="block font-sans text-xs font-normal text-amber-500" title={`Excluded: ${display.unpricedModels.join(', ') || 'none'}; fallback rates: ${display.missingModels.join(', ') || 'none'}`}>
