@@ -651,6 +651,13 @@ export interface RetentionStatus {
   coverage_complete: boolean;
   recovered_at: string | null;
 }
+export interface PurgePreviewSession {
+  storage_id: string;
+  harness: string;
+  title: string;
+  last_event_at: string;
+  total_tokens: number;
+}
 export interface PurgePreview {
   cutoff_utc_day: string;
   policy_revision: number;
@@ -659,6 +666,7 @@ export interface PurgePreview {
   snapshot_bytes: number;
   tokens: TokenTotals;
   revision: string;
+  sample_sessions?: PurgePreviewSession[];
 }
 export interface PurgeResult { removed_keys: string[]; purged_at: string; }
 

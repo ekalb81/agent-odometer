@@ -8,6 +8,7 @@
 // decision — only presentation.
 
 import type { QuotaBudget, QuotaForecast, QuotaSnapshot, QuotaUnavailableReason, QuotaWindow } from './types';
+import { formatCountdown } from './format';
 
 const MINUTES_PER_HOUR = 60;
 const WEEKLY_MINUTES = 10_080; // 7 days
@@ -47,7 +48,7 @@ export function quotaWindowLabel(window: Pick<QuotaWindow, 'kind' | 'window_minu
     case 'monthly':
       return 'Monthly';
     case 'burst':
-      return 'Burst';
+      return '5h';
     default:
       return 'Window';
   }
@@ -88,8 +89,8 @@ export function reserveDeficitLabel(reserveDeficitPercent: number): string {
   const magnitude = Math.round(Math.abs(reserveDeficitPercent));
   if (magnitude === 0) return 'on pace';
   return reserveDeficitPercent > 0
-    ? `${magnitude}pt behind even pace`
-    : `${magnitude}pt ahead of even pace`;
+    ? `burning ${magnitude}pt faster than even pace`
+    : `within even pace (${magnitude}pt headroom)`;
 }
 
 /** Report evidence without treating rolling-window decay as a provider reset. */
@@ -145,8 +146,5 @@ export function resetCountdown(resetsAt: string | null, nowMs: number): string |
   if (Number.isNaN(resetMs)) return null;
   const diffMs = resetMs - nowMs;
   if (diffMs <= 0) return 'due now';
-  const totalMinutes = Math.ceil(diffMs / 60_000);
-  const hours = Math.floor(totalMinutes / MINUTES_PER_HOUR);
-  const minutes = totalMinutes % MINUTES_PER_HOUR;
-  return hours === 0 ? `${minutes}m` : `${hours}h ${minutes}m`;
+  return formatCountdown(diffMs);
 }

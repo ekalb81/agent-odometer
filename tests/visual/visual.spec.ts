@@ -57,7 +57,7 @@ async function visit(page: Page, options: VisitOptions = {}): Promise<void> {
   await page.goto(visualUrl(scenario) + (options.surface === 'widget' ? '&surface=widget' : ''), { waitUntil: 'domcontentloaded' });
   if (options.surface === 'widget') {
     await expect(page.getByRole('main', { name: 'Local quota and usage widget' })).toBeVisible();
-    await expect(page.getByText('Snapshot computed:', { exact: false })).toBeVisible();
+    await expect(page.getByText('Updated ', { exact: false })).toBeVisible();
     await page.evaluate(async () => { await document.fonts.ready; });
     await expect(page.locator('html')).toHaveAttribute('data-theme', theme);
     return;
@@ -211,7 +211,7 @@ function assertManifestCasesAreRegistered(): void {
 visualTest('widget-stale-quota', 'local widget stale quota at compact width', async (page) => {
   await page.setViewportSize({ width: 360, height: 440 });
   await visit(page, { surface: 'widget', scenario: 'widget-stale' });
-  await expect(page.getByText('Recorded 37% remaining')).toBeVisible();
+  await expect(page.getByText('37% left')).toBeVisible();
 });
 visualTest('widget-partial-usage', 'local widget partial usage in dark theme', async (page) => {
   await page.setViewportSize({ width: 480, height: 640 });
@@ -344,13 +344,13 @@ test('session columns stay aligned while scrolling a large history beside detail
       renderedRows: element.querySelectorAll('[aria-label^="Select session "]').length,
     };
   });
-  expect(await geometry()).toMatchObject({ aligned: true, separated: true, sticky: true, overflow: true });
+  expect(await geometry()).toMatchObject({ aligned: true, separated: true, sticky: true, overflow: false });
   expect((await geometry()).renderedRows).toBeLessThan(100);
   const firstName = await rows.first().getAttribute('aria-label');
-  await viewport.evaluate(element => { element.scrollTop = 1500; element.scrollLeft = 320; });
+  await viewport.evaluate(element => { element.scrollTop = 1500; });
   await page.clock.runFor(100);
   await expect(rows.first()).not.toHaveAttribute('aria-label', firstName!);
-  expect(await geometry()).toMatchObject({ aligned: true, separated: true, sticky: true, overflow: true });
+  expect(await geometry()).toMatchObject({ aligned: true, separated: true, sticky: true, overflow: false });
 });
 
 visualTest('session-context-menu', 'session context menu', async (page) => {
@@ -527,7 +527,7 @@ visualTest('sessions-subagent-drilldown', 'session subagent drill-down with per-
 
 visualTest('sessions-availability-fallback', 'session availability, fallback, and unpriced indicators', async (page) => {
   await visit(page, { scenario: 'sessions-availability-fallback', view: 'codex' });
-  await expect(page.getByText(/^estimate · 1 unpriced model excluded$/i).filter({ visible: true })).toBeVisible();
+  await expect(page.getByText(/^estimate · 1 unpriced model excluded · 1 fallback rate used$/i).filter({ visible: true })).toBeVisible();
   await expect(page.getByText(/^1 unpriced model excluded · 1 fallback rate used$/i).filter({ visible: true })).toBeVisible();
   await page.getByRole('button', { name: /Select session Add dark mode toggle/ }).click();
   await page.clock.runFor(500);
@@ -753,7 +753,7 @@ visualTest('settings-rate-validation-error', 'settings rate validation error', a
   await visit(page, { view: 'settings' });
   await openSettingsSection(page, 'pricing');
   await page.getByRole('heading', { name: 'Rate card', exact: true }).scrollIntoViewIfNeeded();
-  const fallback = page.locator('#fallback-model');
+  const fallback = page.locator('#fallback-model-codex');
   await fallback.selectOption('');
   await page.getByRole('button', { name: 'Save', exact: true }).last().click();
   await expect(page.getByText(/fallback model/i).last()).toBeVisible();
@@ -934,7 +934,7 @@ visualTest('transcript-export-preview', 'export previews conversation text befor
   await visit(page, { view: 'codex' });
   await page.getByRole('button', { name: /Select session Add dark mode toggle/ }).click();
   await page.getByRole('button', { name: 'Export transcript', exact: true }).click();
-  const dialog = page.getByRole('dialog', { name: 'Export transcript', exact: true });
+  const dialog = page.getByRole('dialog', { name: /^Export transcript/ });
   await dialog.getByRole('button', { name: 'Build preview' }).click();
   await expect(dialog.getByRole('button', { name: 'Save reviewed HTML…' })).toBeDisabled();
   const preview = page.frameLocator('iframe[title="Exact transcript export preview"]');
@@ -948,7 +948,7 @@ visualTest('transcript-export-narrow', 'export inclusion changes require a new r
   await visit(page, { view: 'codex', theme: 'dark' });
   await page.getByRole('button', { name: /Select session Add dark mode toggle/ }).click();
   await page.getByRole('button', { name: 'Export transcript', exact: true }).click();
-  const dialog = page.getByRole('dialog', { name: 'Export transcript', exact: true });
+  const dialog = page.getByRole('dialog', { name: /^Export transcript/ });
   await dialog.getByRole('checkbox', { name: 'Tool calls and arguments' }).check();
   await dialog.getByRole('checkbox', { name: 'Tool results and errors' }).check();
   await dialog.getByRole('button', { name: 'Build preview' }).click();
@@ -1012,10 +1012,10 @@ visualTest('content-search-scopes', 'content search exposes explicit tool scope 
   await page.getByRole('button', { name: 'Search content', exact: true }).click();
   const search = page.getByRole('dialog', { name: 'Search session content' });
   await search.getByLabel('Find text').fill('greeting');
-  await search.getByRole('button', { name: 'Search from start' }).click();
+  await search.getByRole('button', { name: 'Search', exact: true }).click();
   await expect(search.getByText(/Matching records on this page: 1/)).toBeVisible();
   await search.getByLabel('Tool results and errors').check();
-  await search.getByRole('button', { name: 'Search from start' }).click();
+  await search.getByRole('button', { name: 'Search', exact: true }).click();
   await expect(search.getByText(/Matching records on this page: 2/)).toBeVisible();
 });
 
@@ -1026,7 +1026,7 @@ visualTest('content-search-retained-narrow', 'missing source search shows separa
   await page.getByRole('button', { name: 'Search content', exact: true }).click();
   const search = page.getByRole('dialog', { name: 'Search session content' });
   await search.getByLabel('Find text').fill('greeting');
-  await search.getByRole('button', { name: 'Search from start' }).click();
+  await search.getByRole('button', { name: 'Search', exact: true }).click();
   await search.getByRole('button', { name: 'Search retained messages' }).click();
   await search.getByRole('button', { name: 'Open retained message · user message' }).click();
   await expect(search.getByRole('region', { name: 'Selected retained message' })).toBeFocused();
@@ -1043,7 +1043,7 @@ visualTest('content-search-across-narrow', 'cross-session search scopes results 
   const search = page.getByRole('dialog', { name: 'Search transcripts' });
   await search.getByLabel('Provider').selectOption('codex');
   await search.getByLabel('Find text').fill('greeting');
-  await search.getByRole('button', { name: 'Search from start' }).click();
+  await search.getByRole('button', { name: 'Search', exact: true }).click();
   await expect(search.getByRole('heading', { name: 'Matching sessions' })).toBeVisible();
   await expect(search.getByRole('article').first()).toContainText('Codex');
   const bounds = await search.boundingBox();
@@ -1063,7 +1063,7 @@ test('content search lands on a source record and Escape returns to the search w
   await page.getByRole('button', { name: 'Search content', exact: true }).click();
   const search = page.getByRole('dialog', { name: 'Search session content' });
   await search.getByLabel('Find text').fill('greeting');
-  await search.getByRole('button', { name: 'Search from start' }).click();
+  await search.getByRole('button', { name: 'Search', exact: true }).click();
   await search.getByRole('button', { name: 'Open source record · text' }).click();
   const inspector = page.getByRole('dialog', { name: 'Transcript inspector' });
   await expect(inspector.getByText('Update the greeting in the synthetic demo.', { exact: true })).toBeVisible();
@@ -1198,7 +1198,7 @@ visualPanelTest('workflow-measurement-desktop', 'workflow measurement shows befo
   await expect(panel.getByText(/This is a scenario, not measured or causal savings/)).toBeVisible();
   expect(await panel.locator('p').filter({ hasText: /Metrics v2/ }).textContent()).toContain('analyzer v2. Subagent');
   expect(await panel.locator('p').filter({ hasText: /This is a scenario/ }).textContent()).toContain('savings. Token');
-  expect(await panel.getByRole('button', { name: /Review session evidence/ }).textContent()).toContain('evidence 1');
+  expect(await panel.getByRole('button', { name: /Review evidence/ }).textContent()).toContain('evidence 1');
   return panel;
 });
 
@@ -1299,7 +1299,7 @@ visualTest('provider-status-opt-in', 'public provider status keeps incident and 
   await consent.check();
   await expect(section.getByText('Minor incident', { exact: true })).toBeVisible();
   await expect(section.getByText(/This is not a current reading/)).toBeVisible();
-  await expect(section.getByText('Unavailable · no supported public source')).toBeVisible();
+  await expect(section.getByText('No supported public status feed.')).toBeVisible();
   await section.evaluate(element => element.scrollIntoView({ block: 'start' }));
 });
 

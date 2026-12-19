@@ -69,9 +69,9 @@ describe('history retention confirmation', () => {
     expect(mocks.recover).not.toHaveBeenCalled();
     const confirm = screen.getByRole('button', { name: 'Preserve and rebuild' });
     expect(confirm).toBeDisabled();
-    await userEvent.type(screen.getByLabelText('Recovery confirmation'), 'REBUILD READABLE HISTORY');
+    await userEvent.type(screen.getByLabelText('Recovery confirmation'), 'REBUILD');
     await userEvent.click(confirm);
-    await waitFor(() => expect(mocks.recover).toHaveBeenCalledWith('REBUILD READABLE HISTORY'));
+    await waitFor(() => expect(mocks.recover).toHaveBeenCalledWith('REBUILD'));
     expect(await screen.findByText(/Token and money budgets are unavailable/)).toBeInTheDocument();
     expect(screen.getByText(/Preserved history: \/synthetic\/preserved/)).toBeInTheDocument();
   });

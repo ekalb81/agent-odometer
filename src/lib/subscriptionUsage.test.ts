@@ -158,11 +158,11 @@ describe('reserveDeficitLabel', () => {
   });
 
   it('reports behind for a positive deficit (burning faster than even pace)', () => {
-    expect(reserveDeficitLabel(12.4)).toBe('12pt behind even pace');
+    expect(reserveDeficitLabel(12.4)).toBe('burning 12pt faster than even pace');
   });
 
   it('reports ahead for a negative deficit (a reserve/cushion)', () => {
-    expect(reserveDeficitLabel(-8.2)).toBe('8pt ahead of even pace');
+    expect(reserveDeficitLabel(-8.2)).toBe('within even pace (8pt headroom)');
   });
 });
 

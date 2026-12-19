@@ -21,7 +21,7 @@ it('exports only explicit structured metadata and reports denominators without n
   await organizationStore.load(['task']);
   render(HumanOutcomes,{sessions:[session]});
   await userEvent.click(screen.getByText('Recorded task outcomes · whole-task ratings for selected sessions'));
-  expect(screen.getByText(/1 labelled \/ 1 tasks/)).toBeInTheDocument();
+  expect(screen.getByText('1 / 1')).toBeInTheDocument();
   expect(screen.getByText(/1 \/ 1 explicitly reported/)).toBeInTheDocument();
   await userEvent.click(screen.getByRole('button',{name:'Export recorded task outcomes JSON'}));
   const [name,format,content] = mocks.writeExport.mock.calls[0];

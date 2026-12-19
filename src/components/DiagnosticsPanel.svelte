@@ -1,6 +1,7 @@
 <script lang="ts">
   import { getConfig, getPerformanceLiveStatus, getProviderDiagnostics, setConfig, writeExport } from '../lib/ipc';
   import { diagnosticsExportJson } from '../lib/diagnosticsExport';
+  import { formatShortDateTime } from '../lib/format';
   import Sparkline from './Sparkline.svelte';
   import type {
     Config,
@@ -284,7 +285,7 @@
         class="px-3 py-1.5 text-xs font-medium rounded-sm bg-accent-tab hover:opacity-90 disabled:opacity-40 text-white transition-colors"
       >{loading ? 'Checking…' : report ? 'Refresh' : 'Run diagnostics'}</button>
       {#if report}
-        <span class="text-[11px] text-ink-faint">Generated {new Date(report.generated_at).toLocaleString()}</span>
+        <span class="text-[11px] text-ink-faint">Generated {formatShortDateTime(report.generated_at)}</span>
         {#if !report.source_configuration_valid}
           <span class="text-[11px] text-red-500">Session-source configuration is invalid; scanning is disabled for every provider until Watched roots is corrected.</span>
         {/if}
@@ -322,7 +323,7 @@
           {#if provider.reasons.length > 0}
             <ul class="mt-2 space-y-0.5">
               {#each provider.reasons as r (r.code)}
-                <li class="text-[11px] text-ink-2"><span class="text-ink-faint font-mono">[{r.code}]</span> {r.message}</li>
+                <li class="text-[11px] text-ink-2"><span class="inline-block mr-1.5 px-1.5 py-px rounded-sm bg-app border border-edge text-ink-faint font-mono text-[10px]">{r.code.replaceAll('_', ' ')}</span>{r.message}</li>
               {/each}
             </ul>
           {/if}
@@ -330,15 +331,15 @@
           <div class="mt-3 grid grid-cols-2 sm:grid-cols-4 gap-x-4 gap-y-1 text-[11px] text-ink-faint">
             <div>Roots: {provider.roots.length} ({providerRootsMissing(provider)} missing)</div>
             <div>Discovered: {provider.discovery.discovered_files.toLocaleString()}</div>
-            <div>Parse failures: {provider.discovery.parse_failures.toLocaleString()}</div>
+            <div>Parse failures: <span class={provider.discovery.parse_failures > 0 ? 'font-semibold text-amber-500' : ''}>{provider.discovery.parse_failures.toLocaleString()}</span></div>
             <div>Cache hits: {provider.discovery.cache_hits.toLocaleString()} / misses: {provider.discovery.cache_misses.toLocaleString()}</div>
             <div>Durable sessions: {provider.ledger.durable_sessions.toLocaleString()}</div>
             <div>Available: {provider.ledger.available_sessions.toLocaleString()}</div>
             <div>Collisions: {provider.ledger.collision_sessions.toLocaleString()}</div>
             <div>Ledger: {provider.ledger.history_store_available ? 'available' : 'unavailable'}</div>
             <div>Models priced: {provider.pricing.models_priced} / {provider.pricing.models_observed}</div>
-            <div>Fallback pricing: {provider.pricing.fallback_used ? 'yes' : 'no'}</div>
-            <div>Rates: {provider.pricing.rates_stale ? 'stale' : 'current'}</div>
+            <div>Fallback pricing: <span class={provider.pricing.fallback_used ? 'font-semibold text-amber-500' : ''}>{provider.pricing.fallback_used ? 'yes' : 'no'}</span></div>
+            <div>Rates: <span class={provider.pricing.rates_stale ? 'font-semibold text-amber-500' : ''}>{provider.pricing.rates_stale ? 'stale' : 'current'}</span></div>
             <div>Retention risk: {retentionLabel[provider.retention.level]}</div>
           </div>
 

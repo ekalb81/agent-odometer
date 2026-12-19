@@ -2,7 +2,7 @@
   import { onMount } from 'svelte';
   import { getTranscriptPage, writeExport } from '../lib/ipc';
   import { previewTranscriptExport, type TranscriptExportPreview } from '../lib/transcriptExport';
-  let { sessionId, onclose }: { sessionId: string; onclose: () => void } = $props();
+  let { sessionId, sessionTitle = null, onclose }: { sessionId: string; sessionTitle?: string | null; onclose: () => void } = $props();
   let dialog: HTMLDialogElement;
   let toolCalls = $state(false), toolResults = $state(false), reasoning = $state(false);
   let phrases = $state('');
@@ -39,7 +39,7 @@
 </script>
 
 <dialog bind:this={dialog} onclose={onclose} onkeydown={(event) => { if (event.key === 'Escape') event.stopPropagation(); }} aria-labelledby="export-transcript-heading">
-  <header><h2 id="export-transcript-heading">Export transcript</h2><button type="button" onclick={() => dialog.close()} disabled={saving}>Close export</button></header>
+  <header><h2 id="export-transcript-heading">Export transcript{#if sessionTitle} · {sessionTitle}{/if}</h2><button type="button" onclick={() => dialog.close()} disabled={saving}>Close export</button></header>
   <div class="controls">
     <p>Create a local HTML excerpt. Tool payloads are excluded by default; attachments and unknown source records are always omitted.</p>
     <fieldset disabled={saving}><legend>Include additional content</legend>
@@ -49,12 +49,12 @@
     </fieldset>
     <label class="phrases">Also redact these exact phrases, one per line<textarea bind:value={phrases} maxlength="25700" rows="2" disabled={saving} placeholder="Names, project details, or other private text"></textarea></label>
     <p>Common credential fields, local paths, URLs, and encoded attachments are redacted automatically. This cannot find every secret. Review the full preview before saving or sharing. No content is uploaded.</p>
-    <button type="button" onclick={prepare} disabled={loading || saving}>{loading ? 'Reading bounded source pages…' : 'Build preview'}</button>
+    <button type="button" class="primary" onclick={prepare} disabled={loading || saving}>{loading ? 'Reading bounded source pages…' : 'Build preview'}</button>
     {#if loading}<button type="button" onclick={() => { generation++; loading = false; }}>Cancel preview</button>{/if}
     {#if preview}
       <p role="status">{`${preview.complete ? 'Source read to its end.' : 'Incomplete source excerpt.'} ${preview.records} records read; ${preview.omitted} records or blocks omitted; ${preview.redactions} redactions.${preview.limited ? ' Safety limit reached.' : ''}`}</p>
       <label><input type="checkbox" bind:checked={reviewed} disabled={saving} /> I reviewed every included section for sensitive content.</label>
-      <button type="button" onclick={save} disabled={!reviewed || saving}>{saving ? 'Saving…' : 'Save reviewed HTML…'}</button>
+      <button type="button" class="primary" onclick={save} disabled={!reviewed || saving}>{saving ? 'Saving…' : 'Save reviewed HTML…'}</button>
     {/if}
     {#if message}<p role="status">{message}</p>{/if}
   </div>
@@ -72,7 +72,8 @@
   label { display: flex; gap: 6px; align-items: center; }
   .phrases { display: block; }
   textarea { display: block; width: 100%; margin-top: 4px; border: 1px solid var(--border); border-radius: 4px; padding: 6px; background: var(--bg); }
-  button { border: 1px solid var(--border); border-radius: 4px; padding: 5px 10px; }
-  button:disabled { opacity: .5; }
+  button { color: var(--accent-action, var(--accent-cost)); background: var(--card); border: 1px solid var(--border); border-radius: 5px; padding: 5px 10px; font-weight: 500; }
+  button.primary { background: var(--accent-tab); color: #fff; border-color: transparent; }
+  button:disabled { opacity: .55; cursor: not-allowed; }
   iframe { display: block; width: calc(100% - 32px); min-height: 450px; margin: 0 16px 16px; background: white; border: 1px solid var(--border); }
 </style>

@@ -541,6 +541,8 @@ export interface OrderOptions<T extends OrderableSession> {
    * parent, which means a child can never outrank its parent.
    */
   flat?: boolean;
+  /** When true in tree mode, order each parent's immediate children by start time ascending so run 1/N appears above 2/N. */
+  childrenChronological?: boolean;
 }
 
 /**
@@ -602,7 +604,11 @@ export function orderSessionsForDisplay<T extends OrderableSession>(
       withhold(session.storage_id);
       return;
     }
-    for (const child of children.get(session.storage_id) ?? []) append(child, anchor);
+    const kids = children.get(session.storage_id);
+    if (kids) {
+      const orderedKids = options.childrenChronological ? [...kids].sort((a, b) => a.startedMs - b.startedMs) : kids;
+      for (const child of orderedKids) append(child, anchor);
+    }
   };
   for (const root of roots) append(root, root.startedMs);
   // A parent cycle leaves its members unreachable from every root. Emit them

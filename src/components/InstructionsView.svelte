@@ -331,8 +331,8 @@
         <button
           type="button"
           onclick={() => void hideTab()}
-          class="px-2 py-1 text-xs text-ink-muted hover:text-ink"
-          title="Hide this tab; discovery remains enabled"
+          class="px-2 py-1 text-xs rounded-sm border border-edge bg-card text-ink-muted hover:text-ink"
+          title="Hide the Instructions tab (re-enable anytime in Settings → General & sources)"
         >Hide tab</button>
       </div>
       {#if loading}
@@ -435,7 +435,7 @@
           <span>{formatBytes(selected.size)}</span>
           {#if selected.line_count !== null}<span>{selected.line_count.toLocaleString()} lines</span>{/if}
           {#if selected.modified_at}<span>modified {new Date(selected.modified_at).toLocaleString()}</span>{/if}
-          <span>{selected.root_recursive ? 'recursive root' : 'folder only'}</span>
+          <span>{selected.root_recursive ? 'includes subfolders' : 'folder only'}</span>
         </div>
         {#if actionError}<p class="mt-2 text-xs text-neg">{actionError}</p>{/if}
       </header>
@@ -467,9 +467,24 @@
             {:else}
               <div class="mt-1.5 space-y-1.5">
                 {#each selected.warnings as warning}
-                  <div class="text-[11px]">
-                    <span class="font-semibold {warning.severity === 'warning' ? 'text-amber-500' : 'text-ink-2'}">{warning.kind.replaceAll('_', ' ')}</span>
-                    <span class="text-ink-muted"> · {warning.message}</span>
+                  {@const kindBadge = warning.kind === 'possible_conflict' ? 'Conflict' : warning.kind === 'duplicate' ? 'Duplicate' : warning.kind === 'oversized' ? 'Oversized' : warning.kind === 'possibly_stale' ? 'Stale' : warning.kind.replaceAll('_', ' ')}
+                  <div class="text-[11px] space-y-1">
+                    <div>
+                      <span class="inline-block mr-1.5 px-1.5 py-px rounded-sm border font-semibold text-[10px] {warning.severity === 'warning' ? 'text-amber-500 bg-amber-500/10 border-amber-500/30' : 'text-ink-2 bg-app border-edge'}">{kindBadge}</span>
+                      <span class="text-ink-muted">{warning.message}</span>
+                    </div>
+                    {#if warning.related_paths && warning.related_paths.length > 0 && inventory}
+                      <div class="flex flex-wrap gap-1.5 pl-1">
+                        {#each warning.related_paths as relPath (relPath)}
+                          {@const target = inventory.files.find((f) => f.path === relPath || f.relative_path === relPath)}
+                          {#if target}
+                            <button type="button" class="text-[10px] font-mono text-accent-cost underline hover:opacity-80" onclick={() => (selectedId = target.id)}>Jump to {target.relative_path}</button>
+                          {:else}
+                            <span class="text-[10px] font-mono text-ink-faint">{relPath}</span>
+                          {/if}
+                        {/each}
+                      </div>
+                    {/if}
                   </div>
                 {/each}
               </div>

@@ -82,8 +82,8 @@ it('rejects a superseded price after a same-version rate-card replacement', asyn
   render(ExecutionBoard, { sessions: [session('a')], initialId: 'codex:a', onclose: vi.fn() });
   await waitFor(() => expect(mocks.getSessionPricing).toHaveBeenCalledTimes(1));
   rates.set({ ...rateCard });
-  await screen.findByText(/20.00 legacy credits/);
+  await screen.findByText(/20.00 credits/);
   oldReply(priced(999));
-  await waitFor(() => expect(screen.queryByText(/999.00 legacy credits/)).not.toBeInTheDocument());
-  expect(screen.getByText(/20.00 legacy credits/)).toBeInTheDocument();
+  await waitFor(() => expect(screen.queryByText(/999.00 credits/)).not.toBeInTheDocument());
+  expect(screen.getByText(/20.00 credits/)).toBeInTheDocument();
 });

@@ -154,7 +154,7 @@ describe('DiagnosticsPanel', () => {
     await userEvent.click(screen.getByRole('button', { name: 'Run diagnostics' }));
 
     expect(await screen.findByText('Degraded')).toBeInTheDocument();
-    expect(screen.getByText(/\[root_missing\]/)).toBeInTheDocument();
+    expect(screen.getByText('root missing')).toBeInTheDocument();
     expect(screen.getByText(/Session-source configuration is invalid/)).toBeInTheDocument();
   });
 

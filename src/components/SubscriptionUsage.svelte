@@ -192,13 +192,13 @@
     <p class="text-[11px] text-neg mt-1.5">{error}</p>
   {:else if loaded && entries.length === 0}
     <p class="text-[11px] text-ink-faint mt-1.5">No provider quota data captured yet</p>
-  {:else if entries.length > 0}
+  {:else if entries.length > 0 && quotaSnapshots.length === 0}
     <div class="flex flex-col gap-2 mt-1.5">
       {#each entries as entry (entry.harness)}
         <div class="border-t border-edgerow pt-1.5 first:border-t-0 first:pt-0">
           <div class="flex items-center justify-between gap-2 text-[11px]">
             <span class="font-semibold text-ink">{harnessLabel(entry.harness)}</span>
-            <span class="px-1.5 py-0.5 rounded-sm bg-panel border border-edge text-ink-muted">{planBadge(entry)}</span>
+            <span class="px-1.5 py-0.5 rounded-sm bg-panel border border-edge text-ink-muted capitalize">{planBadge(entry)}</span>
             <span class="text-ink-faint ml-auto">{freshnessLabel(entry.captured_at)}</span>
           </div>
           {#each windowsFor(entry) as { key, window } (key)}
@@ -206,7 +206,7 @@
               <div class="flex justify-between text-[11px] text-ink-muted mb-1">
                 <span>{windowTitle(window)}</span>
                 <span class="font-mono text-ink-2">
-                  {remainingPercent(window.used_percent).toFixed(0)}% left
+                  {Math.round(window.used_percent)}% used · {remainingPercent(window.used_percent).toFixed(0)}% left
                   {#if resetCountdown(window.resets_at, nowTick)} · resets {resetCountdown(window.resets_at, nowTick)}{/if}
                 </span>
               </div>
@@ -229,13 +229,14 @@
   {#if quotaError}
     <p class="text-[11px] text-neg mt-1.5">{quotaError}</p>
   {:else if quotaSnapshots.length > 0}
-    <div class="mt-2 flex flex-col gap-2" data-testid="quota-windows">
-      <span class="text-[11px] font-semibold text-ink-muted">Quota observations</span>
+    <div class="mt-1.5 flex flex-col gap-2" data-testid="quota-windows">
       {#each quotaSnapshots as snapshot (snapshot.provider)}
+        {@const matchingEntry = entries.find((e) => e.harness === snapshot.provider)}
         <div class="border-t border-edgerow pt-1.5 first:border-t-0 first:pt-0">
-          <div class="flex items-center justify-between gap-2 text-[11px]">
+          <div class="flex items-center gap-2 text-[11px]">
             <span class="font-semibold text-ink">{harnessLabel(snapshot.provider)}</span>
-            <span class="text-ink-faint">{snapshot.provenance === 'transcript_derived' ? 'transcript-derived' : 'live'}</span>
+            {#if matchingEntry}<span class="px-1.5 py-0.5 rounded-sm bg-panel border border-edge text-ink-muted capitalize">{planBadge(matchingEntry)}</span>{/if}
+            <span class="text-ink-faint ml-auto">{snapshot.provenance === 'transcript_derived' ? 'transcript-derived' : 'live'}{#if matchingEntry} · {freshnessLabel(matchingEntry.captured_at)}{/if}</span>
           </div>
           {#if snapshot.unavailable}
             <p class="text-[11px] text-ink-faint mt-1">{quotaUnavailableLabel(snapshot.unavailable)}</p>
@@ -250,7 +251,7 @@
                     <span class="font-mono text-ink-2">unlimited</span>
                   {:else if window.unit === 'percent' && window.used != null}
                     <span class="font-mono text-ink-2">
-                      {remainingPercent(window.used).toFixed(0)}% left{window.stale ? ' · stale' : ''}
+                      {Math.round(window.used)}% used · {remainingPercent(window.used).toFixed(0)}% left{window.stale ? ' · stale' : ''}
                       {#if resetCountdown(window.resets_at, nowTick)} · resets {resetCountdown(window.resets_at, nowTick)}{/if}
                     </span>
                   {:else if window.unit === 'credits' && window.remaining != null}

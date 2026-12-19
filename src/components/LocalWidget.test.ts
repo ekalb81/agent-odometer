@@ -38,19 +38,19 @@ it('shows explicit partial coverage, recorded activity and fallback pricing sepa
   await screen.findByText('123 tokens');
   expect(screen.getByText(/Partial snapshot/)).toBeInTheDocument();
   expect(screen.getByText(/Partial or fallback estimate/)).toBeInTheDocument();
-  expect(screen.getByText(/Latest source activity: no recorded activity/)).toBeInTheDocument();
-  expect(screen.getByText(/Reset evidence: not applicable/)).toBeInTheDocument();
-  expect(screen.getByText(/Snapshot computed:/)).toHaveTextContent(usage.computed_at);
+  expect(screen.getByText(/Latest activity: none/)).toBeInTheDocument();
+  expect(screen.getByText(/Cumulative usage \(no reset window\)/)).toBeInTheDocument();
+  expect(screen.getByText(/Updated/)).toBeInTheDocument();
 });
 it('keeps stale values and distinguishes recorded zero, unlimited and unavailable', async () => {
   const window = { kind: 'burst' as const, unit: 'percent' as const, used: 100, remaining: 0, unlimited: false, observed_at: '2025-12-30T00:00:00Z', resets_at: '2025-12-31T00:00:00Z', stale: true, unavailable: null };
   mocks.getWidgetSnapshot.mockResolvedValue({ ...usage, usage: null, quota: { provenance: 'transcript_derived', unavailable: null, windows_omitted: 2, windows: [window, { ...window, kind: 'weekly', unlimited: true }, { ...window, kind: 'daily', remaining: null, used: null }] } });
   render(LocalWidget);
-  await screen.findByText('Recorded 0% remaining');
+  await screen.findByText('0% left');
   expect(screen.getByText('Unlimited')).toBeInTheDocument();
   expect(screen.getByText('Remaining unavailable')).toBeInTheDocument();
-  expect(screen.getAllByText(/Stale observation/)).toHaveLength(3);
-  expect(screen.getAllByText(/Reset evidence: 2025-12-31/)).toHaveLength(3);
+  expect(screen.getAllByText(/Stale ·/)).toHaveLength(3);
+  expect(screen.getAllByText(/Reset:/)).toHaveLength(3);
   expect(screen.getByText(/2 further windows omitted/)).toBeInTheDocument();
 });
 it('invalidates prices immediately and rejects superseded reads while coalescing event bursts', async () => {

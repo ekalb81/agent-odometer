@@ -26,9 +26,8 @@
   import DiagnosticsPanel from './DiagnosticsPanel.svelte';
   import { getVersion } from '@tauri-apps/api/app';
   import { isTauri } from '@tauri-apps/api/core';
-  import { formatBytes } from '../lib/format';
+  import { formatBytes, formatShortDate, safeHttpsUrl } from '../lib/format';
   import { openUrl } from '@tauri-apps/plugin-opener';
-  import { safeHttpsUrl } from '../lib/format';
   import { onMount, tick, untrack } from 'svelte';
   import type { RateCard, ModelRate, PerformanceStatus, InstructionRoot, HarnessIntegrationStatus, TurnReceiptIntegrationStatus, PricingCatalog, HistoryRebuildStatus, BackupRoot } from '../lib/types';
   import { configurePerformanceTracking } from '../lib/performance';
@@ -754,6 +753,29 @@
   let ratesConflict = $state(false);
   let loadedRates: RateCard | null = null;
   let pricingSearch = $state('');
+  let pricingUnitFilter = $state<'all' | 'credits' | 'USD'>('all');
+  function rowUnit(modelName: string): 'credits' | 'USD' {
+    const lower = modelName.toLowerCase();
+    if (lower.startsWith('claude') || lower.startsWith('gemini')) return 'USD';
+    return 'credits';
+  }
+  function matchesPricingFilter(modelName: string): boolean {
+    if (pricingUnitFilter !== 'all' && rowUnit(modelName) !== pricingUnitFilter) return false;
+    const q = pricingSearch.trim().toLowerCase();
+    return !q || modelName.toLowerCase().includes(q);
+  }
+  const FALLBACK_HARNESSES: { id: string; label: string; unit: string }[] = [
+    { id: 'codex', label: 'Codex fallback', unit: 'credits' },
+    { id: 'claude_code', label: 'Claude Code fallback', unit: 'USD' },
+    { id: 'gemini_cli', label: 'Gemini CLI fallback', unit: 'USD' },
+    { id: 'antigravity', label: 'Antigravity fallback', unit: 'USD' },
+  ];
+  const PROVIDER_PRICING_LINKS: { label: string; url: string }[] = [
+    { label: 'OpenAI Codex', url: 'https://learn.chatgpt.com/docs/pricing?codex-pricing-plans=individual#token-rates' },
+    { label: 'OpenAI API', url: 'https://developers.openai.com/api/docs/pricing' },
+    { label: 'Anthropic Claude', url: 'https://platform.claude.com/docs/en/about-claude/pricing' },
+    { label: 'Google Gemini', url: 'https://ai.google.dev/gemini-api/docs/pricing' },
+  ];
   const pricingEvidenceModels = $derived([...new Set([...pricingCatalog.rate_periods, ...pricingCatalog.conditional_modifiers].map(rule => rule.model))].sort());
   let saving = $state(false);
   let savedAt = $state<string | null>(null);
@@ -830,8 +852,7 @@
   /** Catalog intervals are intentionally shown as UTC half-open windows so a
    * temporary price does not look like a current default. */
   function fmtPricingWindow(from: string, to: string | null): string {
-    const date = (iso: string) => `${iso.slice(0, 10)} UTC`;
-    return `[${date(from)}, ${to ? date(to) : 'open-ended'})`;
+    return `Effective ${formatShortDate(from, true)} – ${to ? formatShortDate(to, true) : 'present'}`;
   }
 
   function fmtPricingSurface(surface: PricingCatalog['rate_periods'][number]['surface']): string {
@@ -1132,8 +1153,9 @@
 
     <BackupSessionDiscovery watchedRoots={backupWatchedRoots} onadd={addBackupRoot} disabled={rootsSaving} />
 
-    <!-- Session roots -->
-    <h3 class="text-xs text-ink-faint uppercase tracking-wider mb-1">Session roots</h3>
+    <!-- Codex session roots -->
+    <h3 class="text-xs text-ink-faint uppercase tracking-wider mb-1">Codex session roots</h3>
+    <p class="text-[11px] text-ink-faint mb-1.5">Folders containing live Codex JSONL rollout logs (default: ~/.codex/sessions).</p>
     <ul class="bg-card border border-edge rounded-lg divide-y divide-edge overflow-hidden mb-2">
       {#if editedSessionRoots.length === 0}
         <li class="px-4 py-2 text-xs text-ink-faint italic">None configured</li>
@@ -1165,8 +1187,9 @@
       </li>
     </ul>
 
-    <!-- Archive roots -->
-    <h3 class="text-xs text-ink-faint uppercase tracking-wider mb-1">Archive roots</h3>
+    <!-- Codex archive roots -->
+    <h3 class="text-xs text-ink-faint uppercase tracking-wider mb-1">Codex archive roots</h3>
+    <p class="text-[11px] text-ink-faint mb-1.5">Folders containing archived Codex rollouts, including compressed .jsonl.zst files.</p>
     <ul class="bg-card border border-edge rounded-lg divide-y divide-edge overflow-hidden mb-2">
       {#if editedArchiveRoots.length === 0}
         <li class="px-4 py-2 text-xs text-ink-faint italic">None configured</li>
@@ -1650,9 +1673,11 @@
       <h2 class="text-sm font-semibold uppercase tracking-wider text-ink-muted mb-2">Windows scan performance</h2>
       <p class="text-xs text-ink-faint mb-2 max-w-2xl">
         Windows Defender scans every session file as it's read, which usually dominates the first
-        load of a large history. You can exclude the watched session folders above from Defender's
-        real-time scanning. Trade-off: files in those folders are no longer scanned for threats —
-        they normally contain only text session logs written by Codex and Claude Code. Windows will
+        load of a large history. You can exclude the watched session folders configured in
+        <button type="button" class="text-accent-chipfg underline hover:opacity-80" onclick={() => void selectSection('general')}>General &amp; sources</button>
+        from Defender's real-time scanning. Trade-off: files in those folders are no longer scanned
+        for threats — they normally contain only text session logs written by Codex, Claude Code,
+        Gemini CLI, and Antigravity. Windows will
         ask for administrator approval. Odometer verifies the effective exclusion immediately after
         the change; Windows or device policy can change it later.
       </p>
@@ -1707,20 +1732,22 @@
 
       <!-- Metadata row -->
       <div class="flex flex-wrap items-center gap-x-4 gap-y-1 mb-3 text-xs text-ink-faint">
-        <span>v{ratesVersion} · {ratesCurrency} · {ratesUnit}</span>
+        <span>v{ratesVersion} · {ratesUnit.replaceAll('_', ' ')}</span>
         {#if fetchedAt}
-          <span>card reference {fetchedAt}</span>
+          <span>bundled reference {formatShortDate(fetchedAt, true)}</span>
         {/if}
-        {#if safeHttpsUrl(sourceUrl)}
-          {@const safeCardUrl = safeHttpsUrl(sourceUrl)!}
-          <a
-            href={safeCardUrl}
-            target="_blank"
-            rel="noopener noreferrer"
-            onclick={(event) => { event.preventDefault(); void openUrl(safeCardUrl).catch(() => {}); }}
-            class="text-accent-chipfg hover:opacity-80 underline underline-offset-2 transition-colors"
-          >{sourceUrl}</a>
-        {/if}
+        <span class="flex flex-wrap items-center gap-2">
+          Sources:
+          {#each PROVIDER_PRICING_LINKS as link (link.label)}
+            <a
+              href={link.url}
+              target="_blank"
+              rel="noopener noreferrer"
+              onclick={(event) => { event.preventDefault(); void openUrl(link.url).catch(() => {}); }}
+              class="text-accent-chipfg hover:opacity-80 underline underline-offset-2 transition-colors"
+            >{link.label} ↗</a>
+          {/each}
+        </span>
       </div>
 
       <!-- Action bar -->
@@ -1775,50 +1802,82 @@
       {/each}
 
       {#if ratesConflict}<p role="alert" class="text-xs text-neg">The rate card changed while you were editing. Reload the current card before saving. <button class="underline" onclick={() => { dirty = false; ratesConflict = false; rates.set($rates); }}>Reload current card</button></p>{/if}
-      <label class="text-xs text-ink-muted">Search pricing models<input class="ml-3 bg-card border border-edge rounded-lg px-3 py-2 text-ink" type="search" bind:value={pricingSearch} /></label>
-      <!-- Fallback model selector -->
-      <div class="flex items-center gap-3 mb-4">
-        <label for="fallback-model" class="text-xs text-ink-muted whitespace-nowrap">Fallback model</label>
-        <select
-          id="fallback-model"
-          bind:value={fallbackModel}
-          onchange={markDirty}
-          class="bg-card border border-edge rounded-sm px-2 py-1 text-xs text-ink focus:outline-hidden focus:ring-1 focus:ring-(--accent)"
-        >
-          <option value="">— select —</option>
-          {#each rows as row}
-            <option value={row.name}>{row.name}</option>
+      <div class="flex flex-wrap items-center gap-3 mb-3">
+        <label class="text-xs text-ink-muted">Search pricing models<input class="ml-2 bg-card border border-edge rounded-lg px-3 py-1.5 text-ink" type="search" bind:value={pricingSearch} placeholder="Filter models…" /></label>
+        <div class="flex items-center gap-1 bg-app border border-edge rounded-lg p-[2px]" role="group" aria-label="Filter by pricing unit">
+          {#each [['all', 'All'], ['credits', 'Codex (credits)'], ['USD', 'USD (Claude / Gemini / AGY)']] as [val, label]}
+            <button
+              type="button"
+              onclick={() => (pricingUnitFilter = val as 'all' | 'credits' | 'USD')}
+              class="px-2.5 py-1 rounded-md text-[11px] transition-colors {pricingUnitFilter === val ? 'bg-ink text-app font-semibold' : 'text-ink-muted hover:text-ink'}"
+            >{label}</button>
           {/each}
-        </select>
+        </div>
+      </div>
+      <!-- Per-harness fallback model selectors -->
+      <div class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-2.5 mb-4">
+        {#each FALLBACK_HARNESSES as h (h.id)}
+          <label class="flex flex-col gap-1 text-xs text-ink-muted">
+            <span>{h.label} <span class="text-[10px] text-ink-faint">({h.unit})</span></span>
+            <select
+              id={`fallback-model-${h.id}`}
+              value={ratesFallbackModels[h.id] ?? (h.id === 'codex' ? fallbackModel : '')}
+              onchange={(e) => {
+                const next = e.currentTarget.value;
+                ratesFallbackModels = { ...ratesFallbackModels, [h.id]: next };
+                if (h.id === 'codex') fallbackModel = next;
+                markDirty();
+              }}
+              class="bg-card border border-edge rounded-sm px-2 py-1 text-xs text-ink focus:outline-hidden focus:ring-1 focus:ring-(--accent)"
+            >
+              <option value="">— select —</option>
+              {#each rows.filter((r) => rowUnit(r.name) === h.unit) as row}
+                <option value={row.name}>{row.name}</option>
+              {/each}
+            </select>
+          </label>
+        {/each}
       </div>
 
-      <p class="text-xs text-ink-muted" aria-live="polite">{rows.filter(row => row.name.toLowerCase().includes(pricingSearch.trim().toLowerCase())).length} of {rows.length} base-rate models</p>
-      {#if pricingSearch.trim() && !rows.some(row => row.name.toLowerCase().includes(pricingSearch.trim().toLowerCase()))}<p class="text-xs text-ink-muted">No base-rate models match this search.</p>{/if}
+      <p class="text-xs text-ink-muted mb-1.5" aria-live="polite">{rows.filter(row => matchesPricingFilter(row.name)).length} of {rows.length} base-rate models · Codex rows are in credits (baseline ~$0.04/credit); Claude, Gemini, and Antigravity rows are in USD.</p>
+      {#if !rows.some(row => matchesPricingFilter(row.name))}<p class="text-xs text-ink-muted">No base-rate models match this filter.</p>{/if}
       <!-- Rate table -->
-      <div class="overflow-x-auto">
-        <table class="w-full text-xs border-collapse bg-card rounded-lg overflow-hidden">
-          <thead>
+      <div class="overflow-auto max-h-[62vh] rounded-lg border border-edge">
+        <table class="w-full text-xs border-collapse bg-card">
+          <thead class="sticky top-0 z-10 bg-panel shadow-[0_1px_0_var(--border)]">
             <tr class="border-b border-edge">
               <th class="text-left px-3 py-2 text-ink-muted font-medium">Model</th>
-              <th class="text-right px-3 py-2 text-ink-muted font-medium">Input $/1M</th>
-              <th class="text-right px-3 py-2 text-ink-muted font-medium">Cached $/1M</th>
-              <th class="text-right px-3 py-2 text-ink-muted font-medium" title="Standard cache-write rate. For Claude, this is the five-minute rate and the estimate for writes with unknown duration. A blank uses the input rate.">Cache write /1M</th>
-              <th class="text-right px-3 py-2 text-ink-muted font-medium" title="Claude one-hour cache-write rate. A blank estimates these writes at the standard cache-write rate.">Claude 1h write /1M</th>
-              <th class="text-right px-3 py-2 text-ink-muted font-medium">Output $/1M</th>
-              <th class="text-right px-3 py-2 text-ink-muted font-medium">Reasoning $/1M</th>
+              <th class="text-left px-2 py-2 text-ink-muted font-medium">Unit</th>
+              <th class="text-right px-3 py-2 text-ink-muted font-medium">Input / 1M</th>
+              <th class="text-right px-3 py-2 text-ink-muted font-medium">Cached / 1M</th>
+              <th class="text-right px-3 py-2 text-ink-muted font-medium" title="Standard cache-write rate. For Claude, this is the five-minute rate and the estimate for writes with unknown duration. A blank uses the input rate.">Cache write / 1M</th>
+              <th class="text-right px-3 py-2 text-ink-muted font-medium" title="Claude one-hour cache-write rate. A blank estimates these writes at the standard cache-write rate.">Claude 1h write / 1M</th>
+              <th class="text-right px-3 py-2 text-ink-muted font-medium">Output / 1M</th>
+              <th class="text-right px-3 py-2 text-ink-muted font-medium">Reasoning / 1M</th>
               <th class="px-3 py-2"></th>
             </tr>
           </thead>
           <tbody>
               {#each rows as row, i (row.name)}
-              <tr class="border-b border-edgerow" hidden={!!pricingSearch.trim() && !row.name.toLowerCase().includes(pricingSearch.trim().toLowerCase())}>
+              {@const unit = rowUnit(row.name)}
+              {@const hasThreshold = pricingCatalog.conditional_modifiers.some((m) => m.model === row.name && m.condition.kind === 'request_input_token_threshold')}
+              <tr class="border-b border-edgerow" hidden={!matchesPricingFilter(row.name)}>
                 <td class="px-3 py-1.5 font-mono text-ink-2">{row.name}
+                  {#if hasThreshold}
+                    <span class="ml-1 inline-block px-1 py-px rounded-sm bg-amber-500/10 border border-amber-500/30 text-amber-500 font-sans text-[10px]" title="Has request-size tiered multiplier in the effective-dated catalog below">tiered</span>
+                  {/if}
                   {#if upgradeReview.includes(`models/${row.name}`)}
                     <span class="block text-xs font-sans text-amber-600">Retained · review needed</span>
                   {:else if rateProvenance[`models/${row.name}`] && safeHttpsUrl(rateProvenance[`models/${row.name}`].source_url)}
                     {@const safeProvUrl = safeHttpsUrl(rateProvenance[`models/${row.name}`].source_url)!}
                     <a class="block text-xs font-sans text-ink-faint underline" href={safeProvUrl} target="_blank" rel="noopener noreferrer" onclick={(event) => { event.preventDefault(); void openUrl(safeProvUrl).catch(() => {}); }} title={rateProvenance[`models/${row.name}`].evidence}>Evidence {rateProvenance[`models/${row.name}`].verified_at.slice(0, 10)}</a>
                   {/if}
+                </td>
+                <td class="px-2 py-1.5 whitespace-nowrap">
+                  <span
+                    class="px-1.5 py-0.5 rounded-full text-[10px] font-medium border {unit === 'credits' ? 'bg-accent-chipbg text-accent-chipfg border-edge' : 'bg-(--positive-chip-bg) text-pos border-(--positive-chip-border)'}"
+                    title={unit === 'credits' ? 'Codex credits (baseline ~$0.04 per credit; not USD)' : 'US dollars per 1M tokens'}
+                  >{unit}</span>
                 </td>
                 <td class="px-3 py-1.5">
                   <input
@@ -1857,7 +1916,7 @@
                     type="number"
                     min="0"
                     step="0.001"
-                    placeholder="unknown"
+                    placeholder="—"
                     aria-label={"Claude 1-hour cache-write rate for " + row.name}
                     bind:value={row.cache_creation_1h_input}
                     oninput={markDirty}
@@ -1911,6 +1970,7 @@
                   class="w-full bg-app border border-edge rounded-sm px-2 py-0.5 text-ink placeholder-ink-faint focus:outline-hidden focus:ring-1 focus:ring-(--accent) font-mono text-xs"
                 />
               </td>
+              <td class="px-2 py-1.5 text-[10px] text-ink-faint whitespace-nowrap">{newName.trim() ? rowUnit(newName) : 'auto'}</td>
               <td class="px-3 py-1.5">
                 <input
                   type="number"
@@ -1976,7 +2036,8 @@
               <td class="px-3 py-1.5 text-center">
                 <button
                   onclick={addModel}
-                  class="text-xs px-2 py-0.5 rounded-sm bg-accent-tab hover:opacity-90 text-white transition-colors"
+                  disabled={!newName.trim()}
+                  class="text-xs px-2 py-0.5 rounded-sm bg-accent-tab hover:opacity-90 disabled:opacity-40 disabled:cursor-not-allowed text-white transition-colors"
                 >
                   Add
                 </button>
@@ -2004,6 +2065,9 @@
             {#each pricingCatalog.rate_periods.filter(rule => rule.model === model) as period (period.id)}
               <div class="pt-2 text-[11px] text-ink-2">
                 <div class="font-medium text-ink">Base rate · {fmtPricingSurface(period.surface)}</div>
+                <div class="mt-0.5 font-mono text-ink-2">
+                  In {period.rate.input} · Cached {period.rate.cached_input}{#if period.rate.cache_creation_input != null} · Write {period.rate.cache_creation_input}{/if} · Out {period.rate.output} {period.surface.includes('usd') ? 'USD' : 'credits'}/1M
+                </div>
                 <div class="mt-0.5 font-mono text-ink-faint break-all">{period.id}</div>
                 <div class="mt-0.5 text-ink-faint">Applies {fmtPricingWindow(period.from, period.to)} · verified {period.provenance.verified_at.slice(0, 10)} UTC</div>
                 <div class="mt-0.5">

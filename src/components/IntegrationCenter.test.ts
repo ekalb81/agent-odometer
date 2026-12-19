@@ -24,7 +24,7 @@ describe('Integration Center evidence boundaries', () => {
     await screen.findByText('Matching entry');
     expect(screen.getAllByText('Not verified working')).toHaveLength(2);
     expect(screen.getAllByText('No successful client call observed')).toHaveLength(2);
-    expect(screen.getAllByText('unknown')).toHaveLength(8);
+    expect(screen.getAllByText('Not tested')).toHaveLength(8);
   });
   it('preview requires an explicit apply and selected scope reaches Rust', async () => {
     ipc.previewIntegrationChange.mockResolvedValue({ id: 'test-preview', client: 'codex', scope: 'user', action: 'install', configuration_path: '/synthetic/config', entry_preview: 'ONLY THE SELECTED ENTRY', warning: 'Restart required.' });
@@ -50,7 +50,7 @@ describe('Integration Center evidence boundaries', () => {
     const fixture = integrationFixture();
     fixture.activity.push({ timestamp: '2026-09-01T13:00:00Z', initialized_at: '2026-09-01T12:59:59Z', client: 'codex', client_version: '1.2.3', identity_authority: 'self_reported', tool: 'usage_report', duration_ms: 2, success: true, error_code: null, result_bytes: 512, result_rows: 2, schema_version: 1, fallback_or_unavailable: false });
     ipc.getIntegrationStatus.mockResolvedValue(fixture); render(IntegrationCenter);
-    await screen.findByText('Unverified; reported call 2026-09-01T13:00:00Z');
+    await screen.findByText(/Unverified; reported call/);
     expect(screen.getAllByText(/Supported-client agent-task proof: not verified/)).toHaveLength(2);
     expect(screen.getAllByText('Not verified working')).toHaveLength(2);
   });
@@ -118,7 +118,7 @@ describe('Integration Center evidence boundaries', () => {
     const card = await screen.findByRole('article', { name: 'Codex integration' });
     await user.click(within(card).getByRole('button', { name: 'Copy server command' }));
     expect(await screen.findByRole('alert')).toHaveTextContent('Select and copy the displayed text');
-    await user.click(within(card).getByRole('button', { name: 'Open configuration location' }));
+    await user.click(within(card).getByRole('button', { name: 'Open configuration' }));
     expect(await screen.findByRole('alert')).toHaveTextContent('Directory unavailable');
     expect(ipc.openIntegrationConfiguration).toHaveBeenCalledWith('codex', 'user', null);
     expect(ipc.applyIntegrationChange).not.toHaveBeenCalled();

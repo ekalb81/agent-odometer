@@ -1,9 +1,10 @@
 <script lang="ts">
   import { onMount, tick } from 'svelte';
   import { getTranscriptPage, getRecordBookmarks, editRecordBookmark, findTranscriptTool, findTranscriptChild } from '../lib/ipc';
+  import { formatShortDateTime } from '../lib/format';
   import { organizationStore } from '../lib/stores/organization.svelte';
   import type { TranscriptCursor, TranscriptPage, TranscriptRecord, RecordBookmark, RecordBookmarkList, TranscriptStamp, TranscriptToolAnchor } from '../lib/types';
-  let { sessionId, recordId = null, blockIndex = null, embedded = false, onclose }: { sessionId: string; recordId?: string | null; blockIndex?: number | null; embedded?: boolean; onclose: () => void } = $props();
+  let { sessionId, sessionTitle = null, recordId = null, blockIndex = null, embedded = false, onclose }: { sessionId: string; sessionTitle?: string | null; recordId?: string | null; blockIndex?: number | null; embedded?: boolean; onclose: () => void } = $props();
   let dialog: HTMLElement;
   let page = $state<TranscriptPage | null>(null);
   let loading = $state(false);
@@ -215,7 +216,7 @@
 <svelte:element this={embedded ? 'section' : 'dialog'} role={embedded ? 'group' : 'dialog'} class="inspector-surface" class:embedded bind:this={dialog} onclose={onclose} onkeydown={(event: KeyboardEvent) => { if (event.key === 'Escape') { event.stopPropagation(); if (embedded) { event.preventDefault(); onclose(); } } }} aria-labelledby={`transcript-heading-${sessionId}`}>
   <div class="inspector">
     <header>
-      <div><h2 tabindex="-1" id={`transcript-heading-${sessionId}`}>Transcript inspector</h2><p>Source order · loaded only while this inspector is open</p>{#if activeSession !== sessionId}<p>Spawned agent transcript</p>{/if}</div>
+      <div><h2 tabindex="-1" id={`transcript-heading-${sessionId}`}>Transcript inspector{#if sessionTitle} · {sessionTitle}{/if}</h2><p>Source order · loaded only while this inspector is open</p>{#if activeSession !== sessionId}<p>Spawned agent transcript</p>{/if}</div>
       <button type="button" onclick={() => embedded ? onclose() : (dialog as HTMLDialogElement).close()}>Close inspector</button>
     </header>
     <form onsubmit={(event) => { event.preventDefault(); void jump(anchor); }}>
@@ -259,11 +260,14 @@
       {#each page?.records ?? [] as record (record.id)}
         <article id={`transcript-${record.id}`} tabindex="-1" class:selected={selected === record.id}>
           <div class="record-heading">
-            <button type="button" aria-expanded={expanded.has(record.id)} onclick={() => toggle(record.id)}>{expanded.has(record.id) ? 'Collapse' : 'Expand'} {title(record)}</button>
-            <span>{record.presentation?.timestamp ?? 'Timestamp not recorded'}</span>
+            <div class="record-actions">
+              <button type="button" aria-expanded={expanded.has(record.id)} onclick={() => toggle(record.id)}>{expanded.has(record.id) ? 'Collapse' : 'Expand'} {title(record)}</button>
+              <button type="button" onclick={() => { selected = record.id; anchor = record.id; }}>Select anchor</button>
+              {#if !embedded}<button type="button" disabled={!bookmarks || bookmarkLoading || bookmarkBusy || loading || !record.raw_json} onclick={() => void setBookmark(record.id, !savedBookmarks.some(row => row.identity.anchor === record.id))}>{savedBookmarks.some(row => row.identity.anchor === record.id) ? 'Remove record bookmark' : 'Bookmark record'}</button>{/if}
+              <code class="anchor-code">{record.id}</code>
+            </div>
+            <span>{record.presentation?.timestamp ? formatShortDateTime(record.presentation.timestamp) : 'Timestamp not recorded'}</span>
           </div>
-          <p class="anchor"><button type="button" onclick={() => { selected = record.id; anchor = record.id; }}>Select anchor</button> <code>{record.id}</code></p>
-          {#if !embedded}<button type="button" disabled={!bookmarks || bookmarkLoading || bookmarkBusy || loading || !record.raw_json} onclick={() => void setBookmark(record.id, !savedBookmarks.some(row => row.identity.anchor === record.id))}>{savedBookmarks.some(row => row.identity.anchor === record.id) ? 'Remove record bookmark' : 'Bookmark record'}</button>{/if}
           {#if record.issue}<p role="status">{issueLabel(record.issue)} · payload unavailable</p>{/if}
           {#if expanded.has(record.id)}
             {#each record.presentation?.blocks ?? [] as block, index (index)}
@@ -303,10 +307,12 @@
   header, form, .toolbar { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; padding: 10px 14px; border-bottom: 1px solid var(--border); }
   header { justify-content: space-between; }
   h2 { font-weight: 600; font-size: 16px; } h3, h4 { font-weight: 600; }
-  p { margin: 5px 0; } header p, .record-heading span, .anchor { color: var(--muted); font-size: 11px; }
+  p { margin: 5px 0; } header p, .record-heading span { color: var(--muted); font-size: 11px; }
   label { display: flex; align-items: center; gap: 8px; flex: 1; min-width: 180px; }
   input { min-width: 0; flex: 1; padding: 5px; border: 1px solid var(--border); border-radius: 4px; }
-  button { color: var(--accent); border: 1px solid var(--border); background: var(--card); border-radius: 4px; padding: 4px 8px; } button:disabled { opacity: .45; }
+  button { color: var(--accent-action, var(--accent-cost)); border: 1px solid var(--border); background: var(--card); border-radius: 4px; padding: 3px 8px; font-weight: 500; } button:disabled { color: var(--faint); background: var(--bg); opacity: .7; cursor: not-allowed; }
+  .record-actions { display: flex; align-items: center; flex-wrap: wrap; gap: 6px; min-width: 0; }
+  .anchor-code { font-size: 10px; color: var(--muted); }
   button:focus-visible, input:focus-visible, article:focus-visible, .block:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
   .records { overflow: auto; padding: 12px; min-height: 0; }
   .bookmarks { flex-shrink: 0; padding: 8px 14px; border-bottom: 1px solid var(--border); max-height: 220px; overflow: auto; }
@@ -315,7 +321,7 @@
   article { padding: 10px; border: 1px solid var(--border); border-radius: 6px; margin-bottom: 8px; background: var(--card); }
   article.selected { border-color: var(--accent); }
   .record-heading { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 8px; }
-  .anchor, code { overflow-wrap: anywhere; }
+  code { overflow-wrap: anywhere; }
   .block { border-top: 1px solid var(--border); margin-top: 8px; padding-top: 8px; }
   pre { white-space: pre-wrap; overflow-wrap: anywhere; font-family: var(--font-mono); margin-top: 6px; padding: 8px; background: var(--panel); max-height: 400px; overflow: auto; }
   .replacement { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; } summary { cursor: pointer; margin-top: 8px; }

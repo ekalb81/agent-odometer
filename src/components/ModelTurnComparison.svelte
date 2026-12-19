@@ -122,7 +122,7 @@
     {:else}
       <p>{count.format(report.samples.length)} eligible / {count.format(report.examined)} examined turns · {count.format(report.sessions)} sessions checked · {refreshedAt}</p>
       <dl class="flex flex-wrap gap-x-4 gap-y-1 text-ink-muted" aria-label="Exclusion counts">
-        {#each labels as [key, label] (key)}
+        {#each labels.filter(([key]) => report!.exclusions[key] > 0) as [key, label] (key)}
           <div class="flex gap-1"><dt>{label}</dt><dd class="font-mono text-ink">{count.format(report.exclusions[key])}</dd></div>
         {/each}
       </dl>

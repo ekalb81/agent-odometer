@@ -7960,6 +7960,13 @@ mod tests {
         store.mark_path_missing(&path).unwrap();
         let preview = store.preview_purge(now).unwrap();
         assert_eq!(preview.sessions, 1);
+        assert_eq!(preview.sample_sessions.len(), 1);
+        assert!(!preview.sample_sessions[0].title.is_empty());
+        assert!(!preview.sample_sessions[0].harness.is_empty());
+        assert_eq!(
+            preview.sample_sessions[0].total_tokens,
+            original.tokens_total.total_tokens
+        );
         let purged = store.purge_retained(&preview, now).unwrap();
         assert_eq!(purged.removed_keys, vec![observed.key.clone()]);
         assert!(!store.has_complete_coverage().unwrap());

@@ -120,7 +120,7 @@
       {:else if !projects.length}
         <p class="text-ink-muted">No projects match the current session filters.</p>
       {:else if project}
-        <p class="text-ink-muted">Uses the current provider, session, and date filters. Branch and directory labels come from recorded Claude Code metadata.</p>
+        <p class="text-ink-muted">Uses the current provider, session, and date filters. Branch and directory labels come from recorded session metadata where the provider supplies them.</p>
         {#if coverage.state === 'partial'}
           <p class="text-ink-muted" role="status">History coverage is partial. Totals reflect recorded usage.</p>
         {:else if coverage.state === 'pending'}

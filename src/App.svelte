@@ -467,10 +467,31 @@
     let label = `Rate card v${r.version}`;
     if (r.fetched_at) {
       const d = new Date(r.fetched_at);
-      if (!isNaN(d.getTime())) label += ` · fetched ${MONTHS[d.getMonth()]} ${d.getDate()}`;
+      if (!isNaN(d.getTime())) label += ` · bundled ${MONTHS[d.getUTCMonth()]} ${d.getUTCDate()}`;
     }
     return label;
   })());
+
+  const rateCardNotice = $derived((() => {
+    const r = $rates;
+    if (!r) return null;
+    const now = Date.now();
+    const soonMs = 30 * 86_400_000;
+    const expiries = [
+      ...Object.values(r.flat_rate_expires_at ?? {}),
+      ...Object.values(r.floating_model_aliases ?? {}).map((a) => a.expires_at),
+    ]
+      .map((s) => Date.parse(s))
+      .filter((t) => Number.isFinite(t));
+    if (expiries.some((t) => t > now && t - now <= soonMs)) return 'Rates expiring soon';
+    if (r.fetched_at) {
+      const fetched = Date.parse(r.fetched_at);
+      if (Number.isFinite(fetched) && now - fetched > 60 * 86_400_000) return 'Rates >60d old';
+    }
+    return null;
+  })());
+
+  let dismissedUpdateVersion = $state<string | null>(null);
 
   onMount(() => {
     let disposed = false;
@@ -671,7 +692,7 @@
   data-visual-scenario={visualScenario ?? undefined}
 >
   <!-- Update banner -->
-  {#if updaterStore.available}
+  {#if updaterStore.available && dismissedUpdateVersion !== updaterStore.available.version}
     <div class="flex items-center justify-center gap-3 px-4 py-1.5 bg-chrome border-b border-edge text-xs text-ink-2 shrink-0">
       {#if updaterStore.phase === 'installing'}
         <span>
@@ -687,6 +708,12 @@
           class="px-2.5 py-0.5 rounded-lg bg-accent-tab text-white text-xs font-medium hover:opacity-90 transition-opacity"
         >
           Update &amp; restart
+        </button>
+        <button
+          onclick={() => (dismissedUpdateVersion = updaterStore.available?.version ?? null)}
+          class="px-2 py-0.5 rounded-sm text-xs text-ink-muted hover:text-ink transition-colors"
+        >
+          Later
         </button>
         {#if updaterStore.phase === 'error'}
           <span class="text-xs text-red-400">Install failed — see console; you can retry.</span>
@@ -706,7 +733,7 @@
       {:else}
         <span>
           That scan took {Math.round((scanStore.status.elapsed_ms ?? 0) / 1000)}s — antivirus scanning of session files is usually the biggest cost.
-          You can exclude your session folders (Codex + Claude Code data only) from Windows Defender.
+          You can exclude your session folders (Codex, Claude Code, Gemini CLI &amp; Antigravity data) from Windows Defender.
         </span>
         <button
           onclick={requestDefenderExclusion}
@@ -863,7 +890,17 @@
       <span>Last event {lastEventLabel}</span>
     {/if}
     {#if rateCardLabel}
-      <span class="ml-auto font-mono">{rateCardLabel}</span>
+      <span class="ml-auto flex items-center gap-2 font-mono">
+        {#if rateCardNotice}
+          <button
+            type="button"
+            onclick={() => openSettings('pricing')}
+            class="px-1.5 py-px rounded-full text-[10px] font-sans font-semibold bg-amber-500/15 text-amber-500 border border-amber-500/30 hover:opacity-90"
+            title="Review bundled rate card and upcoming expiries in Settings → Pricing"
+          >{rateCardNotice}</button>
+        {/if}
+        <span>{rateCardLabel}</span>
+      </span>
     {/if}
   </footer>
 </div>

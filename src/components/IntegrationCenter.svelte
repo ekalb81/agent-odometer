@@ -1,5 +1,6 @@
 <script lang="ts">
   import { getIntegrationStatus, previewIntegrationChange, applyIntegrationChange, testIntegrationClient, openIntegrationConfiguration } from '../lib/ipc';
+  import { formatShortDateTime } from '../lib/format';
   import type { IntegrationClient, IntegrationScope, IntegrationChange, IntegrationCenterReport, IntegrationPreview, IntegrationVerifyReport, IntegrationClientCard } from '../lib/types';
 
   let scope = $state<IntegrationScope>('user');
@@ -67,6 +68,10 @@
     freshSince = { ...freshSince, [card.client]: new Date().toISOString() };
     notice = `Restart ${names[card.client]} and start a new task with the sample instructions. Refresh activity afterward. Self-reported client metadata is observational evidence, not authenticated identity.`;
   }
+  function formatCode(code: string): string {
+    const label = code.replaceAll('_', ' ');
+    return label.charAt(0).toUpperCase() + label.slice(1);
+  }
 </script>
 
 <section aria-labelledby="integration-heading" class="space-y-3 max-w-3xl">
@@ -94,7 +99,7 @@
       <p class="text-xs text-amber-600">{report.status.coverage_complete === false ? 'Partial history — recorded totals exclude purged or unrecovered historical usage.' : 'History coverage unavailable — recorded totals are not verified complete.'}</p>
     {/if}
     {#each report.status.diagnostics as diagnostic}
-      <p class="text-xs text-amber-500"><code>{diagnostic.code}</code>: {diagnostic.evidence} {diagnostic.next_action}</p>
+      <p class="text-xs text-amber-500"><span class="inline-block mr-1.5 px-1.5 py-px rounded-sm bg-amber-500/10 border border-amber-500/30 font-medium text-[10px]">{formatCode(diagnostic.code)}</span>{diagnostic.evidence} {diagnostic.next_action}</p>
     {/each}
     {#each report.cards as card}
       {@const verification = tests[card.client]}
@@ -105,30 +110,32 @@
         <dl class="grid grid-cols-2 sm:grid-cols-4 gap-3 text-xs">
           <div><dt class="text-ink-faint">Installed</dt><dd>{card.installed ? card.version : card.executable ? 'Version unverified' : 'Not installed'}</dd></div>
           <div><dt class="text-ink-faint">Configured</dt><dd>{card.configured ? 'Matching entry' : 'Not configured'}</dd></div>
-          <div><dt class="text-ink-faint">Launchable</dt><dd>{check(card.client, 'mcp_launch')?.status ?? 'unknown'}</dd></div>
-          <div><dt class="text-ink-faint">Connected</dt><dd>{check(card.client, 'mcp_initialize')?.status ?? 'unknown'}</dd></div>
-          <div><dt class="text-ink-faint">Tools exposed</dt><dd>{check(card.client, 'mcp_tools')?.status ?? 'unknown'}</dd></div>
-          <div><dt class="text-ink-faint">Data ready</dt><dd>{report.status.ledger_available ? check(card.client, 'mcp_query')?.status ?? 'unknown' : 'unavailable'}</dd></div>
-          <div><dt class="text-ink-faint">Actively used</dt><dd>{used ? `Unverified; reported call ${used.timestamp}` : 'No successful client call observed'}</dd></div>
+          <div><dt class="text-ink-faint">Launchable</dt><dd>{check(card.client, 'mcp_launch')?.status ?? 'Not tested'}</dd></div>
+          <div><dt class="text-ink-faint">Connected</dt><dd>{check(card.client, 'mcp_initialize')?.status ?? 'Not tested'}</dd></div>
+          <div><dt class="text-ink-faint">Tools exposed</dt><dd>{check(card.client, 'mcp_tools')?.status ?? 'Not tested'}</dd></div>
+          <div><dt class="text-ink-faint">Data ready</dt><dd>{report.status.ledger_available ? check(card.client, 'mcp_query')?.status ?? 'Not tested' : 'unavailable'}</dd></div>
+          <div><dt class="text-ink-faint">Actively used</dt><dd>{used ? `Unverified; reported call ${formatShortDateTime(used.timestamp)}` : 'No successful client call observed'}</dd></div>
           <div><dt class="text-ink-faint">Reported initialization</dt><dd>{fresh ? 'Call reported after new initialization' : freshSince[card.client] ? 'Awaiting reported call after initialization' : 'Not observed'}</dd></div>
         </dl>
         <p class="text-xs text-ink-faint">Launch, handshake, catalog and canary are direct server checks. Actual client loading requires a fresh task. Client identity in activity is self-reported.</p>
         <p class="text-xs text-amber-500">Supported-client agent-task proof: {report.supported_client_task_proof.replaceAll('_', ' ')}. Reported activity cannot authenticate the client or prove an actual agent task.</p>
-        {#if used}<p class="text-xs text-ink-faint">Last observed successful client initialization: {used.initialized_at}. Last call: {used.tool}.</p>{/if}
+        {#if used}<p class="text-xs text-ink-faint">Last observed successful client initialization: {formatShortDateTime(used.initialized_at)}. Last call: {used.tool}.</p>{/if}
         <div class="flex flex-wrap gap-2 text-xs">
-          <button class="border border-edge rounded-sm px-3 py-2" disabled={busy} onclick={() => prepare(card.client, 'install')}>{card.managed ? 'Preview repair' : 'Preview setup'}</button>
-          <button class="border border-edge rounded-sm px-3 py-2" disabled={busy || !card.configured} onclick={() => test(card.client)}>Test now</button>
-          <button class="border border-edge rounded-sm px-3 py-2" onclick={() => copy(card.manual_command)}>Copy server command</button>
-          <button class="border border-edge rounded-sm px-3 py-2" onclick={() => copy(card.instructions)}>Copy instructions</button>
-          <button class="border border-edge rounded-sm px-3 py-2" onclick={() => openConfiguration(card.client)}>Open configuration location</button>
-          <button class="border border-edge rounded-sm px-3 py-2" onclick={() => copy(`---\nname: odometer-analytics\ndescription: Read local observed agent usage through Odometer MCP tools.\n---\n\n${card.instructions}`)}>Copy optional SKILL.md</button>
-          <button class="border border-edge rounded-sm px-3 py-2" disabled={!card.configured} onclick={() => freshTask(card)}>Start fresh-task verification</button>
-          <button class="border border-edge rounded-sm px-3 py-2" disabled={busy || !card.managed} onclick={() => prepare(card.client, 'remove')}>Preview removal</button>
-          <button class="border border-edge rounded-sm px-3 py-2" disabled={busy || !card.restore_available} onclick={() => prepare(card.client, 'restore')}>Preview restore</button>
+          <button class="px-3 py-1.5 rounded-sm bg-accent-tab text-white font-medium hover:opacity-90 disabled:opacity-45" disabled={busy} onclick={() => prepare(card.client, 'install')}>{card.managed ? 'Preview repair' : 'Preview setup'}</button>
+          <button class="border border-edge rounded-sm px-3 py-1.5 bg-app hover:bg-(--row-hover) disabled:opacity-45" disabled={busy || !card.configured} onclick={() => test(card.client)}>Test now</button>
+          <button class="border border-edge rounded-sm px-3 py-1.5 bg-app hover:bg-(--row-hover)" onclick={() => openConfiguration(card.client)}>Open configuration</button>
         </div>
-        {#if card.diagnostic}<p class="text-xs text-amber-500">{card.diagnostic.code}: {card.diagnostic.evidence} {card.diagnostic.next_action}</p>{/if}
+        {#if card.diagnostic}<p class="text-xs text-amber-500"><span class="inline-block mr-1.5 px-1.5 py-px rounded-sm bg-amber-500/10 border border-amber-500/30 font-medium text-[10px]">{formatCode(card.diagnostic.code)}</span>{card.diagnostic.evidence} {card.diagnostic.next_action}</p>{/if}
         {#if verification}<ul class="space-y-1 text-xs">{#each verification.checks as step}<li>{step.status}: {step.detail}</li>{/each}</ul>{/if}
-        <details class="text-xs"><summary class="cursor-pointer text-ink-2">Manual setup, configuration location and instructions</summary>
+        <details class="text-xs"><summary class="cursor-pointer text-ink-2">Manual setup, advanced actions and instructions</summary>
+          <div class="mt-2 flex flex-wrap gap-2">
+            <button class="border border-edge rounded-sm px-2.5 py-1 bg-app hover:bg-(--row-hover)" onclick={() => copy(card.manual_command)}>Copy server command</button>
+            <button class="border border-edge rounded-sm px-2.5 py-1 bg-app hover:bg-(--row-hover)" onclick={() => copy(card.instructions)}>Copy instructions</button>
+            <button class="border border-edge rounded-sm px-2.5 py-1 bg-app hover:bg-(--row-hover)" onclick={() => copy(`---\nname: odometer-analytics\ndescription: Read local observed agent usage through Odometer MCP tools.\n---\n\n${card.instructions}`)}>Copy optional SKILL.md</button>
+            <button class="border border-edge rounded-sm px-2.5 py-1 bg-app hover:bg-(--row-hover) disabled:opacity-45" disabled={!card.configured} onclick={() => freshTask(card)}>Start fresh-task verification</button>
+            <button class="border border-edge rounded-sm px-2.5 py-1 bg-app hover:bg-(--row-hover) disabled:opacity-45" disabled={busy || !card.managed} onclick={() => prepare(card.client, 'remove')}>Preview removal</button>
+            <button class="border border-edge rounded-sm px-2.5 py-1 bg-app hover:bg-(--row-hover) disabled:opacity-45" disabled={busy || !card.restore_available} onclick={() => prepare(card.client, 'restore')}>Preview restore</button>
+          </div>
           <p class="mt-2 break-all">Configuration: {card.configuration_path}</p>
           <pre class="mt-2 whitespace-pre-wrap break-all">{card.manual_command}</pre>
           <p class="mt-2 whitespace-pre-wrap">{card.instructions}</p>
@@ -141,12 +148,12 @@
       <p>Sample task: Call odometer_status, then usage_report and workflow_metrics for the same UTC week. Explain incomplete coverage before proposing an observational optimization experiment.</p>
     </article>
     {@const canary = report.activity.filter((entry) => entry.success && entry.tool === 'odometer_status' && entry.ledger_available === true && entry.schema_version === report?.status.schema_version).at(-1)}
-    <p class="text-xs text-ink-faint">Last successful server status canary: {canary?.timestamp ?? 'not observed'}.</p>
+    <p class="text-xs text-ink-faint">Last successful server status canary: {canary?.timestamp ? formatShortDateTime(canary.timestamp) : 'not observed'}.</p>
     <details class="text-xs"><summary class="cursor-pointer text-ink-2">Recent local MCP activity</summary>
       <p class="my-2 text-ink-faint">At most 100 calls. No prompts, arguments, session IDs, paths, results or credentials are retained. Verifier calls do not prove client use.</p>
       {#if !report.activity_available}<p role="status">Activity unavailable; absence does not prove no use.</p>
       {:else if report.activity.length === 0}<p>No calls observed.</p>
-      {:else}<ul class="space-y-2">{#each [...report.activity].reverse() as entry}<li>{entry.timestamp} · {entry.client} (self-reported) · {entry.tool} · {entry.success ? 'success' : entry.error_code ?? 'failed'} · {entry.duration_ms}ms · {entry.result_bytes} bytes{entry.result_rows === null ? '' : ` · ${entry.result_rows} rows`}{entry.fallback_or_unavailable ? ' · incomplete pricing evidence' : ''}</li>{/each}</ul>{/if}
+      {:else}<ul class="space-y-2">{#each [...report.activity].reverse() as entry}<li>{formatShortDateTime(entry.timestamp)} · {entry.client} (self-reported) · {entry.tool} · {entry.success ? 'success' : entry.error_code ?? 'failed'} · {entry.duration_ms}ms · {entry.result_bytes} bytes{entry.result_rows === null ? '' : ` · ${entry.result_rows} rows`}{entry.fallback_or_unavailable ? ' · incomplete pricing evidence' : ''}</li>{/each}</ul>{/if}
     </details>
     <p class="text-xs text-ink-faint">{report.status.pricing_authority} {report.status.quota_authority}</p>
   {/if}

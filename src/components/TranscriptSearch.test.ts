@@ -15,7 +15,7 @@ beforeEach(() => {
 });
 async function run(): Promise<void> {
   await userEvent.type(screen.getByLabelText('Find text'), 'needle');
-  await userEvent.click(screen.getByRole('button', { name: 'Search from start' }));
+  await userEvent.click(screen.getByRole('button', { name: 'Search' }));
 }
 it('keeps tool scopes off by default and uses explicit choices in the typed request', async () => {
   render(TranscriptSearch, { sessionId: 'session-a', onclose: vi.fn() });
@@ -24,11 +24,11 @@ it('keeps tool scopes off by default and uses explicit choices in the typed requ
   expect(mocks.searchSessionContent).toHaveBeenLastCalledWith({ session_id: 'session-a', query: 'needle', scope: { conversation: true, tool_calls: false, tool_results: false }, cursor: null });
   await userEvent.click(screen.getByLabelText('Tool call arguments'));
   expect(screen.queryByText('Source record matches')).not.toBeInTheDocument();
-  await userEvent.click(screen.getByRole('button', { name: 'Search from start' }));
+  await userEvent.click(screen.getByRole('button', { name: 'Search' }));
   expect(mocks.searchSessionContent).toHaveBeenLastCalledWith(expect.objectContaining({ scope: { conversation: true, tool_calls: true, tool_results: false } }));
   await userEvent.click(screen.getByLabelText('Conversation messages'));
   await userEvent.click(screen.getByLabelText('Tool call arguments'));
-  expect(screen.getByRole('button', { name: 'Search from start' })).toBeDisabled();
+  expect(screen.getByRole('button', { name: 'Search' })).toBeDisabled();
 });
 it('highlights UTF-16 spans without rendering snippet markup', async () => {
   const { container } = render(TranscriptSearch, { sessionId: 'session-a', onclose: vi.fn() });
@@ -45,7 +45,7 @@ it('drops delayed results when query or session changes and clears already displ
   await userEvent.type(screen.getByLabelText('Find text'), ' changed');
   resolveFirst(page());
   await waitFor(() => expect(screen.queryByText('Source record matches')).not.toBeInTheDocument());
-  await userEvent.click(screen.getByRole('button', { name: 'Search from start' }));
+  await userEvent.click(screen.getByRole('button', { name: 'Search' }));
   await screen.findByText('Source record matches');
   await view.rerender({ sessionId: 'session-b', onclose: vi.fn() });
   await waitFor(() => expect(screen.getByLabelText('Find text')).toHaveValue(''));
@@ -121,7 +121,7 @@ it('narrows the captured date scope by provider and effective project before sen
   expect(screen.queryByText('Second session')).not.toBeInTheDocument();
   await userEvent.click(screen.getByLabelText('Tool results and errors'));
   expect(screen.queryByText('First session')).not.toBeInTheDocument();
-  await userEvent.click(screen.getByRole('button', { name: 'Search from start' }));
+  await userEvent.click(screen.getByRole('button', { name: 'Search' }));
   expect(mocks.searchAcrossSessionContent).toHaveBeenLastCalledWith(expect.objectContaining({ scope: { ...acrossScope, tool_results: true } }));
 });
 it('continues the same batch, reports incomplete coverage, and opens an exact hit from another session', async () => {
