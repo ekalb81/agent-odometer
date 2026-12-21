@@ -223,18 +223,23 @@ impl HistoryStore {
         {
             return Err(AccountingIntegrityError::Unverified.into());
         }
+        const MAX_SUMMARY_ROW_BYTES: usize = 8 * 1024 * 1024;
         // SQLite projects only accounting fields. Do not deserialize prompts,
         // turns, histories, or a full Session just to price a summary.
         let ranges = self
             .range_totals_multi_on(connection, control, fetched_keys, &[(None, None)])?
             .pop()
             .unwrap_or_default();
+        let fetched_json = serde_json::to_string(fetched_keys)?;
+        if fetched_json.len() > MAX_SUMMARY_ROW_BYTES {
+            return Err(AccountingIntegrityError::Unverified.into());
+        }
         let mut summary_stmt = connection.prepare(
-            "SELECT ss.summary_json,
+            "SELECT selected.value, ss.summary_json,
                     EXISTS(SELECT 1 FROM durable_token_events e WHERE e.session_key = d.session_key)
-             FROM durable_sessions d
-             LEFT JOIN session_summaries ss ON ss.session_key = d.session_key
-             WHERE d.session_key = ?1",
+             FROM json_each(?1) selected
+             JOIN durable_sessions d ON d.session_key = selected.value
+             LEFT JOIN session_summaries ss ON ss.session_key = d.session_key",
         )?;
         let mut fallback_stmt = connection.prepare(
             "SELECT json_object('tokens_total', json_extract(s.session_json, '$.tokens_total'),
@@ -245,16 +250,25 @@ impl HistoryStore {
                ON s.session_key = d.session_key AND s.version = d.current_snapshot_version
              WHERE d.session_key = ?1",
         )?;
-        let mut out = HashMap::new();
-        let mut bytes = 0usize;
-        for key in fetched_keys {
+        let mut out = HashMap::with_capacity(fetched_keys.len());
+        let mut rows = summary_stmt
+            .query([fetched_json.as_str()])
+            .map_err(|_| AccountingIntegrityError::Unverified)?;
+        while let Some(row) = rows
+            .next()
+            .map_err(|_| AccountingIntegrityError::Unverified)?
+        {
             control.consume_row()?;
-            let (summary_blob, has_events): (Option<Vec<u8>>, bool) = summary_stmt
-                .query_row([key], |row| Ok((row.get(0)?, row.get(1)?)))
-                .map_err(|_| AccountingIntegrityError::Unverified)?;
+            let (key, summary_blob, has_events): (String, Option<Vec<u8>>, bool) = (
+                row.get(0)
+                    .map_err(|_| AccountingIntegrityError::Unverified)?,
+                row.get(1)
+                    .map_err(|_| AccountingIntegrityError::Unverified)?,
+                row.get(2)
+                    .map_err(|_| AccountingIntegrityError::Unverified)?,
+            );
             let (fields, has_history) = if let Some(blob) = summary_blob {
-                bytes = bytes.saturating_add(blob.len());
-                if bytes > control.max_output_bytes {
+                if blob.len() > MAX_SUMMARY_ROW_BYTES {
                     return Err(AccountingIntegrityError::Unverified.into());
                 }
                 let parsed: AccountingSummary = serde_json::from_slice(&blob)
@@ -262,10 +276,9 @@ impl HistoryStore {
                 (parsed, has_events)
             } else {
                 let (raw, history_count): (String, i64) = fallback_stmt
-                    .query_row([key], |row| Ok((row.get(0)?, row.get(1)?)))
+                    .query_row([&key], |row| Ok((row.get(0)?, row.get(1)?)))
                     .map_err(|_| AccountingIntegrityError::Unverified)?;
-                bytes = bytes.saturating_add(raw.len());
-                if bytes > control.max_output_bytes {
+                if raw.len() > MAX_SUMMARY_ROW_BYTES {
                     return Err(AccountingIntegrityError::Unverified.into());
                 }
                 let parsed: AccountingSummary =
@@ -273,7 +286,7 @@ impl HistoryStore {
                 (parsed, history_count > 0)
             };
             let harness =
-                crate::query::provider_for_key(key).ok_or(AccountingIntegrityError::Unverified)?;
+                crate::query::provider_for_key(&key).ok_or(AccountingIntegrityError::Unverified)?;
             let buckets = if !has_history {
                 if !fields.buckets.is_empty() {
                     fields.buckets
@@ -292,12 +305,12 @@ impl HistoryStore {
                 }
             } else {
                 ranges
-                    .get(key)
+                    .get(&key)
                     .map(|range| range.buckets.clone())
                     .unwrap_or_default()
             };
             out.insert(
-                key.clone(),
+                key,
                 crate::query::SummaryPricing {
                     tokens: fields.tokens_total,
                     pricing: crate::query::price_surfaces(&buckets, harness.as_str(), rates, now),
@@ -324,6 +337,9 @@ impl HistoryStore {
                     category_totals: fields.category_totals,
                 },
             );
+        }
+        if out.len() != fetched_keys.len() {
+            return Err(AccountingIntegrityError::Unverified.into());
         }
         control
             .check()

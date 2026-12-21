@@ -469,6 +469,80 @@ fn integrity_oversized_snapshot_rejected_before_json_projection() {
         Some(&AccountingIntegrityError::Unverified)
     );
 }
+
+#[test]
+fn integrity_summary_prices_succeeds_when_cumulative_summary_blobs_exceed_max_output_bytes() {
+    let (_directory, mut store) = store();
+    let generation = store.begin_scan().unwrap();
+    let mut keys = Vec::new();
+    let mut expected = HashMap::new();
+    let rates = crate::rates::RateCard::default();
+    let now = timestamp("2026-01-03T00:00:00Z");
+    for (id, tokens) in [
+        ("bulk-summary-1", 10),
+        ("bulk-summary-2", 20),
+        ("bulk-summary-3", 30),
+    ] {
+        let fixture = session(id, tokens);
+        let key = store
+            .observe(Path::new(&format!("{id}.jsonl")), &fixture, generation)
+            .unwrap()
+            .key;
+        expected.insert(
+            key.clone(),
+            crate::query::price_summary(&crate::model::SessionSummary::of(&fixture), &rates, now),
+        );
+        keys.push(key);
+    }
+    let total_summary_bytes: i64 = store
+        .connection()
+        .unwrap()
+        .query_row(
+            "SELECT SUM(length(summary_json)) FROM session_summaries",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert!(total_summary_bytes > 256);
+    let mut control = QueryControl::default();
+    control.max_output_bytes = 256;
+    store.query_control = Some(control);
+    let prices = store
+        .accounting_summary_prices(&keys, &keys, &rates, now)
+        .unwrap();
+    assert_eq!(prices.len(), 3);
+    for key in &keys {
+        assert_eq!(
+            serde_json::to_value(&prices[key]).unwrap(),
+            serde_json::to_value(&expected[key]).unwrap()
+        );
+    }
+}
+
+#[test]
+fn integrity_oversized_single_summary_blob_fails_closed() {
+    let (_directory, store, keys) = integrity_pair();
+    store
+        .connection()
+        .unwrap()
+        .execute(
+            "UPDATE session_summaries SET summary_json=zeroblob(8388609) WHERE session_key=?1",
+            [&keys[0]],
+        )
+        .unwrap();
+    let error = store
+        .accounting_summary_prices(
+            &keys,
+            &keys,
+            &crate::rates::RateCard::load_bundled().unwrap(),
+            timestamp("2026-01-01T00:00:00Z"),
+        )
+        .unwrap_err();
+    assert_eq!(
+        error.downcast_ref::<AccountingIntegrityError>(),
+        Some(&AccountingIntegrityError::Unverified)
+    );
+}
 fn integrity_export_request(
     keys: Vec<String>,
     format: &str,

@@ -70,7 +70,8 @@ pub use organization::{
 
 pub(crate) const SCHEMA_VERSION: i64 = 19;
 const SNAPSHOT_FORMAT_VERSION: i64 = 2;
-const CODEX_RESPONSE_SNAPSHOT_FORMAT: i64 = 3;
+const PRIOR_CODEX_RESPONSE_SNAPSHOT_FORMAT: i64 = 3;
+const CODEX_RESPONSE_SNAPSHOT_FORMAT: i64 = 4;
 /// Rollup grain for the durable-ledger read path (#107): every hour bucket
 /// is `floor(timestamp_ms / HOUR_MS)`, an integer that both Rust and the
 /// migration's SQL use identically so the two never disagree on bucketing.
@@ -4833,7 +4834,7 @@ fn reconcile_session(
         let lacks_first_turn = !stored.turns.is_empty() && incoming.turns.is_empty();
         if (lacks_first_turn
             || !fingerprint_is_final
-            || (format_version == CODEX_RESPONSE_SNAPSHOT_FORMAT
+            || (format_version >= PRIOR_CODEX_RESPONSE_SNAPSHOT_FORMAT
                 && incoming.codex_usage_lineage.is_none()))
             && !stored.tokens_history.is_empty()
             && !incoming.tokens_history.is_empty()
@@ -4943,7 +4944,9 @@ fn reconcile_session(
                 })?;
                 let incoming_count = match format {
                     1 => legacy_token_events(incoming).count(),
-                    SNAPSHOT_FORMAT_VERSION => checkpoint_token_events(incoming).len(),
+                    SNAPSHOT_FORMAT_VERSION | PRIOR_CODEX_RESPONSE_SNAPSHOT_FORMAT => {
+                        checkpoint_token_events(incoming).len()
+                    }
                     _ => incoming.tokens_history.len(),
                 };
                 (provisional_metadata_matches(incoming, &stored)
@@ -5876,6 +5879,12 @@ fn store_snapshot(
                 }
                 if format == 1 {
                     verify_replaced_token_facts(transaction, key, legacy_token_events(incoming))?;
+                } else if format == PRIOR_CODEX_RESPONSE_SNAPSHOT_FORMAT {
+                    verify_replaced_token_facts(
+                        transaction,
+                        key,
+                        current.tokens_history.iter().map(Cow::Borrowed),
+                    )?;
                 } else {
                     verify_replaced_token_facts(
                         transaction,
@@ -5884,7 +5893,7 @@ fn store_snapshot(
                     )?;
                 }
                 clear_token_events(transaction, key)?;
-            } else if format == CODEX_RESPONSE_SNAPSHOT_FORMAT
+            } else if format >= PRIOR_CODEX_RESPONSE_SNAPSHOT_FORMAT
                 && incoming.codex_usage_lineage.is_none()
             {
                 // A stale source copy cannot write checkpoint-only facts over
@@ -6813,31 +6822,40 @@ fn source_histories_match(incoming: &Session, stored: &Session, stored_format: i
             .zip(legacy_token_events(stored))
             .all(|(left, right)| token_event_signature(&left) == token_event_signature(&right));
     }
-    match (&incoming.codex_usage_lineage, &stored.codex_usage_lineage) {
-        (Some(left), Some(right)) => {
+    if stored_format == CODEX_RESPONSE_SNAPSHOT_FORMAT {
+        if let (Some(left), Some(right)) =
+            (&incoming.codex_usage_lineage, &stored.codex_usage_lineage)
+        {
             let shared = incoming
                 .tokens_history
                 .len()
                 .min(stored.tokens_history.len());
-            left.response_ids
+            return left
+                .response_ids
                 .range(..shared)
                 .eq(right.response_ids.range(..shared))
-                && histories_share_lineage(&incoming.tokens_history, &stored.tokens_history)
+                && histories_share_lineage(&incoming.tokens_history, &stored.tokens_history);
         }
-        _ => histories_share_lineage(
-            checkpoint_token_events(incoming),
-            checkpoint_token_events(stored),
-        ),
     }
+    histories_share_lineage(
+        checkpoint_token_events(incoming),
+        checkpoint_token_events(stored),
+    )
 }
 
 fn checkpoint_upgrade_covers_snapshot(incoming: &Session, stored: &Session, format: i64) -> bool {
-    let checkpoint_count = if format == 1 {
-        legacy_token_events(incoming).count()
+    let (checkpoint_count, stored_count) = if format == 1 {
+        (
+            legacy_token_events(incoming).count(),
+            stored.tokens_history.len(),
+        )
     } else {
-        checkpoint_token_events(incoming).len()
+        (
+            checkpoint_token_events(incoming).len(),
+            checkpoint_token_events(stored).len(),
+        )
     };
-    checkpoint_count >= stored.tokens_history.len()
+    checkpoint_count >= stored_count
         && incoming.last_event_at >= stored.last_event_at
         && !(incoming.turns.is_empty() && !stored.turns.is_empty())
         && provisional_metadata_matches(incoming, stored)

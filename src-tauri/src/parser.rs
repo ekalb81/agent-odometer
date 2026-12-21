@@ -103,10 +103,14 @@ struct ResponseAccounting {
     copied_fork_baseline: TokenTotals,
     omitted_fork_baseline: Option<TokenTotals>,
     waiting_for_fork_owner: bool,
+    legacy_fork_owner_wait: bool,
+    seen_fork_checkpoint: bool,
+    inherited_turns: HashSet<String>,
 }
 
 struct PendingResponse {
     turn_id: String,
+    request_turn_id: String,
     usage: TokenTotals,
     thread_checkpoint: TokenTotals,
 }
@@ -496,9 +500,15 @@ impl SessionParser {
         tool_catalog.codex_dynamic_tools(&payload);
 
         // Codex v0.172.0 writes copied fork history before an explicit child
-        // thread-settings marker. Those legacy counts establish its baseline.
-        self.response_usage.waiting_for_fork_owner =
+        // thread-settings marker. Older Codex forks copy parent lines without
+        // thread_id on thread_settings_applied or emit compacted baselines;
+        // keep 0.172+ on explicit ownership while legacy forks also recognize
+        // child turn boundaries.
+        let explicit_fork_boundary =
             forked_from_id.is_some() && cli_version.as_deref().is_some_and(has_owned_fork_boundary);
+        let legacy_fork_boundary = forked_from_id.is_some() && !explicit_fork_boundary;
+        self.response_usage.waiting_for_fork_owner = explicit_fork_boundary || legacy_fork_boundary;
+        self.response_usage.legacy_fork_owner_wait = legacy_fork_boundary;
 
         self.session = Some(Session {
             storage_id: storage_id_for_session(&codex_provider_id(), &id),
@@ -586,6 +596,18 @@ impl SessionParser {
         }
         if let Some(t) = &turn_id {
             self.current_turn_id = Some(t.clone());
+            if self.response_usage.legacy_fork_owner_wait
+                && self
+                    .session
+                    .as_ref()
+                    .is_some_and(|session| is_legacy_child_turn(session, t, None))
+            {
+                self.response_usage.waiting_for_fork_owner = false;
+                self.response_usage.legacy_fork_owner_wait = false;
+            }
+            if self.response_usage.waiting_for_fork_owner {
+                self.response_usage.inherited_turns.insert(t.clone());
+            }
         }
         if let Some(tier) = &explicit_service_tier {
             self.current_service_tier = Some(tier.clone());
@@ -624,6 +646,7 @@ impl SessionParser {
             payload.get("thread_id").and_then(Value::as_str) == Some(session.id.as_str())
         }) {
             self.response_usage.waiting_for_fork_owner = false;
+            self.response_usage.legacy_fork_owner_wait = false;
             self.response_usage.inherited = None;
         }
         let Some(settings) = payload.get("thread_settings") else {
@@ -686,11 +709,23 @@ impl SessionParser {
                     .get("turn_id")
                     .and_then(Value::as_str)
                     .map(str::to_owned);
+                let parsed_started_at = parse_task_started_timestamp(&payload);
                 if let Some(t) = &turn_id {
                     self.current_turn_id = Some(t.clone());
+                    if self.response_usage.legacy_fork_owner_wait
+                        && self.session.as_ref().is_some_and(|session| {
+                            is_legacy_child_turn(session, t, parsed_started_at)
+                        })
+                    {
+                        self.response_usage.waiting_for_fork_owner = false;
+                        self.response_usage.legacy_fork_owner_wait = false;
+                    }
+                    if self.response_usage.waiting_for_fork_owner {
+                        self.response_usage.inherited_turns.insert(t.clone());
+                    }
                 }
                 let cw = payload.get("model_context_window").and_then(Value::as_u64);
-                let started_at = timestamp_field(&payload, "started_at").unwrap_or(event_ts);
+                let started_at = parsed_started_at.unwrap_or(event_ts);
                 let collaboration_mode = payload
                     .get("collaboration_mode_kind")
                     .and_then(Value::as_str)
@@ -906,14 +941,20 @@ impl SessionParser {
             }
         }
         self.response_usage.waiting_for_fork_owner = false;
+        self.response_usage.legacy_fork_owner_wait = false;
         self.response_usage.inherited = None;
         initialize_response_lineage(session);
         // A nested response belongs to the user-visible root turn when it is
-        // present in this thread. Root IDs from a different thread cannot
-        // override the explicit local turn.
+        // present in this thread and was not copied from a fork parent. Root
+        // IDs from a different thread or inherited fork prefix cannot override
+        // the explicit local turn.
+        let request_turn_id = turn_id.to_owned();
         let root_turn = nonempty_string(payload, "root_turn_id");
         let turn_id = root_turn
-            .filter(|root| session.turns.iter().any(|turn| turn.turn_id == *root))
+            .filter(|root| {
+                !self.response_usage.inherited_turns.contains(*root)
+                    && session.turns.iter().any(|turn| turn.turn_id == *root)
+            })
             .unwrap_or(turn_id)
             .to_owned();
         let recorded_turn = session.turns.iter().find(|turn| turn.turn_id == turn_id);
@@ -941,6 +982,7 @@ impl SessionParser {
             .insert(index, format!("{opaque_id:016x}"));
         self.response_usage.pending.push_back(PendingResponse {
             turn_id: turn_id.clone(),
+            request_turn_id,
             usage: usage.clone(),
             thread_checkpoint,
         });
@@ -972,7 +1014,26 @@ impl SessionParser {
                 .as_ref()
                 .zip(last.as_ref())
                 .is_some_and(|(foreign, last)| same_counts(foreign, last));
-        if inherited {
+        let first_fork_checkpoint = !self.response_usage.seen_fork_checkpoint;
+        if total.is_some() {
+            self.response_usage.seen_fork_checkpoint = true;
+        }
+        let omitted_legacy_baseline = if !inherited
+            && first_fork_checkpoint
+            && session.forked_from_id.is_some()
+            && self.response_usage.seen.is_empty()
+        {
+            total
+                .as_ref()
+                .zip(last.as_ref())
+                .filter(|(t, l)| {
+                    l.total_tokens > 0 && covers_counts(t, l) && t.total_tokens > l.total_tokens
+                })
+                .map(|(t, l)| subtract_totals_saturating(t, l))
+        } else {
+            None
+        };
+        if inherited || omitted_legacy_baseline.is_some() {
             initialize_response_lineage(session);
         }
 
@@ -1047,6 +1108,12 @@ impl SessionParser {
             self.response_usage.copied_fork_baseline += &gross;
             return;
         }
+        let gross = if let Some(baseline) = omitted_legacy_baseline {
+            self.response_usage.copied_fork_baseline += &baseline;
+            subtract_totals_saturating(&gross, &baseline)
+        } else {
+            gross
+        };
         if session.codex_usage_lineage.is_some() {
             let gross =
                 self.response_usage
@@ -1361,8 +1428,9 @@ impl ResponseAccounting {
                     .iter()
                     .enumerate()
                     .filter(|(_, candidate)| {
-                        turn_id.is_none_or(|turn| turn == candidate.turn_id)
-                            && same_request(last, &candidate.usage)
+                        turn_id.is_none_or(|turn| {
+                            turn == candidate.turn_id || turn == candidate.request_turn_id
+                        }) && same_request(last, &candidate.usage)
                     })
                     .max_by_key(|(_, candidate)| thread_aligned(candidate))
                     .map(|(index, _)| index)
@@ -1483,6 +1551,56 @@ fn has_owned_fork_boundary(version: &str) -> bool {
         .next()
         .and_then(|minor| minor.parse::<u64>().ok());
     major.zip(minor).is_some_and(|version| version >= (0, 172))
+}
+
+fn uuid7_timestamp_ms(id: &str) -> Option<u64> {
+    if id.len() != 36 {
+        return None;
+    }
+    let bytes = id.as_bytes();
+    if bytes[8] != b'-'
+        || bytes[13] != b'-'
+        || bytes[18] != b'-'
+        || bytes[23] != b'-'
+        || bytes[14] != b'7'
+    {
+        return None;
+    }
+    if !bytes
+        .iter()
+        .enumerate()
+        .all(|(idx, byte)| matches!(idx, 8 | 13 | 18 | 23) || byte.is_ascii_hexdigit())
+    {
+        return None;
+    }
+    let hi = u64::from_str_radix(&id[0..8], 16).ok()?;
+    let lo = u64::from_str_radix(&id[9..13], 16).ok()?;
+    Some((hi << 16) | lo)
+}
+
+fn parse_task_started_timestamp(payload: &Value) -> Option<DateTime<Utc>> {
+    timestamp_field(payload, "started_at").or_else(|| {
+        payload
+            .get("started_at")
+            .and_then(Value::as_i64)
+            .and_then(|seconds| DateTime::from_timestamp(seconds, 0))
+    })
+}
+
+fn is_legacy_child_turn(
+    session: &Session,
+    turn_id: &str,
+    started_at: Option<DateTime<Utc>>,
+) -> bool {
+    if let (Some(session_ms), Some(turn_ms)) =
+        (uuid7_timestamp_ms(&session.id), uuid7_timestamp_ms(turn_id))
+    {
+        return turn_ms >= session_ms;
+    }
+    if !turn_id.starts_with("rollout-") {
+        return started_at.is_some_and(|at| at >= session.started_at);
+    }
+    false
 }
 
 fn nonempty_string<'a>(value: &'a Value, field: &str) -> Option<&'a str> {
