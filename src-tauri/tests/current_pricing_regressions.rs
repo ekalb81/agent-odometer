@@ -497,3 +497,132 @@ fn identical_gemini_events_reject_anthropic_rules_and_accept_only_gemini_rules()
     assert!((dated.pricing.total - 11.45).abs() < 1e-10);
     assert_eq!(dated.applied_rate_periods, ["synthetic-gemini"]);
 }
+
+#[test]
+fn v19_aliases_and_fast_tier_modifiers_price_without_fallback() {
+    let rates = RateCard::load_bundled().unwrap();
+    assert_eq!(rates.version, 19);
+    let now = instant("2026-12-21T00:00:00Z");
+
+    // 1M input (200k cached, 800k uncached), 500k output (100k reasoning)
+    for (model, harness, expected_basis, resolved, expected) in [
+        (
+            "gemini-helium",
+            "antigravity",
+            PricingBasis::Direct,
+            "gemini-helium",
+            4.965,
+        ),
+        (
+            "gemini-4-hydrogen-tiered-xhigh",
+            "antigravity",
+            PricingBasis::Aliased,
+            "gemini-4-hydrogen",
+            4.965,
+        ),
+        (
+            "gemini-helium-tiered-xhigh",
+            "antigravity",
+            PricingBasis::Aliased,
+            "gemini-helium",
+            4.965,
+        ),
+        (
+            "gemini-4-argon-trial",
+            "antigravity",
+            PricingBasis::Aliased,
+            "gemini-4-carbon",
+            13.24,
+        ),
+        (
+            "gemini-3.8-flash-n",
+            "antigravity",
+            PricingBasis::Aliased,
+            "gemini-3.8-flash",
+            2.49,
+        ),
+        (
+            "claude-opus-5-5-high",
+            "antigravity",
+            PricingBasis::Aliased,
+            "claude-opus-5-5",
+            13.24,
+        ),
+        (
+            "claude-sonnet-5-5-high",
+            "antigravity",
+            PricingBasis::Aliased,
+            "claude-sonnet-5-5",
+            6.62,
+        ),
+    ] {
+        let priced = price_tokens(
+            &rates,
+            harness,
+            model,
+            None,
+            &tokens(false),
+            RateTable::Plan,
+            now,
+        );
+        assert_eq!(priced.basis, expected_basis, "{model}");
+        assert_eq!(priced.resolved_model, resolved, "{model}");
+        let actual = priced.amount.unwrap();
+        assert!(
+            (actual - expected).abs() < 1e-10,
+            "{model}: {actual} != {expected}"
+        );
+    }
+
+    // Anthropic Fast mode (2x)
+    for (model, standard_cost) in [("claude-opus-5", 16.725), ("claude-opus-5-5", 13.34)] {
+        let mut usage = tokens(true);
+        usage.cache_creation_5m_input_tokens = usage.cache_creation_input_tokens;
+        let priced = price_tokens(
+            &rates,
+            "claude_code",
+            model,
+            Some("fast"),
+            &usage,
+            RateTable::Plan,
+            now,
+        );
+        assert_eq!(priced.basis, PricingBasis::Direct, "{model} fast");
+        let actual = priced.amount.unwrap();
+        let expected = standard_cost * 2.0;
+        assert!(
+            (actual - expected).abs() < 1e-10,
+            "{model} fast: {actual} != {expected}"
+        );
+    }
+
+    // Codex GPT-5.6 Terra and Luna priority/fast tiers (2x API & PurchasedCredits, 2.5x IncludedAllowance)
+    for (model, credits_std, api_std) in [
+        ("gpt-5.6-terra", 191.0, 7.64),
+        ("gpt-5.6-luna", 19.1, 0.764),
+    ] {
+        for (table, mult, base) in [
+            (RateTable::Api, 2.0, api_std),
+            (RateTable::ApiEstimate, 2.0, api_std),
+            (RateTable::PurchasedCredits, 2.0, credits_std),
+            (RateTable::IncludedAllowance, 2.5, credits_std),
+            (RateTable::Plan, 2.5, credits_std),
+        ] {
+            let is_api = matches!(table, RateTable::Api | RateTable::ApiEstimate);
+            let usage = tokens(is_api);
+            let priced = price_tokens(&rates, "codex", model, Some("priority"), &usage, table, now);
+            let expected_basis = if is_api {
+                PricingBasis::Estimated
+            } else {
+                PricingBasis::Direct
+            };
+            assert_eq!(priced.basis, expected_basis, "{model} {table:?}");
+            let actual = priced.amount.unwrap();
+            let expected = base * mult;
+            assert!(
+                (actual - expected).abs() < 1e-10,
+                "{model} {table:?}: {actual} != {expected}"
+            );
+        }
+    }
+}
