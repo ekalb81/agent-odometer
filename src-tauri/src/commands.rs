@@ -3650,6 +3650,12 @@ fn configured_defender_roots(config: &Config) -> Vec<std::path::PathBuf> {
         .iter()
         .chain(config.archive_roots.iter())
         .chain(config.claude_session_roots.iter())
+        .chain(
+            config
+                .providers
+                .values()
+                .flat_map(|source| source.live_roots.iter().chain(source.archive_roots.iter())),
+        )
         .filter(|path| !path.as_os_str().is_empty())
         .filter(|path| seen.insert(normalize_defender_root_key(path)))
         .cloned()
@@ -3761,12 +3767,19 @@ fn defender_verification_script(paths: &[std::path::PathBuf]) -> String {
            if (-not $mp -or -not (Test-Path -LiteralPath $mp -PathType Leaf)) {{ $mp = Join-Path $programFiles 'Windows Defender\\MpCmdRun.exe' }}; \
            if (-not (Test-Path -LiteralPath $mp -PathType Leaf)) {{ exit 4 }} \
          }} catch {{ exit 4 }}; \
+         $deadline = [DateTime]::UtcNow.AddSeconds(10); \
          foreach ($path in $paths) {{ \
-           try {{ \
-             $global:LASTEXITCODE = $null; \
-             & $mp -CheckExclusion -Path $path *> $null; \
-             $checkExitCode = $LASTEXITCODE \
-           }} catch {{ exit 5 }}; \
+           do {{ \
+             try {{ \
+               $global:LASTEXITCODE = $null; \
+               & $mp -CheckExclusion -Path $path *> $null; \
+               $checkExitCode = $LASTEXITCODE \
+             }} catch {{ exit 5 }}; \
+             if ($checkExitCode -eq 0) {{ break }}; \
+             if ($checkExitCode -ne 1) {{ exit 5 }}; \
+             if ([DateTime]::UtcNow -ge $deadline) {{ exit 3 }}; \
+             Start-Sleep -Milliseconds 250 \
+           }} while ($true); \
            if ($checkExitCode -eq 1) {{ exit 3 }}; \
            if ($checkExitCode -ne 0) {{ exit 5 }} \
          }}; \
@@ -4327,7 +4340,27 @@ mod tests {
 
     #[test]
     fn defender_roots_are_stable_and_case_insensitively_deduplicated() {
+        let mut providers = std::collections::BTreeMap::new();
+        providers.insert(
+            crate::provider::gemini_cli_provider_id(),
+            crate::config::ProviderSourceConfig {
+                live_roots: vec![PathBuf::from(r"C:\Users\dev\.gemini\tmp")],
+                archive_roots: vec![PathBuf::from(r"c:/users/dev/.codex/sessions/")],
+                session_index_path: None,
+                extra: Default::default(),
+            },
+        );
+        providers.insert(
+            crate::provider::antigravity_provider_id(),
+            crate::config::ProviderSourceConfig {
+                live_roots: vec![PathBuf::from(r"C:\Users\dev\.gemini\antigravity")],
+                archive_roots: vec![PathBuf::from(r"C:\Users\dev\.gemini\antigravity-archive")],
+                session_index_path: None,
+                extra: Default::default(),
+            },
+        );
         let config = Config {
+            providers,
             session_roots: vec![PathBuf::from(r"C:\Users\dev\.codex\sessions")],
             archive_roots: vec![
                 PathBuf::from(r"c:/users/dev/.codex/sessions/"),
@@ -4343,6 +4376,9 @@ mod tests {
                 PathBuf::from(r"C:\Users\dev\.codex\sessions"),
                 PathBuf::from(r"C:\Users\dev\.codex\archived_sessions"),
                 PathBuf::from(r"C:\Users\dev\.claude\projects"),
+                PathBuf::from(r"C:\Users\dev\.gemini\antigravity"),
+                PathBuf::from(r"C:\Users\dev\.gemini\antigravity-archive"),
+                PathBuf::from(r"C:\Users\dev\.gemini\tmp"),
             ]
         );
     }
@@ -4449,6 +4485,8 @@ mod tests {
         assert!(inner.contains("Add-MpPreference -ExclusionPath $paths -ErrorAction Stop"));
         assert!(inner.contains("MpCmdRun.exe"));
         assert!(inner.contains("Where-Object { Test-Path"));
+        assert!(inner.contains("AddSeconds(10)"));
+        assert!(inner.contains("Start-Sleep -Milliseconds 250"));
         assert!(inner.contains("-CheckExclusion -Path $path"));
         assert!(inner.contains("$global:LASTEXITCODE = $null"));
         assert!(inner.contains("if ($checkExitCode -eq 1) { exit 3 }"));

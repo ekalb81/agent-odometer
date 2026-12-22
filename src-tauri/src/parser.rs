@@ -84,6 +84,7 @@ pub struct SessionParser {
     pub file_path: PathBuf,
     pub archived: bool,
     seen_tool_ids: HashSet<String>,
+    seen_pre_model_compaction: bool,
     // Only the historical identity calculation uses these pre-schema-17 counters.
     legacy_reported: TokenTotals,
     legacy_attributed: TokenTotals,
@@ -129,6 +130,7 @@ impl SessionParser {
             file_path,
             archived,
             seen_tool_ids: HashSet::new(),
+            seen_pre_model_compaction: false,
             legacy_reported: TokenTotals::default(),
             legacy_attributed: TokenTotals::default(),
             response_usage: ResponseAccounting::default(),
@@ -230,6 +232,7 @@ impl SessionParser {
         self.current_service_tier = None;
         self.current_turn_id = None;
         self.seen_tool_ids.clear();
+        self.seen_pre_model_compaction = false;
         self.legacy_reported = TokenTotals::default();
         self.legacy_attributed = TokenTotals::default();
         self.response_usage = ResponseAccounting::default();
@@ -250,7 +253,10 @@ impl SessionParser {
         // exact leading shape Codex writes — {"timestamp":"<ts>","type":"<t>"
         // — we can extract the timestamp and skip the full JSON parse entirely.
         // These lines must still advance last_event_at, hence the extraction.
-        if let Some(ts) = fast_skip_timestamp(line) {
+        if let Some((ts, is_compacted)) = fast_skip_timestamp(line) {
+            if is_compacted && self.current_model.is_none() {
+                self.seen_pre_model_compaction = true;
+            }
             if let Ok(last_event_at) = ts.parse::<DateTime<Utc>>() {
                 if let Some(s) = self.session.as_mut() {
                     if last_event_at > s.last_event_at {
@@ -299,6 +305,11 @@ impl SessionParser {
             "session_meta" => self.handle_session_meta(payload, last_event_at)?,
             "turn_context" => self.handle_turn_context(payload)?,
             "event_msg" => self.handle_event_msg(payload, last_event_at)?,
+            "compacted" => {
+                if self.current_model.is_none() {
+                    self.seen_pre_model_compaction = true;
+                }
+            }
             "token_usage_record" => {
                 if let Some(timestamp) = timestamp {
                     self.handle_token_usage_record(&payload, timestamp);
@@ -592,6 +603,7 @@ impl SessionParser {
             .map(str::to_owned);
 
         if let Some(m) = &model {
+            self.backfill_compacted_unknown_model(m);
             self.current_model = Some(m.clone());
         }
         if let Some(t) = &turn_id {
@@ -674,6 +686,7 @@ impl SessionParser {
             .map(str::to_owned);
 
         if let Some(value) = &model {
+            self.backfill_compacted_unknown_model(value);
             self.current_model = Some(value.clone());
         }
         self.current_service_tier = service_tier.clone();
@@ -957,8 +970,17 @@ impl SessionParser {
             })
             .unwrap_or(turn_id)
             .to_owned();
+        let explicit_model = nonempty_string(payload, "model");
+        if let Some(m) = explicit_model {
+            backfill_compacted_unknown_model_in_session(
+                session,
+                &mut self.seen_pre_model_compaction,
+                self.current_model.is_none(),
+                m,
+            );
+        }
         let recorded_turn = session.turns.iter().find(|turn| turn.turn_id == turn_id);
-        let model = nonempty_string(payload, "model")
+        let model = explicit_model
             .map(str::to_owned)
             .or_else(|| recorded_turn.and_then(|turn| turn.model.clone()))
             .or_else(|| {
@@ -1246,7 +1268,7 @@ impl SessionParser {
 /// deviates: no prefix match, a backslash escape inside the timestamp value, a
 /// missing `","type":"` separator, or any other record type. Correctness over
 /// cleverness: the fast path only fires when the line shape is unambiguous.
-fn fast_skip_timestamp(line: &str) -> Option<&str> {
+fn fast_skip_timestamp(line: &str) -> Option<(&str, bool)> {
     if !line.trim_end().ends_with('}')
         || line.contains("\"type\":\"function_call")
         || line.contains("\"type\":\"custom_tool_call")
@@ -1264,7 +1286,7 @@ fn fast_skip_timestamp(line: &str) -> Option<&str> {
     let after = rest[ts_end + 1..].strip_prefix(",\"type\":\"")?;
     let ty_end = after.find('"')?;
     match &after[..ty_end] {
-        "compacted" => Some(ts),
+        "compacted" => Some((ts, true)),
         // Only skip known non-tool payloads with the exact compact wire
         // prefix. Other field orders and whitespace use the full parser.
         "response_item" => {
@@ -1274,7 +1296,7 @@ fn fast_skip_timestamp(line: &str) -> Option<&str> {
                 &payload[..kind_end],
                 "message" | "agent_message" | "reasoning"
             )
-            .then_some(ts)
+            .then_some((ts, false))
         }
         _ => None,
     }
@@ -1511,6 +1533,59 @@ impl ResponseAccounting {
         }
         self.pending.drain(start..=index);
         (covered, matched_direct.is_some())
+    }
+}
+
+impl SessionParser {
+    fn backfill_compacted_unknown_model(&mut self, model: &str) {
+        if let Some(session) = self.session.as_mut() {
+            backfill_compacted_unknown_model_in_session(
+                session,
+                &mut self.seen_pre_model_compaction,
+                self.current_model.is_none(),
+                model,
+            );
+        } else if self.seen_pre_model_compaction
+            && self.current_model.is_none()
+            && model != "unknown"
+        {
+            self.seen_pre_model_compaction = false;
+        }
+    }
+}
+
+fn backfill_compacted_unknown_model_in_session(
+    session: &mut Session,
+    seen_pre_model_compaction: &mut bool,
+    current_model_missing: bool,
+    model: &str,
+) {
+    if !*seen_pre_model_compaction || !current_model_missing || model == "unknown" {
+        return;
+    }
+    *seen_pre_model_compaction = false;
+    if !session
+        .tokens_history
+        .iter()
+        .any(|point| point.model.as_deref() == Some("unknown"))
+    {
+        return;
+    }
+    // Keep raw "unknown" checkpoints intact so format-2 -> format-4 ledger
+    // upgrades still prove exact historical lineage without collisions.
+    initialize_response_lineage(session);
+    for point in &mut session.tokens_history {
+        if point.model.as_deref() == Some("unknown") {
+            point.model = Some(model.to_owned());
+        }
+    }
+    session.tokens_by_model.clear();
+    for point in &session.tokens_history {
+        let bucket = point.model.as_deref().unwrap_or("unknown");
+        *session
+            .tokens_by_model
+            .entry(bucket.to_owned())
+            .or_default() += &point.delta;
     }
 }
 
