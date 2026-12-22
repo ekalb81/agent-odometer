@@ -812,3 +812,333 @@ fn nested_turn_in_non_forked_session_reconciles_root_turn_id_without_double_coun
     assert_eq!(parsed.tokens_total.total_tokens, 140);
     assert_eq!(parsed.tokens_history.len(), 1);
 }
+
+#[test]
+fn format2_and_format3_fork_upgrades_succeed_when_turn0_started_at_changed_from_event_ts_to_unix_seconds(
+) {
+    let directory = tempfile::tempdir().unwrap();
+
+    // Part 1: pre-v0.10.3 format-2 fork whose turns[0].started_at was envelope event_ts (with ms).
+    let fmt2_path = directory.path().join("legacy-fork-ms-turn-start.jsonl");
+    let first_last = usage(160_000, 140_000, 0, 7_991, 0);
+    let first_total = usage(580_000_000, 140_000, 0, 1_164_334, 0);
+    let second_last = usage(160_000, 140_000, 0, 8_323, 0);
+    let second_total = usage(580_160_000, 280_000, 0, 1_172_657, 0);
+    let fmt2_rows = [
+        event(
+            "2026-07-17T10:17:54.971Z",
+            "session_meta",
+            json!({
+                "id": "019f6f95-0466-7e73-a445-8c2a0d961c05",
+                "timestamp": "2026-07-17T10:17:49.823Z",
+                "cli_version": "0.144.2",
+                "forked_from_id": "019f6953-6d3b-78c0-8313-07d3da12dbb9",
+            }),
+        ),
+        event(
+            "2026-07-17T10:17:54.971Z",
+            "event_msg",
+            json!({
+                "type": "task_started",
+                "turn_id": "019f6fd9-a48a-7cd0-8c22-7645e4dce498",
+                "started_at": 1_784_287_962,
+            }),
+        ),
+        turn(
+            "2026-07-17T10:17:54.971Z",
+            "019f6fd9-a48a-7cd0-8c22-7645e4dce498",
+            "gpt-5.6-sol",
+        ),
+        checkpoint(
+            "2026-07-17T10:17:54.971Z",
+            Some(first_total),
+            Some(first_last),
+        ),
+        checkpoint(
+            "2026-07-17T10:17:54.971Z",
+            Some(second_total),
+            Some(second_last),
+        ),
+    ];
+    let fmt2_parsed = parse(&fmt2_path, &fmt2_rows);
+    assert_eq!(fmt2_parsed.tokens_total.total_tokens, 336_314);
+    assert_eq!(
+        fmt2_parsed.turns[0].started_at,
+        Some(time("2026-07-17T11:32:42Z"))
+    );
+
+    let mut fmt2_legacy = fmt2_parsed.clone();
+    fmt2_legacy.turns[0].started_at = Some(time("2026-07-17T10:17:54.971Z"));
+    fmt2_legacy.tokens_history = fmt2_parsed
+        .codex_usage_lineage
+        .as_ref()
+        .unwrap()
+        .checkpoint_events
+        .clone();
+    fmt2_legacy.codex_usage_lineage = None;
+    fmt2_legacy.tokens_total = fmt2_legacy.tokens_history.iter().fold(
+        odometer_lib::model::TokenTotals::default(),
+        |mut acc, point| {
+            acc += &point.delta;
+            acc
+        },
+    );
+    assert!(fmt2_legacy.tokens_total.total_tokens > fmt2_parsed.tokens_total.total_tokens);
+
+    let fmt2_ledger = directory.path().join("fmt2-ms-upgrade.sqlite");
+    let store = HistoryStore::open(&fmt2_ledger).unwrap();
+    let generation = store.begin_scan().unwrap();
+    let before = store.observe(&fmt2_path, &fmt2_legacy, generation).unwrap();
+    let after = store.observe(&fmt2_path, &fmt2_parsed, generation).unwrap();
+    assert_eq!(after.key, before.key);
+    assert!(!after.collision);
+    assert_eq!(after.session.tokens_total.total_tokens, 336_314);
+    let fmt2_stored_format: i64 = rusqlite::Connection::open(&fmt2_ledger)
+        .unwrap()
+        .query_row(
+            "SELECT format_version FROM session_snapshots WHERE session_key = ?1",
+            [&after.key],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(fmt2_stored_format, 4);
+    let ranged = store
+        .range_totals_multi(std::slice::from_ref(&after.key), &[(None, None)])
+        .unwrap();
+    assert_eq!(ranged[0][&after.key].tokens.total_tokens, 336_314);
+
+    // Part 2: format-3 fork with doubled root_turn_id usage and millisecond turns[0].started_at.
+    let fmt3_path = directory.path().join("format3-fork-ms-turn-start.jsonl");
+    let child_usage = usage(166_276, 150_000, 0, 327, 0);
+    let fmt3_rows = [
+        event(
+            "2026-12-10T15:52:46.424Z",
+            "session_meta",
+            json!({
+                "id": "01a260a8-3057-7e91-b7cb-2a51becaca66",
+                "timestamp": "2026-12-10T15:52:45.912Z",
+                "cli_version": "0.171.0-alpha.13.2",
+                "forked_from_id": "01a26052-18d2-72f0-8b9e-a2c75b3f07aa",
+            }),
+        ),
+        event(
+            "2026-12-10T15:52:46.424Z",
+            "event_msg",
+            json!({
+                "type": "task_started",
+                "turn_id": "01a26052-1a5a-7ed1-8566-b1c609fb62fe",
+                "started_at": 1_796_917_903,
+            }),
+        ),
+        event(
+            "2026-12-10T15:52:46.424Z",
+            "event_msg",
+            json!({
+                "type": "thread_settings_applied",
+                "thread_id": "01a260a8-3057-7e91-b7cb-2a51becaca66",
+                "thread_settings": {"model": "gpt-6.2-astra"},
+            }),
+        ),
+        turn(
+            "2026-12-10T15:52:46.424Z",
+            "01a260a8-3209-78d1-907f-bec701d1a4a4",
+            "gpt-6.2-astra",
+        ),
+        event(
+            "2026-12-10T15:52:57.005Z",
+            "token_usage_record",
+            json!({
+                "thread_id": "01a260a8-3057-7e91-b7cb-2a51becaca66",
+                "session_id": "01a26052-18d2-72f0-8b9e-a2c75b3f07aa",
+                "turn_id": "01a260a8-3209-78d1-907f-bec701d1a4a4",
+                "root_turn_id": "01a26052-1a5a-7ed1-8566-b1c609fb62fe",
+                "response_id": "resp_child_root_ms",
+                "model": "gpt-6.2-astra",
+                "usage": child_usage,
+                "turn_token_usage": child_usage,
+                "thread_token_usage": child_usage,
+            }),
+        ),
+        checkpoint(
+            "2026-12-10T15:52:59.496Z",
+            Some(child_usage.clone()),
+            Some(child_usage),
+        ),
+    ];
+    let fmt3_parsed = parse(&fmt3_path, &fmt3_rows);
+    assert_eq!(fmt3_parsed.tokens_total.total_tokens, 166_603);
+    assert_ne!(
+        fmt3_parsed.turns[0].started_at,
+        Some(time("2026-12-10T15:52:46.424Z"))
+    );
+
+    let mut fmt3_doubled = fmt3_parsed.clone();
+    fmt3_doubled.turns[0].started_at = Some(time("2026-12-10T15:52:46.424Z"));
+    let mut duplicate_point = fmt3_parsed.tokens_history[0].clone();
+    duplicate_point.timestamp = time("2026-12-10T15:52:59.496Z");
+    duplicate_point.request_input_tokens = Some(166_276);
+    duplicate_point.total_tokens = 333_206;
+    fmt3_doubled.tokens_history.push(duplicate_point);
+    fmt3_doubled.tokens_total += &fmt3_parsed.tokens_history[0].delta;
+    fmt3_doubled
+        .tokens_by_model
+        .entry("gpt-6.2-astra".into())
+        .and_modify(|totals| *totals += &fmt3_parsed.tokens_history[0].delta);
+
+    let fmt3_ledger = directory.path().join("fmt3-ms-upgrade.sqlite");
+    let store = HistoryStore::open(&fmt3_ledger).unwrap();
+    let generation = store.begin_scan().unwrap();
+    let before = store
+        .observe(&fmt3_path, &fmt3_doubled, generation)
+        .unwrap();
+    rusqlite::Connection::open(&fmt3_ledger)
+        .unwrap()
+        .execute(
+            "UPDATE session_snapshots SET format_version = 3 WHERE session_key = ?1",
+            [&before.key],
+        )
+        .unwrap();
+    let after = store.observe(&fmt3_path, &fmt3_parsed, generation).unwrap();
+    assert_eq!(after.key, before.key);
+    assert!(!after.collision);
+    assert_eq!(after.session.tokens_total.total_tokens, 166_603);
+    let fmt3_stored_format: i64 = rusqlite::Connection::open(&fmt3_ledger)
+        .unwrap()
+        .query_row(
+            "SELECT format_version FROM session_snapshots WHERE session_key = ?1",
+            [&after.key],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(fmt3_stored_format, 4);
+    let ranged = store
+        .range_totals_multi(std::slice::from_ref(&after.key), &[(None, None)])
+        .unwrap();
+    assert_eq!(ranged[0][&after.key].tokens.total_tokens, 166_603);
+}
+
+#[test]
+fn compacted_pre_model_unknown_tokens_backfill_and_upgrade_ledger_in_place() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("compacted-guardian.jsonl");
+    let baseline = usage(159_000_000, 150_000_000, 0, 228_820, 0);
+    let baseline_last = usage(81_000, 70_000, 0, 551, 0);
+    let next_last = usage(79_000, 70_000, 0, 179, 0);
+    let next_total = usage(159_079_000, 150_070_000, 0, 228_999, 0);
+    let rows = [
+        json!({
+            "timestamp": "2026-07-31T20:37:21.640Z",
+            "ordinal": 0,
+            "type": "session_meta",
+            "payload": {
+                "id": "019fb9e5-50fa-7563-9b7a-d3ea0f91bd03",
+                "parent_thread_id": "019fb61a-a310-7e00-8388-8cf543bb2782",
+                "timestamp": "2026-07-31T20:37:21.379Z",
+                "cli_version": "0.146.0-alpha.9.2",
+                "source": {"subagent": {"other": "guardian"}},
+            },
+        }),
+        json!({
+            "timestamp": "2026-07-31T20:37:21.640Z",
+            "ordinal": 1,
+            "type": "compacted",
+            "payload": {"message": "", "replacement_history": []},
+        }),
+        checkpoint(
+            "2026-07-31T20:37:21.640Z",
+            Some(baseline.clone()),
+            Some(baseline_last),
+        ),
+        event(
+            "2026-07-31T20:37:21.640Z",
+            "event_msg",
+            json!({
+                "type": "task_started",
+                "turn_id": "rollout-2",
+                "started_at": 1_785_530_241,
+            }),
+        ),
+        turn(
+            "2026-07-31T20:37:21.640Z",
+            "019fc3bb-1bcd-7792-9ad9-edb5ad21a244",
+            "codex-auto-review",
+        ),
+        checkpoint(
+            "2026-07-31T20:37:21.640Z",
+            Some(next_total.clone()),
+            Some(next_last),
+        ),
+    ];
+
+    let expected_total = next_total["total_tokens"].as_u64().unwrap();
+    let parsed = parse(&path, &rows);
+    assert!(!parsed.tokens_by_model.contains_key("unknown"));
+    assert_eq!(
+        parsed.tokens_by_model["codex-auto-review"].total_tokens,
+        expected_total
+    );
+    assert_eq!(
+        parsed
+            .codex_usage_lineage
+            .as_ref()
+            .unwrap()
+            .checkpoint_events[0]
+            .model
+            .as_deref(),
+        Some("unknown")
+    );
+    assert_eq!(
+        parsed.tokens_history[0].model.as_deref(),
+        Some("codex-auto-review")
+    );
+
+    // Build the old format-2 snapshot (unknown on event 0, ms timestamp on turns[0].started_at).
+    let mut legacy = parsed.clone();
+    legacy.turns[0].started_at = Some(time("2026-07-31T20:37:21.640Z"));
+    legacy.tokens_history = parsed
+        .codex_usage_lineage
+        .as_ref()
+        .unwrap()
+        .checkpoint_events
+        .clone();
+    legacy.codex_usage_lineage = None;
+    legacy.tokens_by_model.clear();
+    for point in &legacy.tokens_history {
+        let model = point.model.as_deref().unwrap_or("unknown");
+        *legacy.tokens_by_model.entry(model.to_owned()).or_default() += &point.delta;
+    }
+    assert!(legacy.tokens_by_model.contains_key("unknown"));
+
+    let ledger_path = directory.path().join("compacted-guardian.sqlite");
+    let store = HistoryStore::open(&ledger_path).unwrap();
+    let generation = store.begin_scan().unwrap();
+    let before = store.observe(&path, &legacy, generation).unwrap();
+    let after = store.observe(&path, &parsed, generation).unwrap();
+    assert_eq!(after.key, before.key);
+    assert!(!after.collision);
+    assert_eq!(after.session.tokens_total.total_tokens, expected_total);
+    let conn = rusqlite::Connection::open(&ledger_path).unwrap();
+    let (format_version, unknown_events, review_tokens): (i64, i64, i64) = (
+        conn.query_row(
+            "SELECT format_version FROM session_snapshots WHERE session_key = ?1",
+            [&after.key],
+            |row| row.get(0),
+        )
+        .unwrap(),
+        conn.query_row(
+            "SELECT COUNT(*) FROM durable_token_events WHERE session_key = ?1 AND (model IS NULL OR model = 'unknown')",
+            [&after.key],
+            |row| row.get(0),
+        )
+        .unwrap(),
+        conn.query_row(
+            "SELECT COALESCE(SUM(total_tokens), 0) FROM durable_token_events WHERE session_key = ?1 AND model = 'codex-auto-review'",
+            [&after.key],
+            |row| row.get(0),
+        )
+        .unwrap(),
+    );
+    assert_eq!(format_version, 4);
+    assert_eq!(unknown_events, 0);
+    assert_eq!(review_tokens, expected_total as i64);
+}

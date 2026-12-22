@@ -6858,7 +6858,7 @@ fn checkpoint_upgrade_covers_snapshot(incoming: &Session, stored: &Session, form
     checkpoint_count >= stored_count
         && incoming.last_event_at >= stored.last_event_at
         && !(incoming.turns.is_empty() && !stored.turns.is_empty())
-        && provisional_metadata_matches(incoming, stored)
+        && provisional_metadata_matches_inner(incoming, stored, true)
         && source_histories_match(incoming, stored, format)
 }
 
@@ -6869,6 +6869,14 @@ fn histories_share_lineage(left: &[TokenHistoryPoint], right: &[TokenHistoryPoin
 }
 
 fn provisional_metadata_matches(incoming: &Session, stored: &Session) -> bool {
+    provisional_metadata_matches_inner(incoming, stored, false)
+}
+
+fn provisional_metadata_matches_inner(
+    incoming: &Session,
+    stored: &Session,
+    allow_turn_start_change: bool,
+) -> bool {
     if incoming.harness != stored.harness || incoming.started_at != stored.started_at {
         return false;
     }
@@ -6882,7 +6890,8 @@ fn provisional_metadata_matches(incoming: &Session, stored: &Session) -> bool {
     match (incoming.turns.first(), stored.turns.first()) {
         (Some(incoming), Some(stored)) => {
             incoming.turn_id == stored.turn_id
-                && optional_metadata_matches(&incoming.started_at, &stored.started_at)
+                && (allow_turn_start_change
+                    || optional_metadata_matches(&incoming.started_at, &stored.started_at))
                 && optional_metadata_matches(&incoming.user_message, &stored.user_message)
         }
         _ => true,
