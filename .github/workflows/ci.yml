@@ -365,7 +365,7 @@ jobs:
           components: llvm-tools-preview
 
       - name: Install cargo-llvm-cov
-        uses: taiki-e/install-action@cca464275180a539ef6913994985122b9923f8a8 # cargo-llvm-cov
+        uses: taiki-e/install-action@501bf3595e5fdb7b77ce4ef5d2296dfecfe6602c # cargo-llvm-cov
 
       - name: Cache Cargo
         uses: swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
